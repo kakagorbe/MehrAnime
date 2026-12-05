@@ -183,36 +183,6 @@ fun DownloadsScreen(
     )
   }
 
-  // 1.0.32: play a finished download in an external player (MX Player
-  // / VLC / mpv-android, via the system chooser) — same intent pattern
-  // as PlayerActivity.openWithExternalPlayer for a local file: the
-  // container is sniffed from the file's own bytes, not its name. The
-  // private file is the source, so this works no matter where the
-  // export copy lives (public Downloads or the custom folder).
-  // 1.0.70: a Persian sidecar next to the video goes along as "subs"
-  // extras, so MX Player shows it by name instead of the dozens of
-  // embedded "Animex" tracks. A file downloaded before 1.0.70 gets
-  // its sidecar lazily here (on Dispatchers.IO); a failure plays the
-  // video alone, like before.
-  fun playWithExternalPlayer(item: DownloadItem) {
-    val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
-    if (file == null) {
-      missingFileItem = item
-      return
-    }
-    val existing = findSubtitleSidecar(file)
-    if (existing != null) {
-      playExternally(item, existing)
-      return
-    }
-    externalScope.launch {
-      val sidecar =
-        runCatching { withContext(Dispatchers.IO) { extractPersianSidecar(file) } }
-          .getOrNull()
-      playExternally(item, sidecar)
-    }
-  }
-
   // 1.0.70: the external-player intent for a finished download — video
   // alone, or video + Persian sidecar as "subs" extras.
   fun playExternally(item: DownloadItem, sidecar: File?) {
@@ -254,15 +224,18 @@ fun DownloadsScreen(
     }
   }
 
-  // 1.0.32: share a finished download (video file) with any app — same
-  // private file as the external player, so the custom-folder choice
-  // does not matter here either.
-  // 1.0.70: when a subtitle sidecar sits next to the video, BOTH files
-  // go out with ACTION_SEND_MULTIPLE so the subtitle travels with the
-  // episode. A file downloaded before 1.0.70 gets its sidecar lazily
-  // here (on Dispatchers.IO); a failure shares the video alone, like
-  // before. A sidecar that already exists shares at once, with no wait.
-  fun shareDownloadedFile(item: DownloadItem) {
+  // 1.0.32: play a finished download in an external player (MX Player
+  // / VLC / mpv-android, via the system chooser) — same intent pattern
+  // as PlayerActivity.openWithExternalPlayer for a local file: the
+  // container is sniffed from the file's own bytes, not its name. The
+  // private file is the source, so this works no matter where the
+  // export copy lives (public Downloads or the custom folder).
+  // 1.0.70: a Persian sidecar next to the video goes along as "subs"
+  // extras, so MX Player shows it by name instead of the dozens of
+  // embedded "Animex" tracks. A file downloaded before 1.0.70 gets
+  // its sidecar lazily here (on Dispatchers.IO); a failure plays the
+  // video alone, like before.
+  fun playWithExternalPlayer(item: DownloadItem) {
     val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
     if (file == null) {
       missingFileItem = item
@@ -270,14 +243,14 @@ fun DownloadsScreen(
     }
     val existing = findSubtitleSidecar(file)
     if (existing != null) {
-      shareFiles(file, existing)
+      playExternally(item, existing)
       return
     }
     externalScope.launch {
       val sidecar =
         runCatching { withContext(Dispatchers.IO) { extractPersianSidecar(file) } }
           .getOrNull()
-      shareFiles(file, sidecar)
+      playExternally(item, sidecar)
     }
   }
 
@@ -308,6 +281,33 @@ fun DownloadsScreen(
     context.startActivity(
       Intent.createChooser(intent, context.getString(R.string.downloads_share_file))
     )
+  }
+
+  // 1.0.32: share a finished download (video file) with any app — same
+  // private file as the external player, so the custom-folder choice
+  // does not matter here either.
+  // 1.0.70: when a subtitle sidecar sits next to the video, BOTH files
+  // go out with ACTION_SEND_MULTIPLE so the subtitle travels with the
+  // episode. A file downloaded before 1.0.70 gets its sidecar lazily
+  // here (on Dispatchers.IO); a failure shares the video alone, like
+  // before. A sidecar that already exists shares at once, with no wait.
+  fun shareDownloadedFile(item: DownloadItem) {
+    val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+    if (file == null) {
+      missingFileItem = item
+      return
+    }
+    val existing = findSubtitleSidecar(file)
+    if (existing != null) {
+      shareFiles(file, existing)
+      return
+    }
+    externalScope.launch {
+      val sidecar =
+        runCatching { withContext(Dispatchers.IO) { extractPersianSidecar(file) } }
+          .getOrNull()
+      shareFiles(file, sidecar)
+    }
   }
 
   // 1.0.20 (Glass): live blurred poster behind downloads — first
