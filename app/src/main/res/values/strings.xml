@@ -693,6 +693,14 @@
     <string name="comics_title">کمیک هنتای</string>
     <string name="comic_search_hint">جستجوی کمیک…</string>
     <string name="adults_comics_load_failed">کمیک‌ها بارگذاری نشدند</string>
+    <string name="animation_title">انیمیشن</string>
+    <string name="adults_animation_load_failed">انیمیشن‌ها بارگذاری نشدند</string>
+    <string name="animation_style_3d">سه‌بعدی</string>
+    <string name="animation_style_mmd">MMD</string>
+    <string name="animation_style_2d">دوبعدی</string>
+    <string name="animation_style_sfm">SFM</string>
+    <string name="animation_style_blender">بلندر</string>
+    <string name="animation_style_game_parody">پارودی بازی</string>
     <string name="details_genres">ژانرها</string>
     <string name="sort_oldest_first">قدیمی‌ترین اول</string>
     <string name="sort_newest_first">جدیدترین اول</string>
