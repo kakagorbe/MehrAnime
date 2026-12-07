@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,7 +28,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -44,38 +46,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ui.home.components.toPersianNumber
 
 /**
- * 1.0.35b: the shared filter popup (sample 3 as a popup, picked by
- * the user on 2026-12-03). It REPLACES the 1.0.23 sheet in both
- * search screens — one filter UI, not two. Both the
- * normal-search filter and the adults-search filter use this exact
- * shell, so the two screens feel like one design:
+ * 1.0.79: the shared filter sheet — one filter UI for anime,
+ * hentai, sex-video, comic search and Browse, closing ONLY via
+ * the «اعمال فیلتر» (Apply) button, exactly as Amin asked after
+ * the old popup kept eating his selections:
  *
- * - Anchored [DropdownMenu], the same pattern as the 1.0.19
- *   download menu: a small box anchored to the funnel [FilterButton],
- *   flipping above the button when there is no room below, and
- *   dismissing on an outside tap or back press. 320dp wide (a bit
- *   wider than the download menu's 280dp — filter chips need the
- *   room); 28dp corners (much rounder than the menu default 4dp).
- *   The middle (the trigger groups, 1.0.75) is capped at 420dp
- *   and scrolls internally, so every collapsed trigger stays in
- *   view and an opened group's options scroll inside the popup
- *   instead of stretching it to the bottom of the screen. Header
- *   and footer stay fixed while the middle scrolls.
- * - Header: title + X (close = Cancel — the draft is discarded).
- * - Middle: the caller's groups (multi-select chips, single-select
- *   chips, an in-popup search field).
- * - Footer: Reset (clears the draft) + Apply (copies the draft to
- *   the applied filters and closes the popup).
- * - Dismiss (tap outside / back / X) discards unapplied changes —
- *   the applied filters never change until Apply.
+ * - The 1.0.35b shell was an anchored DropdownMenu. Tapping
+ *   outside, pressing back to close the keyboard, or the IME
+ *   resizing the popup window all dismissed it, and dismissal
+ *   discarded the draft — so multi-select looked broken: pick a
+ *   genre, search for the next one, close the keyboard, and the
+ *   sheet (and every pick in it) was gone.
+ * - Now it is a bottom-anchored sheet in a [Dialog] with
+ *   back-press and outside-tap dismissal disabled. There is no
+ *   X/cancel and no swipe-to-close: «پاکسازی فیلتر» (Reset)
+ *   clears the draft and the sheet stays open; Apply copies the
+ *   draft to the applied filters and is the only way out, so a
+ *   selection can never be silently discarded.
+ * - [Modifier.imePadding] keeps the footer above the keyboard
+ *   and the trigger-group middle scrolls inside its cap, so the
+ *   options stay visible and reachable while typing in a
+ *   group's search field.
  *
- * The 1.0.23 sheet shell is gone; the group/chip helpers below
- * ([FilterSheetGroup], [FilterChipFlow], [ActiveFilterChips]) are
- * unchanged and shared by both screens.
+ * The group/chip helpers below ([FilterSheetGroup],
+ * [FilterChipFlow], [ActiveFilterChips]) are unchanged and
+ * shared by every screen.
  */
 
 /**
@@ -94,37 +95,31 @@ data class FilterSheetItem(
 )
 
 /**
- * 1.0.75: max height of the popup's scrollable middle. The groups
- * are collapsed triggers now (about 48dp each with spacing), so
- * 420dp keeps even the six comic triggers in view at once and
- * still leaves room for an opened group's search field + chips;
- * longer option lists scroll inside the cap. [Modifier.heightIn]
- * only caps: shorter filter sets keep the popup small.
+ * 1.0.79: max height of the sheet. The groups are collapsed
+ * triggers (about 48dp each with spacing), so 680dp shows every
+ * trigger of even the six-group comic sheet plus an opened
+ * group's search field and chips; longer option lists scroll
+ * inside the cap and the sheet shrinks above the keyboard
+ * instead of being dismissed by it. [Modifier.heightIn] only
+ * caps: shorter filter sets keep the sheet small.
  */
-private val FILTER_POPUP_CONTENT_MAX_HEIGHT = 420.dp
+private val FILTER_SHEET_MAX_HEIGHT = 680.dp
 
-/** Corner radius of the popup surface — 28dp (Material3 extraLarge),
- * clearly rounder than the DropdownMenu default (4dp). */
-private val FILTER_POPUP_CORNER_RADIUS = 28.dp
+/** Corner radius of the sheet's top corners — 28dp (Material3
+ * extraLarge), the same roundness the old popup used. */
+private val FILTER_SHEET_CORNER_RADIUS = 28.dp
 
 /**
- * The popup shell. [content] is the scrollable middle (groups built
- * with [FilterSheetGroup] + [FilterChipFlow]). The caller composes
- * this only while the popup is open; [DropdownMenu] handles the
- * anchoring (below the button, flipping above when there is no
- * room), outside-tap and back-press dismissal.
- *
- * The middle is capped at [FILTER_POPUP_CONTENT_MAX_HEIGHT] and
- * scrolls inside it, so the popup stays compact no matter how
- * long the genre/country lists are. Header (title + X), the
- * current-result count and footer (Reset / Apply) stay fixed
- * outside the scroll area. Corners are 28dp, much rounder than
- * the menu default (4dp).
+ * The sheet shell. [content] is the scrollable middle (trigger
+ * groups). The caller composes this only while the sheet is
+ * open; the sheet itself never asks to close — [onApply] is the
+ * single exit and the caller removes the sheet there. Header
+ * (title), the current-result count and footer (Reset / Apply)
+ * stay fixed outside the scroll area.
  */
 @Composable
 fun FilterPopup(
   title: String,
-  onDismiss: () -> Unit,
   onReset: () -> Unit,
   onApply: () -> Unit,
   testTag: String = "filter_popup",
@@ -134,69 +129,86 @@ fun FilterPopup(
   resultCountText: String? = null,
   content: @Composable ColumnScope.() -> Unit,
 ) {
-  DropdownMenu(
-    expanded = true,
-    onDismissRequest = onDismiss,
-    modifier = Modifier.width(320.dp).testTag(testTag),
-    shape = RoundedCornerShape(FILTER_POPUP_CORNER_RADIUS),
+  Dialog(
+    // 1.0.79: back press (including the one that closes the
+    // keyboard) and outside taps must NOT close the sheet or
+    // discard the draft — Apply is the only exit.
+    onDismissRequest = {},
+    properties =
+      DialogProperties(
+        dismissOnBackPress = false,
+        dismissOnClickOutside = false,
+        usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false,
+      ),
   ) {
-    Row(
-      modifier =
-        Modifier
-          .fillMaxWidth()
-          .padding(start = 20.dp, end = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    Box(
+      modifier = Modifier.fillMaxSize(),
+      contentAlignment = Alignment.BottomCenter,
     ) {
-      Text(
-        text = title,
-        style = MaterialTheme.typography.titleLarge,
-        modifier = Modifier.weight(1f),
-      )
-      IconButton(onClick = onDismiss) {
-        Icon(
-          imageVector = Icons.Default.Close,
-          contentDescription = stringResource(R.string.action_cancel),
-        )
-      }
-    }
-    if (resultCountText != null) {
-      Text(
-        text = resultCountText,
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
-      )
-    }
-    Column(
-      modifier =
-        Modifier
-          .fillMaxWidth()
-          .heightIn(max = FILTER_POPUP_CONTENT_MAX_HEIGHT)
-          .verticalScroll(rememberScrollState())
-          .padding(horizontal = 16.dp),
-    ) {
-      content()
-      Spacer(modifier = Modifier.height(8.dp))
-    }
-    HorizontalDivider()
-    Row(
-      modifier =
-        Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 16.dp, vertical = 12.dp),
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      OutlinedButton(
-        onClick = onReset,
-        modifier = Modifier.weight(1f),
+      Surface(
+        shape =
+          RoundedCornerShape(
+            topStart = FILTER_SHEET_CORNER_RADIUS,
+            topEnd = FILTER_SHEET_CORNER_RADIUS,
+          ),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp).testTag(testTag),
       ) {
-        Text(text = stringResource(R.string.search_filter_reset))
-      }
-      Button(
-        onClick = onApply,
-        modifier = Modifier.weight(1f),
-      ) {
-        Text(text = stringResource(R.string.filter_apply))
+        Column(
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .heightIn(max = FILTER_SHEET_MAX_HEIGHT)
+              .imePadding()
+              .navigationBarsPadding(),
+        ) {
+          Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
+          )
+          if (resultCountText != null) {
+            Text(
+              text = resultCountText,
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp),
+            )
+          }
+          Column(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+          ) {
+            content()
+            Spacer(modifier = Modifier.height(8.dp))
+          }
+          HorizontalDivider()
+          Row(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            OutlinedButton(
+              onClick = onReset,
+              modifier = Modifier.weight(1f),
+            ) {
+              Text(text = stringResource(R.string.search_filter_reset))
+            }
+            Button(
+              onClick = onApply,
+              modifier = Modifier.weight(1f),
+            ) {
+              Text(text = stringResource(R.string.filter_apply))
+            }
+          }
+        }
       }
     }
   }
