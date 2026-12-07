@@ -1,0 +1,344 @@
+package com.example.data.remote.comic
+
+import com.example.data.remote.adult.CHROME_USER_AGENT
+import com.example.data.remote.common.HttpStatusException
+import com.example.data.remote.common.NetworkFailure
+import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.common.fetchTextCancellable
+import com.example.domain.model.ComicChapter
+import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicCountry
+import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicGenreOption
+import com.example.domain.model.ComicLanguage
+import com.example.domain.model.ComicListPage
+import com.example.domain.model.ComicPageImage
+import com.example.domain.model.ComicSort
+import com.example.domain.model.ComicSourceKind
+import com.example.domain.model.ComicStatus
+import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicType
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import kotlinx.coroutines.CancellationException
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 1.0.71: nhentai via API v2 — keyless through the adult proxy
+ * (the site itself is Cloudflare-challenged from datacenter
+ * routes, the API is not; verified live in the source research).
+ *
+ * Everything goes through `/api/v2/search`, because that is the
+ * endpoint whose sort really works (`/galleries?sort=` is ignored
+ * server-side) and whose query language carries the filters:
+ * `tag:"…"`, `language:…`, free text. The default language is
+ * English — the raw newest feed is mostly Japanese/Chinese
+ * galleries nobody here can read; the language filter overrides.
+ *
+ * Anonymous rate limits are low (roughly 8–15 req/min), so search
+ * pages and details are cached in memory for a few minutes and a
+ * 429 maps to the honest rate-limited failure, never a retry storm.
+ * Images: covers/thumbs on t.nhentai.net, pages on i.nhentai.net,
+ * both registered in AdultProxyHosts; Coil private cache only.
+ */
+class NhentaiComicClient(
+  private val okHttpClient: OkHttpClient,
+) : ComicSourceClient {
+
+  override val kind: ComicSourceKind = ComicSourceKind.NHENTAI
+
+  private data class Cached<T>(val value: T, val atMs: Long)
+
+  private val searchCache = LinkedHashMap<String, Cached<ComicListPage>>()
+  private val detailsCache = LinkedHashMap<String, Cached<ComicDetails>>()
+  private var genreCache: Cached<List<ComicGenreOption>>? = null
+
+  override fun supports(filters: ComicFilters): Boolean {
+    if (filters.type != null && filters.type != ComicType.MANGA) return false
+    if (filters.country != null && filters.country != ComicCountry.JAPAN) return false
+    // A gallery is a finished one-shot: ongoing/hiatus can never match.
+    if (filters.status != null && filters.status != ComicStatus.COMPLETED) return false
+    if (filters.genre != null && filters.genre.nhentaiTagName.isNullOrBlank()) return false
+    return true
+  }
+
+  override suspend fun search(
+    filters: ComicFilters,
+    page: Int,
+  ): NetworkResult<ComicListPage> {
+    val query = buildQuery(filters)
+    val sort = if (filters.sort == ComicSort.POPULAR) "popular" else "date"
+    val url =
+      "$API_BASE/search?query=${encode(query)}&page=$page&sort=$sort"
+    cached(searchCache, url)?.let { return NetworkResult.Success(it, fromCache = true) }
+    return try {
+      val root = JSONObject(fetch(url))
+      val result = root.optJSONArray("result") ?: JSONArray()
+      val items = ArrayList<ComicSummary>(result.length())
+      for (i in 0 until result.length()) {
+        result.optJSONObject(i)?.let { items.add(parseListItem(it)) }
+      }
+      val numPages = root.optInt("num_pages", page)
+      val listPage = ComicListPage(items = items, hasMore = page < numPages)
+      putCache(searchCache, url, listPage)
+      NetworkResult.Success(listPage)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  override suspend fun genreOptions(): NetworkResult<List<ComicGenreOption>> {
+    genreCache?.takeIf { System.currentTimeMillis() - it.atMs < CACHE_TTL_MS }?.let {
+      return NetworkResult.Success(it.value, fromCache = true)
+    }
+    return try {
+      // The most-used tags first (the endpoint sorts by count);
+      // one page of 120 is the filter vocabulary — fetching all
+      // ~4,800 tags would burn the anonymous rate limit for nothing.
+      val root = JSONObject(fetch("$API_BASE/tags/tag?page=1"))
+      val result = root.optJSONArray("result") ?: JSONArray()
+      val options = ArrayList<ComicGenreOption>(result.length())
+      for (i in 0 until result.length()) {
+        val tag = result.optJSONObject(i) ?: continue
+        val name = tag.optString("name").trim()
+        if (name.isBlank()) continue
+        options.add(
+          ComicGenreOption(
+            key = "nhentai:$name",
+            label = name,
+            nhentaiTagId = tag.optInt("id").takeIf { it > 0 },
+            nhentaiTagName = name,
+          )
+        )
+      }
+      genreCache = Cached(options, System.currentTimeMillis())
+      NetworkResult.Success(options)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  override suspend fun details(sourceKey: String): NetworkResult<ComicDetails> {
+    cached(detailsCache, sourceKey)?.let {
+      return NetworkResult.Success(it, fromCache = true)
+    }
+    return try {
+      val details = parseDetails(JSONObject(fetch("$API_BASE/galleries/$sourceKey")), sourceKey)
+      putCache(detailsCache, sourceKey, details)
+      NetworkResult.Success(details)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  override suspend fun chapter(
+    sourceKey: String,
+    chapterId: String,
+  ): NetworkResult<ComicChapterContent> {
+    // A gallery is one chapter: the details payload carries the pages.
+    return try {
+      val root = JSONObject(fetch("$API_BASE/galleries/$sourceKey"))
+      val pagesJson = root.optJSONArray("pages") ?: JSONArray()
+      val pages = ArrayList<ComicPageImage>(pagesJson.length())
+      for (i in 0 until pagesJson.length()) {
+        val page = pagesJson.optJSONObject(i) ?: continue
+        val path = page.optString("path").trim()
+        if (path.isBlank()) continue
+        pages.add(
+          ComicPageImage(
+            index = page.optInt("number", i + 1) - 1,
+            imageUrl = imageUrl(PAGE_HOST, path),
+            thumbnailUrl =
+              page.optString("thumbnail").trim().takeIf { it.isNotBlank() }
+                ?.let { imageUrl(THUMB_HOST, it) },
+            width = page.optInt("width").takeIf { it > 0 },
+            height = page.optInt("height").takeIf { it > 0 },
+          )
+        )
+      }
+      pages.sortBy { it.index }
+      NetworkResult.Success(
+        ComicChapterContent(
+          comicId = comicIdOf(kind, sourceKey),
+          chapter =
+            ComicChapter(
+              id = GALLERY_CHAPTER_ID,
+              number = 1.0,
+              title = "",
+              pageCount = pages.size,
+            ),
+          pages = pages,
+        )
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  private fun buildQuery(filters: ComicFilters): String {
+    val parts = ArrayList<String>()
+    filters.query.trim().takeIf { it.isNotBlank() }?.let { parts.add(it) }
+    filters.genre?.nhentaiTagName?.takeIf { it.isNotBlank() }?.let {
+      parts.add("tag:\"$it\"")
+    }
+    val language =
+      when (filters.language) {
+        ComicLanguage.JAPANESE -> "japanese"
+        ComicLanguage.ENGLISH, null -> "english"
+      }
+    parts.add("language:$language")
+    return parts.joinToString(" ")
+  }
+
+  private fun parseListItem(obj: JSONObject): ComicSummary {
+    val galleryId = obj.optLong("id").toString()
+    val thumbnail = obj.optString("thumbnail").trim()
+    return ComicSummary(
+      id = comicIdOf(kind, galleryId),
+      source = kind,
+      sourceKey = galleryId,
+      title =
+        obj.optString("english_title").trim()
+          .ifBlank { obj.optString("japanese_title").trim() },
+      coverUrl = thumbnail.takeIf { it.isNotBlank() }?.let { imageUrl(THUMB_HOST, it) },
+      type = ComicType.MANGA,
+      country = ComicCountry.JAPAN,
+      status = ComicStatus.COMPLETED,
+      pageCount = obj.optInt("num_pages").takeIf { it > 0 },
+      favorites = obj.optLong("num_favorites").takeIf { it > 0 },
+    )
+  }
+
+  private fun parseDetails(root: JSONObject, sourceKey: String): ComicDetails {
+    val title = root.optJSONObject("title")
+    val pretty = title?.optString("pretty")?.trim().orEmpty()
+    val english = title?.optString("english")?.trim().orEmpty()
+    val japanese = title?.optString("japanese")?.trim().orEmpty()
+    val coverPath = root.optJSONObject("cover")?.optString("path")?.trim().orEmpty()
+    val thumbPath = root.optJSONObject("thumbnail")?.optString("path")?.trim().orEmpty()
+    val tagsJson = root.optJSONArray("tags") ?: JSONArray()
+    val genres = ArrayList<String>()
+    val authors = ArrayList<String>()
+    val parodies = ArrayList<String>()
+    var language: String? = null
+    for (i in 0 until tagsJson.length()) {
+      val tag = tagsJson.optJSONObject(i) ?: continue
+      val name = tag.optString("name").trim()
+      if (name.isBlank()) continue
+      when (tag.optString("type")) {
+        "tag" -> genres.add(name)
+        "artist", "group" -> authors.add(name)
+        "parody" -> parodies.add(name)
+        "language" -> if (language == null && name != "translated") language = name
+      }
+    }
+    val pageCount = root.optInt("num_pages").takeIf { it > 0 }
+    val summary =
+      ComicSummary(
+        id = comicIdOf(kind, sourceKey),
+        source = kind,
+        sourceKey = sourceKey,
+        title = pretty.ifBlank { english }.ifBlank { japanese },
+        coverUrl =
+          coverPath.takeIf { it.isNotBlank() }?.let { imageUrl(THUMB_HOST, it) }
+            ?: thumbPath.takeIf { it.isNotBlank() }?.let { imageUrl(THUMB_HOST, it) },
+        type = ComicType.MANGA,
+        country = ComicCountry.JAPAN,
+        status = ComicStatus.COMPLETED,
+        genres = genres,
+        chapterCount = 1,
+        pageCount = pageCount,
+        favorites = root.optLong("num_favorites").takeIf { it > 0 },
+        updatedAtEpochSec = root.optLong("upload_date").takeIf { it > 0 },
+      )
+    return ComicDetails(
+      summary = summary,
+      alternateTitle = japanese.takeIf { it.isNotBlank() && it != summary.title },
+      // No synopsis on this source; the parody line is the honest
+      // closest thing and is labelled by the UI as the synopsis area
+      // only when present.
+      synopsis = parodies.takeIf { it.isNotEmpty() }?.joinToString(", "),
+      authors = authors.distinct(),
+      language = language,
+      chapters =
+        listOf(
+          ComicChapter(
+            id = GALLERY_CHAPTER_ID,
+            number = 1.0,
+            title = "",
+            publishedAtEpochSec = summary.updatedAtEpochSec,
+            pageCount = pageCount,
+          )
+        ),
+    )
+  }
+
+  private suspend fun fetch(url: String): String {
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("Accept", "application/json")
+        .header("User-Agent", CHROME_USER_AGENT)
+        .build()
+    return okHttpClient.fetchTextCancellable(request)
+  }
+
+  private fun <T> cached(cache: LinkedHashMap<String, Cached<T>>, key: String): T? {
+    val hit = cache[key] ?: return null
+    if (System.currentTimeMillis() - hit.atMs >= CACHE_TTL_MS) {
+      cache.remove(key)
+      return null
+    }
+    return hit.value
+  }
+
+  private fun <T> putCache(cache: LinkedHashMap<String, Cached<T>>, key: String, value: T) {
+    cache[key] = Cached(value, System.currentTimeMillis())
+    while (cache.size > CACHE_MAX_ENTRIES) {
+      cache.remove(cache.keys.first())
+    }
+  }
+
+  private fun mapFailure(e: Exception): NetworkFailure =
+    when (e) {
+      is HttpStatusException ->
+        when (e.code) {
+          404 -> NetworkFailure.NotFound(e)
+          429 -> NetworkFailure.RateLimited(cause = e)
+          else -> NetworkFailure.HttpError(e.code, e.message, e)
+        }
+      is UnknownHostException -> NetworkFailure.NoInternet(e)
+      is SocketTimeoutException -> NetworkFailure.Timeout(e)
+      is IOException -> NetworkFailure.NoInternet(e)
+      else -> NetworkFailure.Unknown(e)
+    }
+
+  private fun encode(value: String): String =
+    URLEncoder.encode(value, Charsets.UTF_8.name())
+
+  private fun imageUrl(host: String, path: String): String =
+    if (path.startsWith("http")) path else "https://$host/${path.trimStart('/')}"
+
+  companion object {
+    const val GALLERY_CHAPTER_ID = "gallery"
+    private const val API_BASE = "https://nhentai.net/api/v2"
+    private const val THUMB_HOST = "t.nhentai.net"
+    private const val PAGE_HOST = "i.nhentai.net"
+    private const val CACHE_TTL_MS = 5L * 60L * 1000L
+    private const val CACHE_MAX_ENTRIES = 24
+  }
+}
