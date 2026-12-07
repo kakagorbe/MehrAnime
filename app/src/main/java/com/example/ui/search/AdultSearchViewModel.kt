@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
+import com.example.data.remote.adult.AnimationGenres
 import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.adult.SexVideoSource
 import com.example.data.remote.common.NetworkResult
@@ -97,6 +98,26 @@ class AdultSearchViewModel(
   // rows belong to the old query. It never errors the UI: on failure
   // the Hanime rows simply stay the whole result.
   private var fallbackJob: Job? = null
+  // 1.0.83: animation search paging (hentai tab + animation/style
+  // genre). Same endless server paging shape as sex-video.
+  private var animationNextPage = 2
+  private var animationHasMore = false
+  private var animationLoadingMore = false
+  private var animationPageJob: Job? = null
+  private val animationSeenIds = HashSet<Int>()
+
+  private fun resetAnimationPaging() {
+    animationPageJob?.cancel()
+    animationPageJob = null
+    animationNextPage = 2
+    animationHasMore = false
+    animationLoadingMore = false
+    animationSeenIds.clear()
+  }
+
+  private fun isAnimationSearch(state: AdultSearchUiState): Boolean =
+    state.tab == AdultSearchTab.HENTAI &&
+      AnimationGenres.isAnimationSelection(state.selectedGenres)
 
   /** 1.0.36: forget the sex-video paging state (new search / tab switch). */
   private fun resetSexVideoPaging() {
@@ -196,6 +217,7 @@ class AdultSearchViewModel(
     }
     allResults = emptyList()
     resetSexVideoPaging()
+    resetAnimationPaging()
     fallbackJob?.cancel()
     fallbackJob = null
     // Locked (password dialog still up): switch the tab visually,
@@ -209,6 +231,7 @@ class AdultSearchViewModel(
     if (_uiState.value.tab == AdultSearchTab.COMIC) return
     searchJob?.cancel()
     sexVideoPageJob?.cancel()
+    animationPageJob?.cancel()
     fallbackJob?.cancel()
     fallbackJob = null
     searchJob =
@@ -235,6 +258,10 @@ class AdultSearchViewModel(
   fun loadMore() {
     if (_uiState.value.tab == AdultSearchTab.SEX_VIDEO) {
       loadMoreSexVideo()
+      return
+    }
+    if (isAnimationSearch(_uiState.value)) {
+      loadMoreAnimation()
       return
     }
     val visible = _uiState.value.results.size
@@ -287,6 +314,83 @@ class AdultSearchViewModel(
           )
         }
       }
+  }
+
+  /** 1.0.83: animation load-more — slice cache, else next server page. */
+  private fun loadMoreAnimation() {
+    val visible = _uiState.value.results.size
+    if (visible < allResults.size) {
+      val next = allResults.take(visible + ADULT_SEARCH_PAGE_SIZE)
+      _uiState.update {
+        it.copy(
+          results = next,
+          hasMoreResults = allResults.size > next.size || animationHasMore,
+        )
+      }
+      return
+    }
+    if (!animationHasMore || animationLoadingMore) return
+    animationLoadingMore = true
+    val generation = searchGeneration
+    val targetCount = visible + ADULT_SEARCH_PAGE_SIZE
+    animationPageJob?.cancel()
+    animationPageJob =
+      viewModelScope.launch {
+        fetchAnimationPagesUntil(
+          minCount = targetCount,
+          maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
+          generation = generation,
+        )
+        animationLoadingMore = false
+        if (generation != searchGeneration) return@launch
+        val nextVisible = allResults.take(targetCount)
+        _uiState.update {
+          it.copy(
+            results = nextVisible,
+            hasMoreResults =
+              allResults.size > nextVisible.size || animationHasMore,
+          )
+        }
+      }
+  }
+
+  private suspend fun fetchAnimationPagesUntil(
+    minCount: Int,
+    maxPages: Int,
+    generation: Int,
+  ): Boolean {
+    var fetched = 0
+    while (
+      allResults.size < minCount &&
+        animationHasMore &&
+        fetched < maxPages &&
+        generation == searchGeneration
+    ) {
+      val state = _uiState.value
+      when (
+        val result =
+          animeRepository.searchAnimationCatalog(
+            query = state.query,
+            selectedGenres = state.selectedGenres,
+            page = animationNextPage,
+          )
+      ) {
+        is NetworkResult.Success -> {
+          if (generation != searchGeneration) return true
+          val fresh =
+            result.data.results.filter { item -> animationSeenIds.add(item.id) }
+          allResults = allResults + fresh
+          animationNextPage += 1
+          animationHasMore = result.data.hasMore
+          fetched += 1
+        }
+        is NetworkResult.Error -> {
+          animationHasMore = false
+          return false
+        }
+      }
+    }
+    return true
   }
 
   /** 1.0.35b: open the filter popup (draft seeded from applied). */
@@ -507,6 +611,7 @@ class AdultSearchViewModel(
     // 1.0.36: a new search drops any in-flight sex-video page fetch;
     // the paging state is re-seeded from the page-1 result below.
     sexVideoPageJob?.cancel()
+    animationPageJob?.cancel()
     // 1.0.59: a new search drops any in-flight fallback search — its
     // rows belong to the old query.
     fallbackJob?.cancel()
@@ -556,6 +661,67 @@ class AdultSearchViewModel(
           if (generation != searchGeneration) return
           sexVideoHasMore = false
           sexVideoLoadingMore = false
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              isCatalogLoading = false,
+              isUnreachable = true,
+            )
+          }
+        }
+      }
+      return
+    }
+    if (isAnimationSearch(state)) {
+      // Keep the real Hanime genre vocabulary available beside the
+      // synthetic animation/style keys.
+      if (state.genreCounts.isEmpty()) {
+        val countsResult =
+          animeRepository.searchAdultCatalog(query = "", genres = emptySet())
+        if (generation != searchGeneration) return
+        if (countsResult is NetworkResult.Success) {
+          _uiState.update { it.copy(genreCounts = countsResult.data.genreCounts) }
+        }
+      }
+      when (
+        val result =
+          animeRepository.searchAnimationCatalog(
+            query = state.query,
+            selectedGenres = state.selectedGenres,
+            page = 1,
+          )
+      ) {
+        is NetworkResult.Success -> {
+          if (generation != searchGeneration) return
+          allResults = result.data.results
+          animationNextPage = 2
+          animationHasMore = result.data.hasMore
+          animationLoadingMore = false
+          animationSeenIds.clear()
+          animationSeenIds.addAll(allResults.map { it.id })
+          if (allResults.size < ADULT_SEARCH_PAGE_SIZE && animationHasMore) {
+            fetchAnimationPagesUntil(
+              minCount = ADULT_SEARCH_PAGE_SIZE,
+              maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
+              generation = generation,
+            )
+            if (generation != searchGeneration) return
+          }
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              isCatalogLoading = false,
+              results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
+              hasMoreResults =
+                allResults.size > ADULT_SEARCH_PAGE_SIZE || animationHasMore,
+              isUnreachable = false,
+            )
+          }
+        }
+        is NetworkResult.Error -> {
+          if (generation != searchGeneration) return
+          animationHasMore = false
+          animationLoadingMore = false
           _uiState.update {
             it.copy(
               isLoading = false,
