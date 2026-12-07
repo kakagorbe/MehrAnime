@@ -347,8 +347,20 @@ class MultpornComicClient(
       if (title.isBlank()) continue
       val categories =
         CATEGORY_LINK_REGEX.findAll(chunk).map { it.groupValues[1] } +
-          CATEGORY_HENTAI_LINK_REGEX.findAll(chunk).map { it.groupValues[1] }
-      val categoryList = categories.distinct().toList()
+          CATEGORY_HENTAI_LINK_REGEX.findAll(chunk).map { it.groupValues[1] } +
+          // 1.0.77: taxonomy/ongoing cards name their categories
+          // as plain text ("Creampie, Animals, Aliens"), not
+          // links, so the link-only parse let blacklisted cards
+          // into genre browsing whose details then refused
+          // (Amin's "A day at the beach": card shown, details
+          // NotFound). Read the text form too.
+          textCategories(chunk)
+      val categoryList =
+        categories
+          .map { it.trim().lowercase().replace(' ', '_') }
+          .filter { it.isNotBlank() }
+          .distinct()
+          .toList()
       if (categoryList.any { comicTagBlacklisted(it) }) continue
       val cover =
         comicFirstGroup(chunk, PREVIEW_IMG_REGEX)
@@ -383,6 +395,24 @@ class MultpornComicClient(
       )
     }
     return items
+  }
+
+  /**
+   * Plain-text category names from a card's category field
+   * (taxonomy/ongoing markup): the h5/span field-content with
+   * tags stripped, comma-split. Link-form cards yield their
+   * labels here too; the caller dedupes by slug form.
+   */
+  private fun textCategories(chunk: String): List<String> {
+    val names = ArrayList<String>()
+    for (field in CATEGORY_TEXT_REGEX.findAll(chunk)) {
+      val text = comicStripHtml(field.groupValues[1])
+      for (part in text.split(',')) {
+        val name = part.trim().removeSuffix("...").trim()
+        if (name.isNotBlank()) names.add(name)
+      }
+    }
+    return names
   }
 
   private fun parseDetails(html: String, sourceKey: String): ParsedDetails {
@@ -538,6 +568,10 @@ class MultpornComicClient(
       Regex("href=\"/category/([a-z0-9_]+)(?:\\?[^\"]*)?\"")
     private val CATEGORY_HENTAI_LINK_REGEX =
       Regex("href=\"/category_hentai/([a-z0-9_]+)(?:\\?[^\"]*)?\"")
+    private val CATEGORY_TEXT_REGEX =
+      Regex(
+        "field-(?:h-)?category\">\\s*<(?:h5|span) class=\"field-content\">([\\s\\S]*?)</(?:h5|span)>",
+      )
     private val VIEWS_REGEX = Regex("Views:\\s*([\\d,]+)")
     private val RATING_REGEX = Regex("Average:\\s*(?:<span[^>]*>)?\\s*([\\d.]+)")
     private val DATE_REGEX =
