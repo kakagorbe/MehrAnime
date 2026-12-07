@@ -40,6 +40,7 @@ import com.example.R
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicType
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianDigitsString
@@ -197,6 +198,7 @@ fun LazyListScope.comicPosterCarouselSection(
   }
   item(key = "adults_comics_row") {
     LazyRow(
+      state = rememberStableLazyListState("home_row_adults_comics_scroll"),
       contentPadding = PaddingValues(horizontal = 16.dp),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
       modifier = Modifier.fillMaxWidth().testTag("adults_comics_carousel"),
