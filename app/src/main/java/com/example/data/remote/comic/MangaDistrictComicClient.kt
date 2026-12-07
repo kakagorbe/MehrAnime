@@ -80,7 +80,10 @@ class MangaDistrictComicClient(
     if (filters.language != null && filters.language != ComicLanguage.ENGLISH) {
       return false
     }
-    if (filters.genre != null && filters.genre.mangaDistrictSlug.isNullOrBlank()) {
+    // 1.0.79: multi-genre AND — every picked genre must carry
+    // a slug here; the advanced search ANDs genre[] params
+    // (live-verified: aliens+demons returns the intersection).
+    if (filters.genres.any { it.mangaDistrictSlug.isNullOrBlank() }) {
       return false
     }
     return true
@@ -109,12 +112,15 @@ class MangaDistrictComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlug = filters.genre?.mangaDistrictSlug?.takeIf { it.isNotBlank() }
+    val genreSlugs =
+      filters.genres.mapNotNull { it.mangaDistrictSlug?.takeIf { s -> s.isNotBlank() } }
     val params = ArrayList<String>()
     params.add("s=" + comicEncode(filters.query.trim()))
     params.add("post_type=wp-manga")
-    if (genreSlug != null) {
+    for (genreSlug in genreSlugs) {
       params.add("genre%5B%5D=" + comicEncode(genreSlug))
+    }
+    if (genreSlugs.isNotEmpty()) {
       params.add("op=1")
     }
     statusParam(filters.status)?.let { params.add("status%5B%5D=$it") }
