@@ -1,6 +1,7 @@
 package com.example.data.remote.adult
 
 import android.util.Base64
+import com.example.data.remote.common.AdultContentBlacklist
 import com.example.data.remote.common.AdultProxyHosts
 import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkFailure
@@ -10,6 +11,7 @@ import com.example.data.remote.streaming.StreamAudioType
 import com.example.data.remote.streaming.StreamLink
 import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.streaming.normalizeQualityLabel
+import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -30,38 +32,6 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
-/** 1.0.83: animation styles selectable in the hentai genre filter. */
-enum class AnimationStyle(val key: String) {
-  THREE_D("animation:3d"),
-  MMD("animation:mmd"),
-  TWO_D("animation:2d"),
-  SFM("animation:sfm"),
-  BLENDER("animation:blender"),
-  GAME_PARODY("animation:game-parody"),
-}
-
-/**
- * 1.0.83: synthetic hentai-search genre keys for animation. The
- * colon form cannot collide with a real Hanime tag. Selecting the
- * plain animation key or any style routes the hentai tab to the
- * animation sources; ordinary Hanime genres selected beside them
- * stay required tags on the animation items (verified from detail
- * tags), never a silently ignored filter.
- */
-object AnimationGenres {
-  const val ANIMATION = "animation"
-  val STYLE_KEYS: Set<String> = AnimationStyle.entries.map { it.key }.toSet()
-
-  fun isAnimationSelection(selected: Set<String>): Boolean =
-    ANIMATION in selected || selected.any { it in STYLE_KEYS }
-
-  fun styles(selected: Set<String>): Set<AnimationStyle> =
-    AnimationStyle.entries.filter { it.key in selected }.toSet()
-
-  fun ordinary(selected: Set<String>): Set<String> =
-    selected - ANIMATION - STYLE_KEYS
-}
-
 /** One animation video/series from one animation source. */
 data class AnimationItem(
   val source: StreamingSource,
@@ -75,6 +45,7 @@ data class AnimationItem(
   val tags: List<String> = emptyList(),
   val episodeNumber: Int = 1,
   val description: String? = null,
+  val isAiGenerated: Boolean = false,
 )
 
 data class AnimationPage(
@@ -97,14 +68,6 @@ data class AnimationDetails(
  * innocent words such as "grape" and "childhood friend" survive.
  */
 internal object AnimationBlacklist {
-  private val exactPhrases =
-    setOf(
-      "lolcanone",
-    )
-  private val stems =
-    setOf(
-      "lolcanone",
-    )
   private val sourceNames =
     setOf(
       "rule34video", "porn3dx", "rulevid", "xvideos", "xhamster",
@@ -112,52 +75,14 @@ internal object AnimationBlacklist {
       "rule34tube", "rule34 tube",
     )
 
-  fun normalize(value: String): String {
-    val out = StringBuilder(value.length)
-    var lastWasSpace = true
-    for (ch in value.lowercase()) {
-      if (ch.isLetterOrDigit()) {
-        out.append(ch)
-        lastWasSpace = false
-      } else if (!lastWasSpace) {
-        out.append(' ')
-        lastWasSpace = true
-      }
-    }
-    return out.toString().trim()
-  }
+  fun normalize(value: String): String =
+    AdultContentBlacklist.normalize(value)
 
-  private fun collapseRuns(value: String, minRun: Int): String {
-    val out = StringBuilder(value.length)
-    var i = 0
-    while (i < value.length) {
-      var j = i + 1
-      while (j < value.length && value[j] == value[i]) j++
-      val run = j - i
-      if (run >= minRun && value[i].isLetter()) out.append(value[i])
-      else out.append(value.substring(i, j))
-      i = j
-    }
-    return out.toString()
-  }
+  fun isBlockedText(value: String): Boolean =
+    AdultContentBlacklist.isBlockedText(value)
 
-  fun isBlockedText(value: String): Boolean {
-    val normalized = normalize(value)
-    if (normalized.isBlank()) return false
-    val candidates =
-      setOf(
-        normalized,
-        collapseRuns(normalized, 3),
-        collapseRuns(normalized, 2),
-      )
-    return candidates.any { candidate ->
-      val padded = " $candidate "
-      exactPhrases.any { phrase -> " $phrase " in padded } ||
-        candidate.split(' ').any { it in stems }
-    }
-  }
-
-  fun isBlockedTags(tags: List<String>): Boolean = tags.any { isBlockedText(it) }
+  fun isBlockedTags(tags: List<String>): Boolean =
+    AdultContentBlacklist.isBlockedTags(tags)
 
   fun cleanTags(tags: List<String>): List<String> =
     tags
@@ -192,51 +117,66 @@ class AnimationApiClient(
   private val hentaigasm: HentaigasmApiClient? = null,
   private val watchHentai: WatchHentaiApiClient? = null,
   private val hentaiMama: HentaiMamaApiClient? = null,
+  vocabularyCacheDir: File? = null,
 ) {
+  private val vocabularyClient =
+    AnimationVocabularyClient(okHttpClient, vocabularyCacheDir)
+
   private data class SourcePage(
     val items: List<AnimationItem>,
     val rawCount: Int,
     val hasMore: Boolean,
-    val servedStyles: Set<AnimationStyle> = emptySet(),
+    val servedOptionKeys: Set<String> = emptySet(),
+    val animationProven: Boolean = true,
     val failed: Boolean = false,
   )
 
   suspend fun fetchFeed(page: Int): NetworkResult<AnimationPage> =
-    fetchPage(query = "", styles = emptySet(), ordinary = emptySet(), page = page)
+    fetchPage(query = "", selected = emptyList(), page = page)
 
   suspend fun search(
     query: String,
-    selectedGenres: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): NetworkResult<AnimationPage> =
-    fetchPage(
-      query = query.trim(),
-      styles = AnimationGenres.styles(selectedGenres),
-      ordinary = AnimationGenres.ordinary(selectedGenres),
-      page = page,
-    )
+    fetchPage(query = query.trim(), selected = selected, page = page)
+
+  fun popularVocabulary(): List<AnimationVocabularyOption> =
+    vocabularyClient.popularOptions()
+
+  suspend fun searchVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    vocabularyClient.searchVocabulary(query)
+
+  suspend fun suggestVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    vocabularyClient.suggest(query)
 
   private suspend fun fetchPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): NetworkResult<AnimationPage> {
     return try {
       val safePage = page.coerceAtLeast(1)
+      val cleanSelected =
+        selected.filter { !AnimationVocabulary.isBlocked(it) }
       val pages =
         coroutineScope {
           listOf(
-            async { capped { rule34VideoPage(query, styles, ordinary, safePage) } },
-            async { capped { porn3dxPage(query, styles, ordinary, safePage) } },
-            async { capped { rulevidPage(query, styles, ordinary, safePage) } },
-            async { capped { rule34TubePage(query, styles, ordinary, safePage) } },
-            async { capped { xVideosPage(query, styles, ordinary, safePage) } },
-            async { capped { xHamsterPage(query, styles, ordinary, safePage) } },
-            async { capped { epornerPage(query, styles, ordinary, safePage) } },
-            async { capped { hentaigasmPage(query, styles, ordinary, safePage) } },
-            async { capped { watchHentaiPage(query, styles, ordinary, safePage) } },
-            async { capped { hentaiMamaPage(query, styles, ordinary, safePage) } },
+            async { capped { rule34VideoPage(query, cleanSelected, safePage) } },
+            async { capped { porn3dxPage(query, cleanSelected, safePage) } },
+            // rulevid is out of the feed/search merge until it is
+            // proved again; old registered items still open below.
+            async { capped { rule34TubePage(query, cleanSelected, safePage) } },
+            async { capped { xVideosPage(query, cleanSelected, safePage) } },
+            async { capped { xHamsterPage(query, cleanSelected, safePage) } },
+            async { capped { epornerPage(query, cleanSelected, safePage) } },
+            async { capped { hentaigasmPage(query, cleanSelected, safePage) } },
+            async { capped { watchHentaiPage(query, cleanSelected, safePage) } },
+            async { capped { hentaiMamaPage(query, cleanSelected, safePage) } },
           ).awaitAll()
         }
       if (pages.all { it.failed }) {
@@ -246,11 +186,17 @@ class AnimationApiClient(
         pages.map { sourcePage ->
           verifyCandidates(
             items = sourcePage.items,
-            requiredStyles = styles - sourcePage.servedStyles,
-            ordinary = ordinary,
+            required =
+              cleanSelected.filter { it.key !in sourcePage.servedOptionKeys },
+            requireAnimationProof = !sourcePage.animationProven,
           )
         }
-      val merged = mergePages(verifiedLists, query)
+      val merged =
+        mergePages(
+          lists = verifiedLists,
+          query = query,
+          aiSelected = cleanSelected.any { it.key == "ai-generated" },
+        )
       NetworkResult.Success(
         AnimationPage(
           items = merged.take(MAX_MERGED_PAGE_ITEMS),
@@ -276,36 +222,37 @@ class AnimationApiClient(
   }
 
   /**
-   * Styles a source could not serve server-side and ordinary
-   * Hanime genres are proven from detail tags. Candidates whose
-   * list tags already prove everything skip the detail fetch;
-   * the rest are verified in small parallel chunks and dropped
-   * when the proof is missing — never faked.
+   * Options a source could not serve server-side are proven
+   * from detail tags. Candidates whose list tags already prove
+   * everything skip the detail fetch; the rest are verified in
+   * small parallel chunks and dropped when proof is missing —
+   * never faked. Fuzzy tube search also has to prove the item
+   * is animation at all, so real film cannot leak in.
    */
   private suspend fun verifyCandidates(
     items: List<AnimationItem>,
-    requiredStyles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    required: List<AnimationVocabularyOption>,
+    requireAnimationProof: Boolean,
   ): List<AnimationItem> {
     val clean =
       items.filter {
         !AnimationBlacklist.isBlockedText(it.title) &&
           !AnimationBlacklist.isBlockedTags(it.tags)
       }
-    if (requiredStyles.isEmpty() && ordinary.isEmpty()) return clean
+    if (required.isEmpty() && !requireAnimationProof) return clean
     val out = ArrayList<AnimationItem>()
     for (chunk in clean.take(MAX_VERIFY_CANDIDATES).chunked(VERIFY_CHUNK_SIZE)) {
       val checked =
         coroutineScope {
           chunk.map { item ->
             async {
-              if (matchesRequired(item, requiredStyles, ordinary)) {
+              if (matchesRequired(item, required, requireAnimationProof)) {
                 item
               } else {
                 when (val details = fetchDetails(item)) {
                   is NetworkResult.Success ->
                     details.data.item.takeIf {
-                      matchesRequired(it, requiredStyles, ordinary)
+                      matchesRequired(it, required, requireAnimationProof)
                     }
                   is NetworkResult.Error -> null
                 }
@@ -320,79 +267,163 @@ class AnimationApiClient(
 
   private fun matchesRequired(
     item: AnimationItem,
-    requiredStyles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    required: List<AnimationVocabularyOption>,
+    requireAnimationProof: Boolean,
   ): Boolean =
-    requiredStyles.all { matchesStyle(item, it) } &&
-      ordinary.all { genre -> matchesOrdinaryGenre(item, genre) }
+    (!requireAnimationProof || hasAnimationProof(item)) &&
+      required.all { option -> matchesOption(item, option) }
 
-  private fun matchesStyle(item: AnimationItem, style: AnimationStyle): Boolean {
-    val synonyms =
-      when (style) {
-        AnimationStyle.THREE_D -> listOf("3d", "3d animation", "cgi")
-        AnimationStyle.MMD -> listOf("mmd", "mikumikudance")
-        AnimationStyle.TWO_D -> listOf("2d", "2d animation")
-        AnimationStyle.SFM -> listOf("sfm", "source filmmaker")
-        AnimationStyle.BLENDER -> listOf("blender")
-        AnimationStyle.GAME_PARODY ->
-          listOf("parody", "game parody", "video game", "game animation")
-      }
-    val haystacks =
-      listOf(item.title) + item.tags
-    return haystacks.any { text ->
-      val normalized = AnimationBlacklist.normalize(text)
-      val padded = " $normalized "
-      synonyms.any { synonym -> " $synonym " in padded }
-    }
-  }
-
-  private fun matchesOrdinaryGenre(item: AnimationItem, genre: String): Boolean {
-    val wanted = AnimationBlacklist.normalize(genre)
-    if (wanted.isBlank()) return true
+  private fun hasAnimationProof(item: AnimationItem): Boolean {
+    val forms =
+      listOf(
+        "animation", "animated", "cartoon", "3d", "2d", "mmd",
+        "sfm", "source filmmaker", "blender", "hentai", "anime",
+        "ai generated",
+      )
     return item.tags.any { tag ->
       val normalized = AnimationBlacklist.normalize(tag)
-      normalized == wanted || " $wanted " in " $normalized "
+      forms.any { form -> " $form " in " $normalized " }
     }
   }
 
+  private fun matchesOption(
+    item: AnimationItem,
+    option: AnimationVocabularyOption,
+  ): Boolean {
+    val wanted =
+      option.proofForms
+        .map { AnimationBlacklist.normalize(it) }
+        .filter { it.isNotBlank() }
+        .toSet()
+    if (wanted.isEmpty()) return false
+    val tagForms =
+      item.tags.map { AnimationBlacklist.normalize(it) }
+    if (tagForms.any { tag ->
+        wanted.any { form -> tag == form || " $form " in " $tag " }
+      }
+    ) {
+      return true
+    }
+    // Style/franchise/character names in the title are real
+    // proof; ordinary genres must come from tags, never from a
+    // title word that happens to match.
+    if (option.group == AnimationVocabularyGroup.STYLE ||
+      option.group == AnimationVocabularyGroup.FRANCHISE ||
+      option.group == AnimationVocabularyGroup.CHARACTER
+    ) {
+      val title = AnimationBlacklist.normalize(item.title)
+      return wanted.any { form -> " $form " in " $title " }
+    }
+    return false
+  }
+
+  private fun isAiItem(item: AnimationItem): Boolean {
+    if (item.isAiGenerated) return true
+    val forms = listOf("ai generated", "ai porn", "ai animation")
+    val haystacks = listOf(item.title) + item.tags
+    return haystacks.any { text ->
+      val normalized = AnimationBlacklist.normalize(text)
+      forms.any { form -> " $form " in " $normalized " }
+    }
+  }
+
+  private fun strongTitleKey(title: String): String {
+    val stop =
+      setOf(
+        "episode", "ep", "part", "chapter", "volume", "vol",
+        "season", "hd", "full", "video", "animation", "animated",
+        "3d", "2d", "1080p", "720p", "480p", "4k", "60fps",
+      )
+    val tokens =
+      AnimationBlacklist.normalize(title)
+        .split(' ')
+        .filter { it.isNotBlank() && it !in stop }
+        .dropLastWhile { token ->
+          token.all { it.isDigit() } &&
+            (token.length <= 3 || token.toIntOrNull() in 1990..2099)
+        }
+    return tokens.joinToString(" ")
+  }
+
+  /**
+   * Diverse merge: round-robin interleaving with a per-source
+   * share cap, stronger dedupe (id, exact title, strong title
+   * and a per-series cap), and an AI cap in the default feed.
+   * No global date sort — undated sources keep their share.
+   * Caps backfill only when the page would otherwise be thin.
+   */
   private fun mergePages(
     lists: List<List<AnimationItem>>,
     query: String,
+    aiSelected: Boolean,
   ): List<AnimationItem> {
-    val roundRobin = ArrayList<AnimationItem>()
-    val maxSize = lists.maxOfOrNull { it.size } ?: 0
-    for (index in 0 until maxSize) {
-      for (list in lists) {
-        list.getOrNull(index)?.let { roundRobin.add(it) }
-      }
-    }
     val seenIds = HashSet<String>()
     val seenTitles = HashSet<String>()
-    val deduped =
-      roundRobin.filter { item ->
-        val idKey =
-          item.source.name + "|" +
-            item.rawId.ifBlank { item.pageUrl }
-        val titleKey = AnimationBlacklist.normalize(item.title)
-        val idFresh = seenIds.add(idKey)
-        val titleFresh = titleKey.isBlank() || seenTitles.add(titleKey)
-        idFresh && titleFresh
+    val seenStrongTitles = HashSet<String>()
+    val seriesCounts = HashMap<String, Int>()
+    val sourceCounts = HashMap<StreamingSource, Int>()
+    val out = ArrayList<AnimationItem>()
+    var aiCount = 0
+
+    fun tryAdd(
+      item: AnimationItem,
+      sourceCap: Int,
+      aiCap: Int,
+    ): Boolean {
+      val sourceCount = sourceCounts[item.source] ?: 0
+      if (sourceCount >= sourceCap) return false
+      val ai = isAiItem(item)
+      if (ai && !aiSelected && aiCount >= aiCap) return false
+      val idKey =
+        item.source.name + "|" + item.rawId.ifBlank { item.pageUrl }
+      if (idKey in seenIds) return false
+      val titleKey = AnimationBlacklist.normalize(item.title)
+      if (titleKey.isNotBlank() && titleKey in seenTitles) return false
+      val strongKey = strongTitleKey(item.title)
+      if (strongKey.length >= 12 && strongKey in seenStrongTitles) {
+        return false
       }
-    val queryTokens = queryTokens(query)
-    return if (queryTokens.isEmpty()) {
-      deduped.sortedWith(
-        compareByDescending<AnimationItem> {
-          it.publishedAtUnix ?: Long.MIN_VALUE
-        },
-      )
-    } else {
-      deduped.sortedWith(
-        compareByDescending<AnimationItem> { item ->
-          val titleTokens =
-            AnimationBlacklist.normalize(item.title).split(' ').toSet()
-          queryTokens.count { it in titleTokens }
-        }.thenByDescending { it.publishedAtUnix ?: Long.MIN_VALUE },
-      )
+      val seriesKey =
+        strongKey.split(' ').filter { it.isNotBlank() }
+          .take(3).joinToString(" ")
+      val seriesCount = seriesCounts[seriesKey] ?: 0
+      if (seriesKey.isNotBlank() && seriesCount >= MAX_PER_SERIES) {
+        return false
+      }
+      seenIds.add(idKey)
+      if (titleKey.isNotBlank()) seenTitles.add(titleKey)
+      if (strongKey.length >= 12) seenStrongTitles.add(strongKey)
+      if (seriesKey.isNotBlank()) {
+        seriesCounts[seriesKey] = seriesCount + 1
+      }
+      sourceCounts[item.source] = sourceCount + 1
+      if (ai) aiCount += 1
+      out.add(item)
+      return true
+    }
+
+    fun roundRobin(sourceCap: Int, aiCap: Int) {
+      val maxSize = lists.maxOfOrNull { it.size } ?: 0
+      for (index in 0 until maxSize) {
+        for (list in lists) {
+          list.getOrNull(index)?.let { tryAdd(it, sourceCap, aiCap) }
+        }
+      }
+    }
+
+    roundRobin(MAX_PER_SOURCE, MAX_AI_DEFAULT)
+    if (out.size < MAX_MERGED_PAGE_ITEMS) {
+      roundRobin(Int.MAX_VALUE, MAX_AI_DEFAULT)
+    }
+    if (out.size < MIN_MERGED_PAGE_ITEMS) {
+      roundRobin(Int.MAX_VALUE, Int.MAX_VALUE)
+    }
+    val tokens = queryTokens(query)
+    if (tokens.isEmpty()) return out
+    return out.sortedByDescending { item ->
+      val titleTokens =
+        AnimationBlacklist.normalize(item.title).split(' ').toSet()
+      tokens.count { it in titleTokens }
     }
   }
 
@@ -402,58 +433,55 @@ class AnimationApiClient(
 
   private suspend fun rule34VideoPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
     val categoryIds =
       mapOf(
-        AnimationStyle.THREE_D to 199,
-        AnimationStyle.TWO_D to 214,
-        AnimationStyle.MMD to 92,
-        AnimationStyle.BLENDER to 8610,
-        AnimationStyle.SFM to 8614,
+        "3d" to 199,
+        "2d" to 214,
+        "mmd" to 92,
+        "blender" to 8610,
+        "sfm" to 8614,
       )
-    val categorySlugs =
-      mapOf(
-        AnimationStyle.THREE_D to "3d",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.BLENDER to "blender",
-        AnimationStyle.SFM to "source-filmmaker",
-      )
-    val served = styles.filter { it in categoryIds }.toMutableSet()
-    var searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
-    if (AnimationStyle.GAME_PARODY in styles) {
-      searchTerms = listOf(searchTerms, "parody")
-        .filter { it.isNotBlank() }.joinToString(" ").trim()
-      served.add(AnimationStyle.GAME_PARODY)
-    }
-    val ids = styles.mapNotNull { categoryIds[it] }
+    val slugs =
+      selected.mapNotNull { option ->
+        option.rule34VideoSlug?.takeIf { it.isNotBlank() }
+          ?.let { option to it }
+      }
+    val allHaveSlugs = slugs.size == selected.size
+    val served =
+      when {
+        selected.isEmpty() -> emptySet()
+        query.isBlank() && selected.size == 1 && allHaveSlugs ->
+          setOf(selected.first().key)
+        allHaveSlugs ->
+          selected.filter { !it.rule34VideoIsCategory }
+            .map { it.key }.toSet()
+        else -> emptySet()
+      }
     val url =
       when {
-        searchTerms.isBlank() && styles.isEmpty() ->
+        query.isBlank() && selected.isEmpty() ->
           if (page <= 1) "$RULE34VIDEO_BASE/latest-updates/"
           else "$RULE34VIDEO_BASE/latest-updates/$page/"
-        searchTerms.isBlank() && styles.size == 1 && styles.first() in categorySlugs -> {
-          val slug = categorySlugs.getValue(styles.first())
-          if (page <= 1) "$RULE34VIDEO_BASE/categories/$slug/"
-          else "$RULE34VIDEO_BASE/categories/$slug/$page/"
-        }
-        searchTerms.isBlank() && ids.isNotEmpty() -> {
-          val first = styles.first { it in categorySlugs }
-          val slug = categorySlugs.getValue(first)
-          val base =
-            if (page <= 1) "$RULE34VIDEO_BASE/categories/$slug/"
-            else "$RULE34VIDEO_BASE/categories/$slug/$page/"
-          base + "?category_ids=all," + ids.joinToString(",")
+        query.isBlank() && selected.size == 1 && allHaveSlugs -> {
+          val option = selected.first()
+          val slug = slugs.first().second
+          val kind = if (option.rule34VideoIsCategory) "categories" else "tags"
+          if (page <= 1) "$RULE34VIDEO_BASE/$kind/$slug/"
+          else "$RULE34VIDEO_BASE/$kind/$slug/$page/"
         }
         else -> {
-          val encoded = encodeQuery(searchTerms)
+          val terms =
+            (listOf(query) + selected.map { option ->
+              option.rule34VideoSlug ?: option.label
+            }).filter { it.isNotBlank() }
+              .joinToString("+") { encodePathSegment(it) }
           val base =
-            if (page <= 1) "$RULE34VIDEO_BASE/search/$encoded/"
-            else "$RULE34VIDEO_BASE/search/$encoded/$page/"
+            if (page <= 1) "$RULE34VIDEO_BASE/search/$terms/"
+            else "$RULE34VIDEO_BASE/search/$terms/$page/"
+          val ids = selected.mapNotNull { categoryIds[it.key] }
           val params = ArrayList<String>()
           params.add("sort_by=post_date")
           if (ids.isNotEmpty()) {
@@ -506,46 +534,56 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.size >= 10,
-      servedStyles = served,
+      servedOptionKeys = served,
     )
   }
 
   private suspend fun porn3dxPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
-    val tagIds =
+    val knownTagIds =
       mapOf(
-        AnimationStyle.THREE_D to 404,
-        AnimationStyle.TWO_D to 5807,
-        AnimationStyle.MMD to 2705,
-        AnimationStyle.SFM to 1564,
-        AnimationStyle.BLENDER to 535,
+        "3d" to 404L,
+        "2d" to 5807L,
+        "mmd" to 2705L,
+        "sfm" to 1564L,
+        "blender" to 535L,
       )
-    val served = mutableSetOf<AnimationStyle>()
-    var searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
-    if (AnimationStyle.GAME_PARODY in styles) {
-      searchTerms = listOf(searchTerms, "parody")
-        .filter { it.isNotBlank() }.joinToString(" ").trim()
-      served.add(AnimationStyle.GAME_PARODY)
-    }
+    val served = mutableSetOf<String>()
     val url =
       when {
-        searchTerms.isNotBlank() ->
-          "$PORN3DX_BASE/api/search/posts?q=" + encodeQuery(searchTerms) +
-            "&sort=latest&type=video&page=$page"
-        styles.isEmpty() ->
-          "$PORN3DX_BASE/api/explore?sort=latest&type=video&page=$page"
-        else -> {
-          val first = styles.firstOrNull { it in tagIds }
-            ?: return SourcePage(emptyList(), 0, false)
-          served.add(first)
-          "$PORN3DX_BASE/api/explore?tagId=" + tagIds.getValue(first) +
-            "&sort=latest&type=video&page=$page"
+        selected.size > 1 -> {
+          // No server-side multi-tag AND exists here, and feed
+          // items carry no tag list to prove one client-side.
+          // Stepping aside beats serving an OR search as AND.
+          return SourcePage(emptyList(), 0, false)
         }
+        selected.size == 1 -> {
+          val option = selected.first()
+          val tagId =
+            option.porn3dxTagId ?: knownTagIds[option.key]
+              ?: vocabularyClient.resolvePorn3dxTagId(option)
+          if (tagId != null) {
+            served.add(option.key)
+            "$PORN3DX_BASE/api/explore?tagId=$tagId" +
+              "&sort=latest&type=video&page=$page"
+          } else {
+            // Unresolved tag: text search candidates, with the
+            // selected option still to prove from details.
+            val terms =
+              listOf(query, option.label)
+                .filter { it.isNotBlank() }.joinToString(" ")
+            "$PORN3DX_BASE/api/search/posts?q=" + encodeQuery(terms) +
+              "&sort=latest&type=video&page=$page"
+          }
+        }
+        query.isNotBlank() ->
+          "$PORN3DX_BASE/api/search/posts?q=" + encodeQuery(query) +
+            "&sort=latest&type=video&page=$page"
+        else ->
+          "$PORN3DX_BASE/api/explore?sort=latest&type=video&page=$page"
       }
     val body = fetchText(url, "$PORN3DX_BASE/")
     val root = JSONObject(body)
@@ -574,6 +612,7 @@ class AnimationApiClient(
             posterUrl = poster,
             views = obj.optLong("viewCount", 0L),
             publishedAtUnix = parsePublishedAt(obj.opt("publishedAt")),
+            isAiGenerated = obj.optBoolean("isAi", false),
           ),
         )
       }
@@ -582,130 +621,7 @@ class AnimationApiClient(
       items = filterByQuery(items, query),
       rawCount = array?.length() ?: items.size,
       hasMore = root.optBoolean("hasMore", items.size >= 30),
-      servedStyles = served,
-    )
-  }
-
-  private suspend fun rulevidPage(
-    query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
-    page: Int,
-  ): SourcePage {
-    val categorySlugs =
-      mapOf(
-        AnimationStyle.THREE_D to "3d",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.SFM to "sfm",
-      )
-    val tagSlugs =
-      mapOf(
-        AnimationStyle.BLENDER to "blender",
-      )
-    val styleTerms =
-      mapOf(
-        AnimationStyle.THREE_D to "3d",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.SFM to "sfm",
-        AnimationStyle.BLENDER to "blender",
-        AnimationStyle.GAME_PARODY to "parody",
-      )
-    val searchWords =
-      (listOf(query) + ordinary.toList())
-        .flatMap { it.split(Regex("\\s+")) }
-        .map { it.trim().lowercase() }
-        .filter { it.isNotBlank() }
-    val url =
-      when {
-        searchWords.isEmpty() && styles.isEmpty() ->
-          if (page <= 1) "$RULEVID_BASE/latest-updates/"
-          else "$RULEVID_BASE/latest-updates/$page/"
-        searchWords.isEmpty() && styles.size == 1 &&
-          styles.first() in categorySlugs -> {
-          val slug = categorySlugs.getValue(styles.first())
-          val base =
-            if (page <= 1) "$RULEVID_BASE/categories/$slug/"
-            else "$RULEVID_BASE/categories/$slug/$page/"
-          base + "?sort_by=post_date"
-        }
-        searchWords.isEmpty() && styles.size == 1 &&
-          styles.first() in tagSlugs -> {
-          val slug = tagSlugs.getValue(styles.first())
-          val base =
-            if (page <= 1) "$RULEVID_BASE/tags/$slug/"
-            else "$RULEVID_BASE/tags/$slug/$page/"
-          base + "?sort_by=post_date"
-        }
-        else -> {
-          val terms =
-            (searchWords + styles.mapNotNull { styleTerms[it] })
-              .distinct()
-              .joinToString("-") { encodePathSegment(it) }
-          if (page <= 1) {
-            "$RULEVID_BASE/search/$terms/"
-          } else {
-            "$RULEVID_BASE/search/$terms/?mode=async" +
-              "&function=get_block" +
-              "&block_id=list_videos_videos_list_search_result" +
-              "&from_videos=$page"
-          }
-        }
-      }
-    val html = fetchHtmlRetry(url, "$RULEVID_BASE/")
-    val doc = Jsoup.parse(html, RULEVID_BASE)
-    val byUrl = LinkedHashMap<String, AnimationItem>()
-    for (link in doc.select("a[href*=/video/]")) {
-      val pageUrl = absoluteUrl(RULEVID_BASE, link.attr("href"))
-      val rawId =
-        Regex("/video/([0-9]+)/").find(pageUrl)
-          ?.groupValues?.getOrNull(1) ?: continue
-      val container = ancestorWithCardData(link)
-      val title =
-        firstNonBlank(
-          link.attr("title"),
-          container?.selectFirst("img")?.attr("alt"),
-          link.selectFirst("img")?.attr("alt"),
-          container?.selectFirst(".title, .video-title, h3, h2")?.text(),
-          link.text(),
-        ) ?: continue
-      if (title.length < 2) continue
-      val poster =
-        firstNonBlank(
-          container?.selectFirst("img")?.attr("data-src"),
-          container?.selectFirst("img")?.attr("src"),
-          link.selectFirst("img")?.attr("data-src"),
-          link.selectFirst("img")?.attr("src"),
-        )?.let { absoluteUrl(RULEVID_BASE, it) }
-      val duration =
-        parseDurationText(
-          container?.selectFirst(".duration, .time")?.text().orEmpty(),
-        )
-      val timestamp =
-        listOf(link, container)
-          .firstNotNullOfOrNull { element ->
-            element?.attr("data-timestamp")?.toLongOrNull()
-              ?.takeIf { it > 0 }
-          }
-      byUrl.getOrPut(pageUrl) {
-        AnimationItem(
-          source = StreamingSource.RULEVID,
-          rawId = rawId,
-          title = cleanTitle(title),
-          pageUrl = pageUrl,
-          posterUrl = poster?.takeIf { it.startsWith("http") },
-          durationSeconds = duration,
-          publishedAtUnix = timestamp,
-        )
-      }
-    }
-    val raw = byUrl.values.toList()
-    return SourcePage(
-      items = filterByQuery(raw, query),
-      rawCount = raw.size,
-      hasMore = raw.size >= 10,
-      servedStyles = styles,
+      servedOptionKeys = served,
     )
   }
 
@@ -721,54 +637,41 @@ class AnimationApiClient(
    */
   private suspend fun rule34TubePage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
-    val categorySlugs =
-      mapOf(
-        AnimationStyle.THREE_D to "3d",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.MMD to "mmd",
-      )
-    val styleTerms =
-      mapOf(
-        AnimationStyle.THREE_D to "3d",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.SFM to "sfm",
-        AnimationStyle.BLENDER to "blender",
-        AnimationStyle.GAME_PARODY to "parody",
-      )
-    val searchWords =
-      (listOf(query) + ordinary.toList())
-        .flatMap { it.split(Regex("\\s+")) }
-        .map { it.trim().lowercase() }
-        .filter { it.isNotBlank() }
-    val singleStyle = styles.singleOrNull()
+    val slugs =
+      selected.mapNotNull { option ->
+        option.rule34TubeSlug?.takeIf { it.isNotBlank() }
+          ?.let { option to it }
+      }
+    val allHaveSlugs = slugs.size == selected.size
     val url: String
     val ajax: Boolean
-    val served: Set<AnimationStyle>
+    val served: Set<String>
     when {
-      searchWords.isEmpty() && styles.isEmpty() -> {
+      query.isBlank() && selected.isEmpty() -> {
         url =
           if (page <= 1) "$RULE34TUBE_BASE/latest-updates/"
           else "$RULE34TUBE_BASE/latest-updates/$page/"
         ajax = false
         served = emptySet()
       }
-      searchWords.isEmpty() && singleStyle != null &&
-        singleStyle in categorySlugs -> {
-        val slug = categorySlugs.getValue(singleStyle!!)
+      query.isBlank() && selected.size == 1 && allHaveSlugs -> {
+        val option = selected.first()
+        val slug = slugs.first().second
+        val kind = if (option.rule34TubeIsCategory) "categories" else "tags"
         url =
-          if (page <= 1) "$RULE34TUBE_BASE/categories/$slug/"
-          else "$RULE34TUBE_BASE/categories/$slug/$page/"
+          if (page <= 1) "$RULE34TUBE_BASE/$kind/$slug/"
+          else "$RULE34TUBE_BASE/$kind/$slug/$page/"
         ajax = false
-        served = setOf(singleStyle!!)
+        served = setOf(option.key)
       }
       else -> {
         val terms =
-          (searchWords + styles.mapNotNull { styleTerms[it] }).distinct()
+          (listOf(query) + selected.map { option ->
+            option.rule34TubeSlug ?: option.label
+          }).filter { it.isNotBlank() }.distinct()
         val joined = terms.joinToString(" ")
         val path = encodePathSegment(joined)
         if (page <= 1) {
@@ -784,13 +687,15 @@ class AnimationApiClient(
               "&from_videos=$page&from_albums=$page"
           ajax = true
         }
-        // Style-only search terms are applied by the server
-        // (rulevid precedent); game-parody is unproven here, and
-        // with a query/ordinary genre every style is proven
-        // from detail tags instead.
+        // Space search is the server AND form; category items
+        // still prove themselves from detail tags.
         served =
-          if (searchWords.isEmpty()) styles - AnimationStyle.GAME_PARODY
-          else emptySet()
+          if (allHaveSlugs) {
+            selected.filter { !it.rule34TubeIsCategory }
+              .map { it.key }.toSet()
+          } else {
+            emptySet()
+          }
       }
     }
     val html =
@@ -843,7 +748,7 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.size >= 10 && page < 1700,
-      servedStyles = served,
+      servedOptionKeys = served,
     )
   }
 
@@ -851,32 +756,46 @@ class AnimationApiClient(
   // Animation-tag feeds of the real-film sources (separate mode)
   // ------------------------------------------------------------------
 
+  private fun selectedStyle(
+    selected: List<AnimationVocabularyOption>,
+    slugs: Map<String, String>,
+  ): Pair<AnimationVocabularyOption, String>? =
+    selected.firstNotNullOfOrNull { option ->
+      slugs[option.key]?.let { slug -> option to slug }
+    }
+
+  /**
+   * Real-film tubes serve Animation only through an
+   * animation/style tag feed, an exact category intersection,
+   * or fuzzy search whose candidates still have to prove
+   * animation + every selected option from detail tags.
+   */
   private suspend fun xVideosPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
     val client = sexVideo ?: return SourcePage(emptyList(), 0, false, failed = true)
     val slugs =
       mapOf(
-        AnimationStyle.THREE_D to "3d-animation",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.SFM to "sfm",
-        AnimationStyle.BLENDER to "blender",
-        AnimationStyle.GAME_PARODY to "game-animation",
+        "3d" to "3d-animation",
+        "mmd" to "mmd",
+        "2d" to "2d",
+        "sfm" to "sfm",
+        "blender" to "blender",
+        "game-parody" to "game-animation",
       )
-    val firstStyle = styles.firstOrNull()
-    val slug = firstStyle?.let { slugs[it] } ?: "animation"
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
+    val style = selectedStyle(selected, slugs)
     val result =
-      if (searchTerms.isBlank()) {
-        client.fetchAnimationTag(SexVideoSource.XVIDEOS, slug, page)
+      if (query.isBlank()) {
+        client.fetchAnimationTag(
+          SexVideoSource.XVIDEOS,
+          style?.second ?: "animation",
+          page,
+        )
       } else {
         val anchored =
-          listOf(searchTerms, firstStyle?.let { slugs[it]?.replace('-', ' ') }.orEmpty())
+          listOf(query, style?.first?.label.orEmpty())
             .filter { it.isNotBlank() }.joinToString(" ")
         client.searchAnimation(SexVideoSource.XVIDEOS, anchored, page)
       }
@@ -889,41 +808,37 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.isNotEmpty() && page < 200,
-      servedStyles = if (searchTerms.isBlank() && firstStyle != null) {
-        setOf(firstStyle)
-      } else {
-        emptySet()
-      },
+      servedOptionKeys =
+        if (query.isBlank() && style != null) setOf(style.first.key)
+        else emptySet(),
+      animationProven = query.isBlank(),
     )
   }
 
   private suspend fun xHamsterPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
     val client = sexVideo ?: return SourcePage(emptyList(), 0, false, failed = true)
     val slugs =
       mapOf(
-        AnimationStyle.THREE_D to "3d-animation",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.BLENDER to "blender",
-        AnimationStyle.GAME_PARODY to "game-animation",
+        "3d" to "3d-animation",
+        "mmd" to "mmd",
+        "blender" to "blender",
+        "game-parody" to "game-animation",
       )
-    val firstStyle = styles.firstOrNull { it in slugs }
-    if (styles.isNotEmpty() && firstStyle == null) {
-      return SourcePage(emptyList(), 0, false)
-    }
-    val slug = firstStyle?.let { slugs[it] } ?: "animation"
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
+    val style = selectedStyle(selected, slugs)
     val result =
-      if (searchTerms.isBlank()) {
-        client.fetchAnimationTag(SexVideoSource.XHAMSTER, slug, page)
+      if (query.isBlank()) {
+        client.fetchAnimationTag(
+          SexVideoSource.XHAMSTER,
+          style?.second ?: "animation",
+          page,
+        )
       } else {
         val anchored =
-          listOf(searchTerms, firstStyle?.let { slugs[it]?.replace('-', ' ') }.orEmpty())
+          listOf(query, style?.first?.label.orEmpty())
             .filter { it.isNotBlank() }.joinToString(" ")
         client.searchAnimation(SexVideoSource.XHAMSTER, anchored, page)
       }
@@ -936,49 +851,55 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.isNotEmpty() && page < 100,
-      servedStyles = if (searchTerms.isBlank() && firstStyle != null) {
-        setOf(firstStyle)
-      } else {
-        emptySet()
-      },
+      servedOptionKeys =
+        if (query.isBlank() && style != null) setOf(style.first.key)
+        else emptySet(),
+      animationProven = query.isBlank(),
     )
   }
 
-  /**
-   * 1.0.84: Eporner animation-tag feed (separate mode, same
-   * isolation as XVideos/xHamster). Only /tag/animation/ and the
-   * proven style tags — never the real-film search. Game-parody
-   * has no proven Eporner tag: alone it is an honest empty page;
-   * beside a query the anchored "<query>-animation" search runs
-   * and the style is proven from detail tags.
-   */
   private suspend fun epornerPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
     val client = sexVideo ?: return SourcePage(emptyList(), 0, false, failed = true)
     val slugs =
       mapOf(
-        AnimationStyle.THREE_D to "3d-animation",
-        AnimationStyle.MMD to "mmd",
-        AnimationStyle.TWO_D to "2d",
-        AnimationStyle.SFM to "sfm",
-        AnimationStyle.BLENDER to "blender",
+        "3d" to "3d-animation",
+        "mmd" to "mmd",
+        "2d" to "2d",
+        "sfm" to "sfm",
+        "blender" to "blender",
       )
-    val firstStyle = styles.firstOrNull { it in slugs }
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
-    if (styles.isNotEmpty() && firstStyle == null && searchTerms.isBlank()) {
-      return SourcePage(emptyList(), 0, false)
-    }
-    val slug = firstStyle?.let { slugs[it] } ?: "animation"
+    val style = selectedStyle(selected, slugs)
+    val category =
+      selected.firstOrNull { !it.epornerCategorySlug.isNullOrBlank() }
+    val served = mutableSetOf<String>()
     val result =
-      if (searchTerms.isBlank()) {
-        client.fetchAnimationTag(SexVideoSource.EPORNER, slug, page)
-      } else {
-        client.searchAnimation(SexVideoSource.EPORNER, searchTerms, page)
+      when {
+        query.isBlank() && category != null -> {
+          served.add(category.key)
+          client.fetchAnimationCategoryIntersection(
+            category.epornerCategorySlug.orEmpty(),
+            page,
+          )
+        }
+        query.isBlank() && selected.isEmpty() ->
+          client.fetchAnimationTag(SexVideoSource.EPORNER, "animation", page)
+        query.isBlank() && style != null && selected.size == 1 -> {
+          served.add(style.first.key)
+          client.fetchAnimationTag(SexVideoSource.EPORNER, style.second, page)
+        }
+        else -> {
+          // Compound "<terms>-animation" tag: inherently
+          // animated candidates, selected options still proven
+          // from detail tags.
+          val terms =
+            (listOf(query) + selected.map { it.label })
+              .filter { it.isNotBlank() }.joinToString(" ")
+          client.searchAnimation(SexVideoSource.EPORNER, terms, page)
+        }
       }
     val raw =
       when (result) {
@@ -989,11 +910,8 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.isNotEmpty() && page < 200,
-      servedStyles = if (searchTerms.isBlank() && firstStyle != null) {
-        setOf(firstStyle)
-      } else {
-        emptySet()
-      },
+      servedOptionKeys = served,
+      animationProven = true,
     )
   }
 
@@ -1014,25 +932,31 @@ class AnimationApiClient(
       durationSeconds = durationSeconds,
       views = views,
       publishedAtUnix = publishedAtUnix,
-      tags = AnimationBlacklist.cleanTags(tags),
+      // Raw list tags: the blacklist check must see them
+      // before any cleaning strips a blocked tag.
+      tags = tags,
     )
 
   // ------------------------------------------------------------------
   // Genre 3D of the current hentai sources
   // ------------------------------------------------------------------
 
-  private fun genre3dOnly(styles: Set<AnimationStyle>): Boolean =
-    styles.all { it == AnimationStyle.THREE_D }
+  private fun genre3dOnly(
+    selected: List<AnimationVocabularyOption>,
+  ): Boolean =
+    selected
+      .filter { it.group == AnimationVocabularyGroup.STYLE }
+      .all { it.key == "3d" }
 
   private suspend fun hentaigasmPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
-    if (!genre3dOnly(styles)) return SourcePage(emptyList(), 0, false)
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
+    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    // Genre 3D is the intersection; selected options prove
+    // themselves from detail tags, never from search relevance.
+    val searchTerms = query.trim()
     val url =
       when {
         searchTerms.isBlank() && page <= 1 -> "$HENTAIGASM_BASE/genre/3d/"
@@ -1075,7 +999,7 @@ class AnimationApiClient(
           title = cleanTitle(title),
           pageUrl = pageUrl,
           posterUrl = poster?.takeIf { it.startsWith("http") },
-          tags = AnimationBlacklist.cleanTags(tags),
+          tags = tags,
           episodeNumber = episode,
         )
       }
@@ -1085,19 +1009,20 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.size >= 30 && page < 4,
-      servedStyles = setOf(AnimationStyle.THREE_D),
+      servedOptionKeys =
+        if (selected.any { it.key == "3d" }) setOf("3d") else emptySet(),
     )
   }
 
   private suspend fun watchHentaiPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
-    if (!genre3dOnly(styles)) return SourcePage(emptyList(), 0, false)
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
+    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    // Genre 3D is the intersection; selected options prove
+    // themselves from detail tags, never from search relevance.
+    val searchTerms = query.trim()
     val url =
       when {
         searchTerms.isBlank() && page <= 1 -> "$WATCHHENTAI_BASE/genre/3d/"
@@ -1153,19 +1078,20 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.size >= 30 && page < 2,
-      servedStyles = setOf(AnimationStyle.THREE_D),
+      servedOptionKeys =
+        if (selected.any { it.key == "3d" }) setOf("3d") else emptySet(),
     )
   }
 
   private suspend fun hentaiMamaPage(
     query: String,
-    styles: Set<AnimationStyle>,
-    ordinary: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): SourcePage {
-    if (!genre3dOnly(styles)) return SourcePage(emptyList(), 0, false)
-    val searchTerms = listOf(query, ordinary.joinToString(" "))
-      .filter { it.isNotBlank() }.joinToString(" ").trim()
+    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    // Genre 3D is the intersection; selected options prove
+    // themselves from detail tags, never from search relevance.
+    val searchTerms = query.trim()
     val url =
       when {
         searchTerms.isBlank() && page <= 1 -> "$HENTAIMAMA_BASE/genre/3d/"
@@ -1221,7 +1147,8 @@ class AnimationApiClient(
       items = filterByQuery(raw, query),
       rawCount = raw.size,
       hasMore = raw.size >= 20 && page < 6,
-      servedStyles = setOf(AnimationStyle.THREE_D),
+      servedOptionKeys =
+        if (selected.any { it.key == "3d" }) setOf("3d") else emptySet(),
     )
   }
 
@@ -1232,7 +1159,9 @@ class AnimationApiClient(
 
   suspend fun fetchDetails(item: AnimationItem): NetworkResult<AnimationDetails> {
     return try {
-      if (AnimationBlacklist.isBlockedText(item.title)) {
+      if (AnimationBlacklist.isBlockedText(item.title) ||
+        AnimationBlacklist.isBlockedTags(item.tags)
+      ) {
         return NetworkResult.Error(NetworkFailure.NotFound())
       }
       val details =
@@ -1704,6 +1633,9 @@ class AnimationApiClient(
         doc.selectFirst("meta[property=og:image]")?.attr("content"),
         item.posterUrl,
       )
+    if (AnimationBlacklist.isBlockedTags(tags.toList() + item.tags)) {
+      throw AnimationBlockedException()
+    }
     val duration =
       Regex("\"duration\"\\s*:\\s*([0-9]+)")
         .find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -1820,6 +1752,9 @@ class AnimationApiClient(
       val text = link.text().trim()
       if (text.isNotBlank() && text.length <= 60) tags.add(text)
     }
+    if (AnimationBlacklist.isBlockedTags(tags.toList())) {
+      throw AnimationBlockedException()
+    }
     val description =
       firstNonBlank(
         doc.selectFirst("meta[name=description]")?.attr("content"),
@@ -1851,6 +1786,9 @@ class AnimationApiClient(
     for (link in doc.select(".sgeneros a, a[href*=/genre/]")) {
       val text = link.text().trim()
       if (text.isNotBlank() && text.length <= 60) tags.add(text)
+    }
+    if (AnimationBlacklist.isBlockedTags(tags.toList())) {
+      throw AnimationBlockedException()
     }
     val description =
       firstNonBlank(
@@ -1895,6 +1833,9 @@ class AnimationApiClient(
     for (link in doc.select("a[href*=/genre/]")) {
       val text = link.text().trim()
       if (text.isNotBlank() && text.length <= 60) tags.add(text)
+    }
+    if (AnimationBlacklist.isBlockedTags(tags.toList())) {
+      throw AnimationBlockedException()
     }
     val description =
       firstNonBlank(
@@ -2170,6 +2111,10 @@ class AnimationApiClient(
     const val HENTAIMAMA_BASE = "https://hentaimama.io"
     const val SOURCE_TIMEOUT_MS = 20_000L
     const val MAX_MERGED_PAGE_ITEMS = 80
+    const val MIN_MERGED_PAGE_ITEMS = 20
+    const val MAX_PER_SOURCE = 12
+    const val MAX_PER_SERIES = 3
+    const val MAX_AI_DEFAULT = 8
     const val MAX_VERIFY_CANDIDATES = 60
     const val VERIFY_CHUNK_SIZE = 8
     const val MIN_HTML_BYTES = 2_000
