@@ -3,6 +3,7 @@ package com.example.ui.comic
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicChapterProgress
@@ -181,6 +182,10 @@ data class ComicDetailsUiState(
   val details: ComicDetails? = null,
   val isLoading: Boolean = true,
   val isUnreachable: Boolean = false,
+  // 1.0.77: a refused/removed item (NotFound, e.g. a
+  // blacklisted details page) is not a network problem and
+  // must not show the VPN hint.
+  val isNotFound: Boolean = false,
   val progressByChapter: Map<String, ComicChapterProgress> = emptyMap(),
   val continueReading: ComicContinueReading? = null,
 )
@@ -213,15 +218,28 @@ class ComicDetailsViewModel(
   }
 
   private fun load() {
-    _uiState.update { it.copy(isLoading = true, isUnreachable = false) }
+    _uiState.update {
+      it.copy(isLoading = true, isUnreachable = false, isNotFound = false)
+    }
     viewModelScope.launch {
       when (val result = comicRepository.getDetails(comicId)) {
         is NetworkResult.Success ->
           _uiState.update {
-            it.copy(details = result.data, isLoading = false, isUnreachable = false)
+            it.copy(
+              details = result.data,
+              isLoading = false,
+              isUnreachable = false,
+              isNotFound = false,
+            )
           }
         is NetworkResult.Error ->
-          _uiState.update { it.copy(isLoading = false, isUnreachable = true) }
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              isUnreachable = true,
+              isNotFound = result.failure is NetworkFailure.NotFound,
+            )
+          }
       }
     }
   }
@@ -251,6 +269,8 @@ data class ComicReaderUiState(
   val initialPage: Int = 0,
   val isLoading: Boolean = true,
   val isUnreachable: Boolean = false,
+  // 1.0.77: see ComicDetailsUiState.isNotFound.
+  val isNotFound: Boolean = false,
 )
 
 class ComicReaderViewModel(
@@ -280,7 +300,12 @@ class ComicReaderViewModel(
   fun openChapter(chapterId: String, page: Int = 0) {
     loadJob?.cancel()
     _uiState.update {
-      it.copy(isLoading = true, isUnreachable = false, initialPage = page)
+      it.copy(
+        isLoading = true,
+        isUnreachable = false,
+        isNotFound = false,
+        initialPage = page,
+      )
     }
     loadJob =
       viewModelScope.launch {
@@ -291,6 +316,7 @@ class ComicReaderViewModel(
                 content = result.data,
                 isLoading = false,
                 isUnreachable = false,
+                isNotFound = false,
                 initialPage =
                   page.coerceIn(0, (result.data.pages.size - 1).coerceAtLeast(0)),
               )
@@ -298,7 +324,13 @@ class ComicReaderViewModel(
             saveProgressNow(_uiState.value.initialPage)
           }
           is NetworkResult.Error ->
-            _uiState.update { it.copy(isLoading = false, isUnreachable = true) }
+            _uiState.update {
+              it.copy(
+                isLoading = false,
+                isUnreachable = true,
+                isNotFound = result.failure is NetworkFailure.NotFound,
+              )
+            }
         }
       }
   }
