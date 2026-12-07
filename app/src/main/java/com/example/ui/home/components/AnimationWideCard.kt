@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.LocalMehrColors
 
 /**
@@ -229,6 +230,7 @@ fun androidx.compose.foundation.lazy.LazyListScope.animationCarouselSection(
   }
   item(key = "${sectionKey}_row") {
     androidx.compose.foundation.lazy.LazyRow(
+      state = rememberStableLazyListState("home_row_${sectionKey}_scroll"),
       contentPadding =
         androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
