@@ -64,13 +64,14 @@ import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.ParallaxOffset
 import com.example.ui.home.components.PosterGridShimmerSkeleton
+import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.components.ActiveFilterChip
 import com.example.ui.search.components.ActiveFilterChips
 import com.example.ui.search.components.FilterButton
-import com.example.ui.search.components.FilterChipFlow
 import com.example.ui.search.components.FilterPopup
-import com.example.ui.search.components.FilterSheetGroup
 import com.example.ui.search.components.FilterSheetItem
+import com.example.ui.search.components.FilterTriggerGroup
+import com.example.ui.search.components.FilterTriggerIcon
 import com.example.ui.theme.LocalMehrColors
 import kotlinx.coroutines.launch
 
@@ -242,153 +243,120 @@ fun AdultSearchScreen(
           enabled = isUnlocked,
         )
         if (uiState.isFilterPopupOpen) {
-          val genreQuery = uiState.genreSearchQuery.trim()
-          // 1.0.35: the genre list depends on the tab — the live Hanime
-          // catalog tags (with counts) on the hentai tab, the fixed proven
-          // sex-video vocabulary (no counts) on the sex-video tab.
-          val visibleSexVideoGenres =
-            if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
-              SexVideoGenres.GENRES.filter { genre ->
-                genreQuery.isBlank() ||
-                  genre.key.contains(genreQuery, ignoreCase = true) ||
-                  genre.label.contains(genreQuery, ignoreCase = true)
-              }
-            } else {
-              emptyList()
-            }
-          val visibleGenres =
-            uiState.genreCounts.filter { genre ->
-              genreQuery.isBlank() ||
-                genre.tag.contains(genreQuery, ignoreCase = true)
-            }
-          val countryQuery = uiState.countrySearchQuery.trim()
-          val visibleCountries =
-            SexVideoGenres.COUNTRIES.filter { country ->
-              countryQuery.isBlank() ||
-                country.term.contains(countryQuery, ignoreCase = true) ||
-                country.persianName.contains(countryQuery, ignoreCase = true)
-            }
           FilterPopup(
             title = stringResource(R.string.adult_search_filter_title),
             onDismiss = viewModel::closeFilterPopup,
             onReset = viewModel::resetFilterPopup,
             onApply = viewModel::applyFilterPopup,
             testTag = "adult_search_filter_popup",
+            resultCountText =
+              stringResource(
+                R.string.filter_current_results_count,
+                toPersianNumber(uiState.results.size) +
+                  (if (uiState.hasMoreResults) "+" else ""),
+              ),
           ) {
-          FilterSheetGroup(
+          // 1.0.75: trigger groups (Amin's approved design). The
+          // genre vocabulary still depends on the tab — live Hanime
+          // tags with counts on hentai, the fixed proven sex-video
+          // vocabulary on sex-video — and each tab's draft/applied
+          // selections stay separate in the ViewModel as before.
+          FilterTriggerGroup(
             title = stringResource(R.string.search_filter_genre),
-            searchQuery = uiState.genreSearchQuery,
-            onSearchQueryChange = viewModel::setGenreSearchQuery,
+            icon = FilterTriggerIcon.GENRE,
+            selectedCount = uiState.draftGenres.size,
+            stateKey =
+              if (uiState.tab == AdultSearchTab.SEX_VIDEO) "sex_video_genre"
+              else "hentai_genre",
             searchHint = stringResource(R.string.adult_search_filter_search_hint),
-          ) {
-            if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
-              if (visibleSexVideoGenres.isEmpty()) {
-                Text(
-                  text = stringResource(R.string.adult_search_no_genres),
-                  style = MaterialTheme.typography.bodyMedium,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.padding(vertical = 8.dp),
-                )
+            emptyText = stringResource(R.string.adult_search_no_genres),
+            items =
+              if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
+                SexVideoGenres.GENRES.map { genre ->
+                  FilterSheetItem(
+                    key = genre.key,
+                    label = genre.label,
+                    count = null,
+                    selected = genre.key in uiState.draftGenres,
+                    onToggle = { viewModel.toggleDraftGenre(genre.key) },
+                    searchText = "${genre.label} ${genre.key}",
+                  )
+                }
               } else {
-                FilterChipFlow(
-                  items =
-                    visibleSexVideoGenres.map { genre ->
-                      FilterSheetItem(
-                        key = genre.key,
-                        label = genre.label,
-                        count = null,
-                        selected = genre.key in uiState.draftGenres,
-                        onToggle = { viewModel.toggleDraftGenre(genre.key) },
-                      )
-                    },
-                )
-              }
-            } else if (visibleGenres.isEmpty()) {
-              Text(
-                text = stringResource(R.string.adult_search_no_genres),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 8.dp),
-              )
-            } else {
-              FilterChipFlow(
-                items =
-                  visibleGenres.map { genre ->
-                    FilterSheetItem(
-                      key = genre.tag,
-                      label = genre.tag,
-                      count = genre.count,
-                      selected = genre.tag in uiState.draftGenres,
-                      onToggle = { viewModel.toggleDraftGenre(genre.tag) },
-                    )
-                  },
-              )
-            }
-          }
+                uiState.genreCounts.map { genre ->
+                  FilterSheetItem(
+                    key = genre.tag,
+                    label = genre.tag,
+                    count = genre.count,
+                    selected = genre.tag in uiState.draftGenres,
+                    onToggle = { viewModel.toggleDraftGenre(genre.tag) },
+                    searchText = genre.tag,
+                  )
+                }
+              },
+          )
           // 1.0.35: the country group exists ONLY on the sex-video tab —
           // hentai carries no country data, so it is hidden there rather
           // than faked. The 18 countries are the proven nationality
           // terms; labels are Persian, keys are the English terms.
           if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
-            FilterSheetGroup(
+            FilterTriggerGroup(
               title = stringResource(R.string.adult_search_filter_country),
-              searchQuery = uiState.countrySearchQuery,
-              onSearchQueryChange = viewModel::setCountrySearchQuery,
-              searchHint = stringResource(R.string.adult_search_filter_country_search_hint),
-            ) {
-              if (visibleCountries.isEmpty()) {
-                Text(
-                  text = stringResource(R.string.adult_search_no_countries),
-                  style = MaterialTheme.typography.bodyMedium,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.padding(vertical = 8.dp),
-                )
-              } else {
-                FilterChipFlow(
-                  items =
-                    visibleCountries.map { country ->
-                      FilterSheetItem(
-                        key = country.term,
-                        label = country.persianName,
-                        count = null,
-                        selected = country.term in uiState.draftCountries,
-                        onToggle = { viewModel.toggleDraftCountry(country.term) },
-                      )
-                    },
-                )
-              }
-            }
+              icon = FilterTriggerIcon.COUNTRY,
+              selectedCount = uiState.draftCountries.size,
+              stateKey = "sex_video_country",
+              searchHint =
+                stringResource(R.string.adult_search_filter_country_search_hint),
+              emptyText = stringResource(R.string.adult_search_no_countries),
+              items =
+                SexVideoGenres.COUNTRIES.map { country ->
+                  FilterSheetItem(
+                    key = country.term,
+                    label = country.persianName,
+                    count = null,
+                    selected = country.term in uiState.draftCountries,
+                    onToggle = { viewModel.toggleDraftCountry(country.term) },
+                    searchText = "${country.persianName} ${country.term}",
+                  )
+                },
+            )
+          }
           // 1.0.40: the source group exists ONLY on the sex-video
-          // tab — the hentai tab searches the Hanime catalog only
-          // (WatchHentai/HentaiMama/HStream are playback fallbacks
-          // with no search index), so there is nothing to pick
-          // there. The chips carry the REAL site names (Amin,
-          // 2026-12-04): that is the whole point of the picker —
-          // pick HQPorner and every result is from HQPorner. Real
-          // names appear ONLY here in the filter, never on video
-          // cards or home rows.
+          // tab — the hentai tab searches all hentai sources together,
+          // so there is nothing to pick there. The chips carry the
+          // REAL site names (Amin's explicit approval) ONLY here in
+          // the filter, never on video cards or home rows.
           if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
-            FilterSheetGroup(
+            FilterTriggerGroup(
               title = stringResource(R.string.adult_search_filter_source),
-            ) {
-              FilterChipFlow(
-                items =
-                  SexVideoSource.entries.map { source ->
-                    FilterSheetItem(
-                      key = source.name,
-                      label = sexVideoSourceDisplayName(source),
-                      count = null,
-                      selected = source in uiState.draftSources,
-                      onToggle = { viewModel.toggleDraftSource(source) },
-                    )
-                  },
-              )
-            }
+              icon = FilterTriggerIcon.SOURCE,
+              selectedCount =
+                if (
+                  uiState.draftSources.isNotEmpty() &&
+                    uiState.draftSources.size < SexVideoSource.entries.size
+                ) {
+                  uiState.draftSources.size
+                } else {
+                  0
+                },
+              stateKey = "sex_video_source",
+              items =
+                SexVideoSource.entries.map { source ->
+                  FilterSheetItem(
+                    key = source.name,
+                    label = sexVideoSourceDisplayName(source),
+                    count = null,
+                    selected = source in uiState.draftSources,
+                    onToggle = { viewModel.toggleDraftSource(source) },
+                    searchText =
+                      "${sexVideoSourceDisplayName(source)} ${source.name}",
+                  )
+                },
+            )
           }
           }
         }
       }
-    }
     }
 
     if (uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty() || uiState.isSourceFilterActive) {
