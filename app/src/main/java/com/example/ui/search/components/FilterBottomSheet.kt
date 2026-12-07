@@ -1,5 +1,7 @@
 package com.example.ui.search.components
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,16 +28,13 @@ import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,6 +42,13 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -74,9 +80,20 @@ import com.example.ui.home.components.toPersianNumber
  * - [DropdownMenu]'s onDismissRequest is deliberately ignored, so
  *   an outside tap, back press, or the back press that closes the
  *   keyboard can no longer dismiss the popup or discard the
- *   draft. There is no X/cancel: «پاکسازی فیلتر» (Reset) clears
- *   the draft and the popup stays open; «اعمال فیلتر» (Apply)
- *   copies the draft to the applied filters and is the only exit.
+ *   draft. The X at the top-left corner (restored in 1.0.81 at
+ *   Amin's request) is the deliberate cancel: it closes the popup
+ *   and discards the draft, leaving the applied filters as they
+ *   were. «پاکسازی فیلتر» (Reset) clears the draft and the popup
+ *   stays open; «اعمال فیلتر» (Apply) copies the draft to the
+ *   applied filters and closes.
+ * - 1.0.81 glass look (Amin's sample 2, «شیشه‌ای»): translucent
+ *   body with a soft theme-primary-to-dark gradient, a light
+ *   translucent border and the same 28dp corners; the X sits in a
+ *   light translucent circle; selected chips and Apply carry a
+ *   primary-to-secondary gradient capsule; unselected chips and
+ *   Reset are faint translucent-white capsules. Colours come from
+ *   the active theme, so the glass form stays while every theme
+ *   keeps its own hues. Geometry is unchanged.
  * - While the keyboard is open the scrollable middle shrinks
  *   below its 420dp cap so the footer stays above the keyboard;
  *   with the keyboard closed the geometry is exactly the old one.
@@ -126,13 +143,29 @@ private const val FILTER_POPUP_KEYBOARD_RESERVE_DP = 300
 private val FILTER_POPUP_CORNER_RADIUS = 28.dp
 
 /**
+ * 1.0.81: the glass accent gradient (selected chip / open trigger /
+ * Apply) — built from the active theme's primary and secondary so
+ * it harmonises with every theme (violet-to-magenta on the violet
+ * theme, emerald-to-crimson on Blend, and so on).
+ */
+@Composable
+internal fun filterGlassAccentBrush(): Brush =
+  Brush.horizontalGradient(
+    listOf(
+      MaterialTheme.colorScheme.primary,
+      MaterialTheme.colorScheme.secondary,
+    )
+  )
+
+/**
  * The popup shell. [content] is the scrollable middle (trigger
  * groups). The caller composes this only while the popup is
  * open, inside the Box that anchors it to the filter button —
  * [DropdownMenu] positions it against that anchor exactly as
- * before 1.0.79. The popup itself never asks to close: dismiss
- * requests are ignored and [onApply] is the single exit, where
- * the caller removes the popup. Header (title), the
+ * before 1.0.79. Dismiss requests are ignored; the exits are
+ * [onClose] (the X — deliberate cancel, draft discarded) and
+ * [onApply] (draft committed), where the caller removes the
+ * popup. Header (title), the
  * current-result count and footer (Reset / Apply) stay fixed
  * outside the scroll area.
  */
@@ -141,6 +174,7 @@ fun FilterPopup(
   title: String,
   onReset: () -> Unit,
   onApply: () -> Unit,
+  onClose: () -> Unit,
   testTag: String = "filter_popup",
   // 1.0.75: honest current-result count (already-loaded results,
   // with a trailing + while more pages exist) — never a predicted
@@ -167,28 +201,64 @@ fun FilterPopup(
     expanded = true,
     // 1.0.80: deliberately ignored — an outside tap, back press, or
     // closing the keyboard must NOT dismiss the popup or discard
-    // the draft. Apply is the only exit.
+    // the draft. Only the X (deliberate cancel) and Apply close it.
     onDismissRequest = {},
-    modifier = Modifier.width(320.dp).testTag(testTag),
+    modifier =
+      Modifier.width(320.dp)
+        .background(
+          brush =
+            Brush.verticalGradient(
+              listOf(
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+                Color.Black.copy(alpha = 0.85f),
+              )
+            ),
+          shape = RoundedCornerShape(FILTER_POPUP_CORNER_RADIUS),
+        )
+        .testTag(testTag),
     shape = RoundedCornerShape(FILTER_POPUP_CORNER_RADIUS),
+    containerColor = Color.Transparent,
+    tonalElevation = 0.dp,
+    shadowElevation = 8.dp,
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
   ) {
-    Row(
+    Box(
       modifier =
         Modifier
           .fillMaxWidth()
           .heightIn(min = 48.dp)
-          .padding(start = 20.dp, end = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
+          .padding(horizontal = 12.dp),
     ) {
       Text(
         text = title,
         style = MaterialTheme.typography.titleLarge,
-        modifier = Modifier.weight(1f),
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.align(Alignment.Center),
       )
-      // No X: Apply is the only exit (1.0.79 behaviour). The spacer
-      // keeps the header height and title position exactly as the
-      // pre-1.0.79 popup had them with its close button.
-      Spacer(modifier = Modifier.width(48.dp))
+      // 1.0.81: the X is back at the top-left corner (physical
+      // left — Alignment.CenterStart is absolute, not RTL-aware),
+      // inside a light translucent circle. It is the deliberate
+      // cancel: the caller closes the popup WITHOUT applying the
+      // draft, so the previously applied filters stay.
+      Surface(
+        onClick = onClose,
+        shape = CircleShape,
+        color = Color.White.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+        modifier =
+          Modifier.align(Alignment.CenterStart)
+            .size(36.dp)
+            .testTag("filter_popup_close"),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Filled.Close,
+            contentDescription = stringResource(R.string.action_cancel),
+            tint = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
     }
     if (resultCountText != null) {
       Text(
@@ -209,7 +279,7 @@ fun FilterPopup(
       content()
       Spacer(modifier = Modifier.height(8.dp))
     }
-    HorizontalDivider()
+    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
     Row(
       modifier =
         Modifier
@@ -217,17 +287,38 @@ fun FilterPopup(
           .padding(horizontal = 16.dp, vertical = 12.dp),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      OutlinedButton(
+      Surface(
         onClick = onReset,
-        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(100.dp),
+        color = Color.White.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
       ) {
-        Text(text = stringResource(R.string.search_filter_reset))
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            text = stringResource(R.string.search_filter_reset),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+        }
       }
-      Button(
+      Surface(
         onClick = onApply,
-        modifier = Modifier.weight(1f),
+        shape = RoundedCornerShape(100.dp),
+        color = Color.Transparent,
+        modifier =
+          Modifier.weight(1f)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(100.dp))
+            .background(filterGlassAccentBrush()),
       ) {
-        Text(text = stringResource(R.string.filter_apply))
+        Box(contentAlignment = Alignment.Center) {
+          Text(
+            text = stringResource(R.string.filter_apply),
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+          )
+        }
       }
     }
   }
@@ -331,20 +422,46 @@ fun FilterChipFlow(items: List<FilterSheetItem>) {
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     items.forEach { item ->
-      FilterChip(
-        selected = item.selected,
+      // 1.0.81 glass chip: selected = theme gradient capsule,
+      // unselected = faint translucent-white capsule. The checkbox
+      // semantics FilterChip carried are kept explicitly.
+      Surface(
         onClick = item.onToggle,
-        label = {
-          Text(
-            text =
-              if (item.count != null) {
-                "${item.label} (${toPersianNumber(item.count)})"
+        shape = RoundedCornerShape(100.dp),
+        color =
+          if (item.selected) Color.Transparent
+          else Color.White.copy(alpha = 0.08f),
+        border =
+          if (item.selected) null
+          else BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        modifier =
+          Modifier.semantics {
+              role = Role.Checkbox
+              selected = item.selected
+            }
+            .then(
+              if (item.selected) {
+                Modifier.clip(RoundedCornerShape(100.dp))
+                  .background(filterGlassAccentBrush())
               } else {
-                item.label
-              },
-          )
-        },
-      )
+                Modifier
+              }
+            ),
+      ) {
+        Text(
+          text =
+            if (item.count != null) {
+              "${item.label} (${toPersianNumber(item.count)})"
+            } else {
+              item.label
+            },
+          style = MaterialTheme.typography.labelLarge,
+          color =
+            if (item.selected) Color.White
+            else MaterialTheme.colorScheme.onSurface,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        )
+      }
     }
   }
 }
