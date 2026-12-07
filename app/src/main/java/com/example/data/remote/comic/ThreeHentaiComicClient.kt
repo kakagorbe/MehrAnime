@@ -66,10 +66,9 @@ class ThreeHentaiComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
-    // 1.0.79: this source serves one genre archive at a time, so
-    // a multi-genre (AND) pick is honestly not served here — the
-    // sources that can AND genres answer instead.
-    if (filters.genres.size > 1) return false
+    // 1.0.81: multi-genre AND is native via the search route's
+    // tag:"..." terms (verified live: two tags AND, a nonsense
+    // tag empties the result, sort=popular rides the same route).
     if (filters.type != null && filters.type != ComicType.MANGA) return false
     if (filters.country != null && filters.country != ComicCountry.JAPAN) {
       return false
@@ -80,10 +79,6 @@ class ThreeHentaiComicClient(
     if (filters.genres.any { it.threeHentaiSlug.isNullOrBlank() }) {
       return false
     }
-    // The tag route has no popular sort; do not fake it.
-    if (filters.sort == ComicSort.POPULAR && filters.genres.isNotEmpty()) {
-      return false
-    }
     return true
   }
 
@@ -92,11 +87,39 @@ class ThreeHentaiComicClient(
     page: Int,
   ): NetworkResult<ComicListPage> {
     return try {
-      val genreSlug = filters.genres.firstOrNull()?.threeHentaiSlug?.takeIf { it.isNotBlank() }
+      val genreSlugs =
+        filters.genres.mapNotNull {
+          it.threeHentaiSlug?.takeIf { slug -> slug.isNotBlank() }
+        }
       val url =
-        if (genreSlug != null) {
-          if (page <= 1) "$BASE/tags/${comicEncode(genreSlug)}"
-          else "$BASE/tags/${comicEncode(genreSlug)}/$page"
+        if (genreSlugs.isNotEmpty()) {
+          // 1.0.81: every genre as a tag:"..." search term (the
+          // slug words are the tag name; -female/-male slug
+          // suffixes are archive variants, not part of the tag).
+          // Language rides the same route instead of filtering
+          // one fetched page down (the old 25 -> 10 shrink).
+          val terms = ArrayList<String>()
+          for (slug in genreSlugs) {
+            val tagName =
+              slug.removeSuffix("-female").removeSuffix("-male")
+                .replace('-', ' ')
+            terms.add("tag:\"$tagName\"")
+          }
+          terms.add(
+            if (filters.language == ComicLanguage.JAPANESE) {
+              "language:japanese"
+            } else {
+              "language:english"
+            }
+          )
+          if (filters.query.isNotBlank()) terms.add(filters.query.trim())
+          buildString {
+            append("$BASE/search?q=")
+            append(comicEncode(terms.joinToString(" ")))
+            append("&page=")
+            append(page)
+            if (filters.sort == ComicSort.POPULAR) append("&sort=popular")
+          }
         } else {
           buildString {
             append("$BASE/search?q=")
@@ -110,16 +133,7 @@ class ThreeHentaiComicClient(
         return NetworkResult.Success(it, fromCache = true)
       }
       val html = okHttpClient.fetchComicHtml(url)
-      var items = parseList(html)
-      if (genreSlug != null) {
-        val query = filters.query.trim()
-        if (query.isNotBlank()) {
-          items = items.filter { it.title.contains(query, ignoreCase = true) }
-        }
-        // Language rides the flag class on each card; the summary
-        // does not carry it, so filter on the raw blocks instead.
-        items = filterByLanguage(html, items, filters.language)
-      }
+      val items = parseList(html)
       val listPage =
         ComicListPage(items = items, hasMore = hasNextPage(html, page))
       putCache(searchCache, url, listPage)
