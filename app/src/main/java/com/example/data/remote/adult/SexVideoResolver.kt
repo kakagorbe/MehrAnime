@@ -13,9 +13,14 @@ import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -114,6 +119,56 @@ class SexVideoResolver(
   private val deadIds = LinkedHashSet<Int>()
   private var deadLoadedFromDisk = false
 
+  // 1.0.88: speed. Every home unlock / section page / search
+  // page used to re-run the full multi-source fan-out (16 feed
+  // requests, 11-13 per page) with no cache at all. Merged
+  // pages are now cached briefly in memory and the next page
+  // prefetches in the background, so see-all and load-more
+  // answer instantly. A manual home refresh bypasses the
+  // feeds cache (forceRefresh).
+  private val pageCacheLock = Any()
+  private val pageCache = LinkedHashMap<String, Pair<Long, Any>>()
+  private val prefetchScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val prefetching = HashSet<String>()
+
+  @Suppress("UNCHECKED_CAST")
+  private fun <T> cachedPage(key: String): T? =
+    synchronized(pageCacheLock) {
+      val entry = pageCache[key] ?: return@synchronized null
+      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+        pageCache.remove(key)
+        null
+      } else {
+        entry.second as T
+      }
+    }
+
+  private fun storePage(key: String, value: Any) {
+    synchronized(pageCacheLock) {
+      pageCache[key] = System.currentTimeMillis() to value
+      while (pageCache.size > MAX_CACHED_PAGES) {
+        pageCache.remove(pageCache.keys.first())
+      }
+    }
+  }
+
+  private fun prefetch(key: String, block: suspend () -> Unit) {
+    if (cachedPage<Any>(key) != null) return
+    val started = synchronized(pageCacheLock) { prefetching.add(key) }
+    if (!started) return
+    prefetchScope.launch {
+      try {
+        delay(PREFETCH_DELAY_MS)
+        block()
+      } catch (_: Exception) {
+        // Best effort only; the real load refetches.
+      } finally {
+        synchronized(pageCacheLock) { prefetching.remove(key) }
+      }
+    }
+  }
+
   private fun rememberAnime(animes: List<Anime>) {
     if (animes.isEmpty()) return
     synchronized(lastSeenLock) {
@@ -141,7 +196,14 @@ class SexVideoResolver(
     }
   }
 
-  suspend fun fetchFeeds(): NetworkResult<SexVideoHomeFeeds> {
+  suspend fun fetchFeeds(
+    forceRefresh: Boolean = false,
+  ): NetworkResult<SexVideoHomeFeeds> {
+    if (!forceRefresh) {
+      cachedPage<SexVideoHomeFeeds>(FEEDS_CACHE_KEY)?.let {
+        return NetworkResult.Success(it, fromCache = true)
+      }
+    }
     return try {
       when (val result = apiClient.fetchFeeds()) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -156,6 +218,11 @@ class SexVideoResolver(
             )
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(homeFeeds.trending + homeFeeds.newest + homeFeeds.fullVideo + homeFeeds.brazzers)
+          if (homeFeeds.trending.isNotEmpty() ||
+            homeFeeds.newest.isNotEmpty()
+          ) {
+            storePage(FEEDS_CACHE_KEY, homeFeeds)
+          }
           NetworkResult.Success(homeFeeds, result.fromCache)
         }
       }
@@ -177,29 +244,8 @@ class SexVideoResolver(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
-  ): NetworkResult<SexVideoSearchOutcome> {
-    return try {
-      when (
-        val result =
-          apiClient.searchSexVideos(query = query, genres = genres, countries = countries, page = 1, sources = sources)
-      ) {
-        is NetworkResult.Error -> NetworkResult.Error(result.failure)
-        is NetworkResult.Success -> {
-          val items = registerAll(result.data.items)
-          val results = items.map { it.toAnime() }
-          // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
-          rememberAnime(results)
-          NetworkResult.Success(
-            SexVideoSearchOutcome(results = results, hasMore = result.data.hasMore),
-          )
-        }
-      }
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(NetworkFailure.Unknown(e))
-    }
-  }
+  ): NetworkResult<SexVideoSearchOutcome> =
+    searchPage(query, genres, countries, page = 1, sources = sources)
 
   /**
    * 1.0.36: one further search page (page 2+). Same query + genres +
@@ -212,7 +258,32 @@ class SexVideoResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
+  ): NetworkResult<SexVideoSearchOutcome> =
+    searchPageInternal(query, genres, countries, page, sources, true)
+
+  private suspend fun searchPageInternal(
+    query: String,
+    genres: Set<String>,
+    countries: Set<String>,
+    page: Int,
+    sources: Set<SexVideoSource>,
+    prefetchNext: Boolean,
   ): NetworkResult<SexVideoSearchOutcome> {
+    val cacheKey =
+      "search|" + query.trim().lowercase() + "|" +
+        genres.sorted().joinToString(",") + "|" +
+        countries.sorted().joinToString(",") + "|" +
+        sources.map { it.name }.sorted().joinToString(",") + "|" + page
+    cachedPage<SexVideoSearchOutcome>(cacheKey)?.let { cached ->
+      if (prefetchNext && cached.hasMore) {
+        prefetch(cacheKey + "|next") {
+          searchPageInternal(
+            query, genres, countries, page + 1, sources, false,
+          )
+        }
+      }
+      return NetworkResult.Success(cached, fromCache = true)
+    }
     return try {
       when (
         val result =
@@ -224,9 +295,20 @@ class SexVideoResolver(
           val results = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(results)
-          NetworkResult.Success(
-            SexVideoSearchOutcome(results = results, hasMore = result.data.hasMore),
-          )
+          val outcome =
+            SexVideoSearchOutcome(
+              results = results,
+              hasMore = result.data.hasMore,
+            )
+          if (results.isNotEmpty()) storePage(cacheKey, outcome)
+          if (prefetchNext && outcome.hasMore) {
+            prefetch(cacheKey + "|next") {
+              searchPageInternal(
+                query, genres, countries, page + 1, sources, false,
+              )
+            }
+          }
+          NetworkResult.Success(outcome)
         }
       }
     } catch (e: CancellationException) {
@@ -242,7 +324,23 @@ class SexVideoResolver(
    * is what the home rows show; later pages keep coming while
    * [SexVideoFeedPage.hasMore] is true.
    */
-  suspend fun fetchFeedPage(trending: Boolean, page: Int): NetworkResult<SexVideoFeedPage> {
+  suspend fun fetchFeedPage(trending: Boolean, page: Int): NetworkResult<SexVideoFeedPage> =
+    fetchFeedPageInternal(trending, page, prefetchNext = true)
+
+  private suspend fun fetchFeedPageInternal(
+    trending: Boolean,
+    page: Int,
+    prefetchNext: Boolean,
+  ): NetworkResult<SexVideoFeedPage> {
+    val cacheKey = "feed|" + trending + "|" + page
+    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+      if (prefetchNext && cached.hasMore) {
+        prefetch(cacheKey + "|next") {
+          fetchFeedPageInternal(trending, page + 1, false)
+        }
+      }
+      return NetworkResult.Success(cached, fromCache = true)
+    }
     return try {
       when (val result = apiClient.fetchFeedPage(trending = trending, page = page)) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -251,9 +349,15 @@ class SexVideoResolver(
           val animes = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(animes)
-          NetworkResult.Success(
-            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore),
-          )
+          val feedPage =
+            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
+          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (prefetchNext && feedPage.hasMore) {
+            prefetch(cacheKey + "|next") {
+              fetchFeedPageInternal(trending, page + 1, false)
+            }
+          }
+          NetworkResult.Success(feedPage)
         }
       }
     } catch (e: CancellationException) {
@@ -271,7 +375,22 @@ class SexVideoResolver(
    * raw latest page, so a filtered-empty page never ends the paging
    * early).
    */
-  suspend fun fetchFullVideoFeedPage(page: Int): NetworkResult<SexVideoFeedPage> {
+  suspend fun fetchFullVideoFeedPage(page: Int): NetworkResult<SexVideoFeedPage> =
+    fetchFullVideoFeedPageInternal(page, prefetchNext = true)
+
+  private suspend fun fetchFullVideoFeedPageInternal(
+    page: Int,
+    prefetchNext: Boolean,
+  ): NetworkResult<SexVideoFeedPage> {
+    val cacheKey = "full|" + page
+    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+      if (prefetchNext && cached.hasMore) {
+        prefetch(cacheKey + "|next") {
+          fetchFullVideoFeedPageInternal(page + 1, false)
+        }
+      }
+      return NetworkResult.Success(cached, fromCache = true)
+    }
     return try {
       when (val result = apiClient.fetchFullVideoFeedPage(page = page)) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -280,9 +399,15 @@ class SexVideoResolver(
           val animes = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(animes)
-          NetworkResult.Success(
-            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore),
-          )
+          val feedPage =
+            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
+          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (prefetchNext && feedPage.hasMore) {
+            prefetch(cacheKey + "|next") {
+              fetchFullVideoFeedPageInternal(page + 1, false)
+            }
+          }
+          NetworkResult.Success(feedPage)
         }
       }
     } catch (e: CancellationException) {
@@ -297,7 +422,22 @@ class SexVideoResolver(
    * section page — FreePornVideos ONLY, its /networks/brazzers-com/
    * feed. Pages endlessly like the other sex-video sections.
    */
-  suspend fun fetchBrazzersFeedPage(page: Int): NetworkResult<SexVideoFeedPage> {
+  suspend fun fetchBrazzersFeedPage(page: Int): NetworkResult<SexVideoFeedPage> =
+    fetchBrazzersFeedPageInternal(page, prefetchNext = true)
+
+  private suspend fun fetchBrazzersFeedPageInternal(
+    page: Int,
+    prefetchNext: Boolean,
+  ): NetworkResult<SexVideoFeedPage> {
+    val cacheKey = "brazzers|" + page
+    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+      if (prefetchNext && cached.hasMore) {
+        prefetch(cacheKey + "|next") {
+          fetchBrazzersFeedPageInternal(page + 1, false)
+        }
+      }
+      return NetworkResult.Success(cached, fromCache = true)
+    }
     return try {
       when (val result = apiClient.fetchBrazzersFeedPage(page = page)) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -306,9 +446,15 @@ class SexVideoResolver(
           val animes = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(animes)
-          NetworkResult.Success(
-            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore),
-          )
+          val feedPage =
+            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
+          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (prefetchNext && feedPage.hasMore) {
+            prefetch(cacheKey + "|next") {
+              fetchBrazzersFeedPageInternal(page + 1, false)
+            }
+          }
+          NetworkResult.Success(feedPage)
         }
       }
     } catch (e: CancellationException) {
@@ -954,6 +1100,10 @@ class SexVideoResolver(
   }
 
   private companion object {
+    const val FEEDS_CACHE_KEY = "feeds"
+    const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    const val MAX_CACHED_PAGES = 24
+    const val PREFETCH_DELAY_MS = 1_500L
     const val REGISTRY_CACHE_FILE = "sexvideo_registry.json"
     const val DEAD_CACHE_FILE = "sexvideo_dead.json"
     // 1.0.51: dead ids are bare ints (~10 bytes each in JSON), so
