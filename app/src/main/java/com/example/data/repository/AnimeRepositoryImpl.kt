@@ -52,6 +52,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -114,6 +115,46 @@ class AnimeRepositoryImpl(
   private var cachedHomeFeeds: SourceHomeFeeds? = null
   private var cachedHomeFeedsAtMs: Long = 0L
 
+  // 1.0.88: browse pages and merged search results are cached
+  // briefly (same 5-min TTL as the home feeds): returning to a
+  // section page or re-typing a query answers instantly
+  // instead of re-running the source requests. Only non-empty
+  // successes are stored; a manual forceRefresh bypasses.
+  private val browsePageCacheLock = Any()
+  private val browsePageCache =
+    LinkedHashMap<String, Pair<Long, PagedAnimeResult>>()
+  private val searchResultCache =
+    LinkedHashMap<String, Pair<Long, List<Anime>>>()
+
+  private fun <T> freshCached(
+    cache: LinkedHashMap<String, Pair<Long, T>>,
+    key: String,
+  ): T? =
+    synchronized(browsePageCacheLock) {
+      val entry = cache[key] ?: return@synchronized null
+      if (System.currentTimeMillis() - entry.first >=
+        HOME_FEEDS_CACHE_TTL_MS
+      ) {
+        cache.remove(key)
+        null
+      } else {
+        entry.second
+      }
+    }
+
+  private fun <T> storeCached(
+    cache: LinkedHashMap<String, Pair<Long, T>>,
+    key: String,
+    value: T,
+  ) {
+    synchronized(browsePageCacheLock) {
+      cache[key] = System.currentTimeMillis() to value
+      while (cache.size > MAX_CACHED_PAGES) {
+        cache.remove(cache.keys.first())
+      }
+    }
+  }
+
   // 1.0.81: multi-genre intersection cache. The source takes ONE
   // genre= per call (repeated/comma forms are last-wins / OR —
   // verified live 2026-12-07), so a real AND is built by scanning
@@ -171,8 +212,38 @@ class AnimeRepositoryImpl(
   // durable store.
   private val filmjooSlugSaved = mutableSetOf<Int>()
 
+  /** Merge the five home sections; a null section is pending. */
+  private fun sourceHomeFeeds(
+    home: NetworkResult<AnimexHome>?,
+    topRated: NetworkResult<AnimexItemsPage>?,
+    schedule: NetworkResult<List<AnimexHomeItem>>?,
+    airing: NetworkResult<AnimexItemsPage>?,
+    completed: NetworkResult<AnimexItemsPage>?,
+  ): SourceHomeFeeds {
+    val homeData = (home as? NetworkResult.Success)?.data
+    val topRatedItems =
+      (topRated as? NetworkResult.Success)?.data?.items ?: emptyList()
+    val weeklyItems =
+      (schedule as? NetworkResult.Success)?.data
+        ?.distinctBy { it.id } ?: emptyList()
+    val airingItems =
+      (airing as? NetworkResult.Success)?.data?.items ?: emptyList()
+    val completedItems =
+      (completed as? NetworkResult.Success)?.data?.items ?: emptyList()
+    return SourceHomeFeeds(
+      trending = homeData?.popularWeek.orEmpty().map { it.toDomainAnime() },
+      latest = homeData?.latestEpisodes.orEmpty().map { it.toDomainAnime() },
+      topRated = topRatedItems.map { it.toDomainAnime() },
+      weekly = weeklyItems.map { it.toDomainAnime() },
+      airing = airingItems.map { it.toDomainAnime() },
+      completed = completedItems.map { it.toDomainAnime() },
+      featured = homeData?.featured.orEmpty().map { it.toDomainAnime() },
+    )
+  }
+
   override suspend fun getSourceHomeFeeds(
     forceRefresh: Boolean,
+    onPartial: ((SourceHomeFeeds) -> Unit)?,
   ): NetworkResult<SourceHomeFeeds> {
     if (!forceRefresh) {
       val cached = cachedHomeFeeds
@@ -229,6 +300,59 @@ class AnimeRepositoryImpl(
             )
           }
         }
+      // 1.0.88: stream a partial snapshot as each section
+      // lands; the slowest of the five no longer gates the
+      // whole home screen behind the initial spinner.
+      if (onPartial != null) {
+        val deferreds =
+          listOf(
+            homeDeferred, topRatedDeferred, scheduleDeferred,
+            airingDeferred, completedDeferred,
+          )
+        var emittedDone = 0
+        while (true) {
+          val doneCount = deferreds.count { it.isCompleted }
+          if (doneCount == deferreds.size) break
+          if (doneCount > emittedDone) {
+            emittedDone = doneCount
+            onPartial(
+              sourceHomeFeeds(
+                home =
+                  if (homeDeferred.isCompleted) {
+                    homeDeferred.await()
+                  } else {
+                    null
+                  },
+                topRated =
+                  if (topRatedDeferred.isCompleted) {
+                    topRatedDeferred.await()
+                  } else {
+                    null
+                  },
+                schedule =
+                  if (scheduleDeferred.isCompleted) {
+                    scheduleDeferred.await()
+                  } else {
+                    null
+                  },
+                airing =
+                  if (airingDeferred.isCompleted) {
+                    airingDeferred.await()
+                  } else {
+                    null
+                  },
+                completed =
+                  if (completedDeferred.isCompleted) {
+                    completedDeferred.await()
+                  } else {
+                    null
+                  },
+              ),
+            )
+          }
+          delay(100)
+        }
+      }
       HomeSectionResults(
         home = homeDeferred.await(),
         topRated = topRatedDeferred.await(),
@@ -252,40 +376,13 @@ class AnimeRepositoryImpl(
           NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
         )
     }
-    val home =
-      when (val result = sections.home) {
-        is NetworkResult.Success -> result.data
-        is NetworkResult.Error -> null
-      }
-    val topRatedItems =
-      when (val result = sections.topRated) {
-        is NetworkResult.Success -> result.data.items
-        is NetworkResult.Error -> emptyList()
-      }
-    val weeklyItems =
-      when (val result = sections.schedule) {
-        is NetworkResult.Success -> result.data.distinctBy { it.id }
-        is NetworkResult.Error -> emptyList()
-      }
-    val airingItems =
-      when (val result = sections.airing) {
-        is NetworkResult.Success -> result.data.items
-        is NetworkResult.Error -> emptyList()
-      }
-    val completedItems =
-      when (val result = sections.completed) {
-        is NetworkResult.Success -> result.data.items
-        is NetworkResult.Error -> emptyList()
-      }
     val feeds =
-      SourceHomeFeeds(
-        trending = home?.popularWeek.orEmpty().map { it.toDomainAnime() },
-        latest = home?.latestEpisodes.orEmpty().map { it.toDomainAnime() },
-        topRated = topRatedItems.map { it.toDomainAnime() },
-        weekly = weeklyItems.map { it.toDomainAnime() },
-        airing = airingItems.map { it.toDomainAnime() },
-        completed = completedItems.map { it.toDomainAnime() },
-        featured = home?.featured.orEmpty().map { it.toDomainAnime() },
+      sourceHomeFeeds(
+        home = sections.home,
+        topRated = sections.topRated,
+        schedule = sections.schedule,
+        airing = sections.airing,
+        completed = sections.completed,
       )
     cachedHomeFeeds = feeds
     cachedHomeFeedsAtMs = System.currentTimeMillis()
@@ -299,7 +396,11 @@ class AnimeRepositoryImpl(
    */
   private suspend fun <T> safeSection(block: suspend () -> NetworkResult<T>): NetworkResult<T> =
     try {
-      block()
+      // 1.0.88: one stuck section used to hold the whole home
+      // call up to the 60 s call timeout; cap it like every
+      // other fan-out. A timeout is that section's error.
+      withTimeoutOrNull(HOME_SECTION_TIMEOUT_MS) { block() }
+        ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -378,6 +479,21 @@ class AnimeRepositoryImpl(
         forceRefresh = forceRefresh,
       )
     }
+    // 1.0.88: brief page cache (see browsePageCache) — section
+    // pages revisited within the TTL answer instantly.
+    val browseCacheKey =
+      listOf(
+        animexSort.param,
+        airing?.param.orEmpty(),
+        includedGenres.firstOrNull().orEmpty(),
+        seasonYear?.toString().orEmpty(),
+        page.toString(),
+      ).joinToString("|")
+    if (!forceRefresh) {
+      freshCached(browsePageCache, browseCacheKey)?.let {
+        return NetworkResult.Success(it)
+      }
+    }
     return when (
       val result =
         client.fetchItemsPage(
@@ -388,15 +504,19 @@ class AnimeRepositoryImpl(
           page = page,
         )
     ) {
-      is NetworkResult.Success ->
-        NetworkResult.Success(
+      is NetworkResult.Success -> {
+        val paged =
           PagedAnimeResult(
             items = result.data.items.map { it.toDomainAnime() },
             currentPage = page,
             lastPage = result.data.totalPages,
             hasNextPage = result.data.hasNextPage,
           )
-        )
+        if (paged.items.isNotEmpty()) {
+          storeCached(browsePageCache, browseCacheKey, paged)
+        }
+        NetworkResult.Success(paged)
+      }
       is NetworkResult.Error -> result
     }
   }
@@ -574,6 +694,23 @@ class AnimeRepositoryImpl(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
     }
+    // 1.0.88: brief merged-result cache — backspacing to a
+    // query already searched in this session answers instantly
+    // instead of re-running the three sources.
+    val searchCacheKey =
+      trimmedQuery.lowercase() + "|" + (seasonYear?.toString() ?: "")
+    if (!forceRefresh) {
+      freshCached(searchResultCache, searchCacheKey)?.let { cached ->
+        return NetworkResult.Success(
+          PagedAnimeResult(
+            items = cached,
+            currentPage = page,
+            lastPage = page,
+            hasNextPage = false,
+          ),
+        )
+      }
+    }
     // 1.0.6: each source is time-boxed — without a cap, a stuck source
     // (Bolbol Jan's first call downloads + parses a 28 MB index) held
     // the whole search up to the client's 60 s call timeout. A timeout
@@ -656,6 +793,9 @@ class AnimeRepositoryImpl(
           kind != SourceIds.SourceKind.ANIMEX || anime.seasonYear == seasonYear
         }
       }
+    if (filtered.isNotEmpty()) {
+      storeCached(searchResultCache, searchCacheKey, filtered)
+    }
     // Page > 1 repeats the same merge (sources are cheap; dedupe within
     // the page only). hasNextPage stays false: there is no server
     // pagination to advance — a second page would return the same hits.
@@ -869,8 +1009,38 @@ class AnimeRepositoryImpl(
     return "hanime=$hanime sexVideo=$sexVideo animation=$animation"
   }
 
+  /** Merge the three home sides; a null side is still pending. */
+  private fun adultHomeFeeds(
+    hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>?,
+    sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>?,
+    animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>?,
+  ): AdultHomeFeeds {
+    val hanimeFeeds =
+      (hanimeResult as? NetworkResult.Success)?.data
+    val sexVideoFeeds =
+      (sexVideoResult as? NetworkResult.Success)?.data
+    val animationFeeds =
+      (animationResult as? NetworkResult.Success)?.data
+    return AdultHomeFeeds(
+      trending = hanimeFeeds?.trending ?: emptyList(),
+      newest = hanimeFeeds?.newest ?: emptyList(),
+      sexVideoTrending = sexVideoFeeds?.trending ?: emptyList(),
+      sexVideoNewest = sexVideoFeeds?.newest ?: emptyList(),
+      sexVideoFullVideo = sexVideoFeeds?.fullVideo ?: emptyList(),
+      sexVideoBrazzers = sexVideoFeeds?.brazzers ?: emptyList(),
+      // 1.0.43: surface the per-side failure — the UI shows a
+      // retry state for the failed side instead of hiding rows.
+      // A pending (null) side is not failed yet.
+      hanimeFailed = hanimeResult is NetworkResult.Error,
+      sexVideoFailed = sexVideoResult is NetworkResult.Error,
+      animation = animationFeeds?.items ?: emptyList(),
+      animationFailed = animationResult is NetworkResult.Error,
+    )
+  }
+
   override suspend fun getAdultFeeds(
     forceRefresh: Boolean,
+    onPartial: ((AdultHomeFeeds) -> Unit)?,
   ): NetworkResult<AdultHomeFeeds> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -880,13 +1050,52 @@ class AnimeRepositoryImpl(
     // parallel and merge here. Each side fails independently: a
     // sex-video failure leaves the hentai rows intact (and vice
     // versa) — only a failure on BOTH sides is an error.
+    // 1.0.88: partial snapshots stream to the UI as each side
+    // lands; the animation fan-out no longer gates the rest.
     val hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>
     val sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>
     val animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
     coroutineScope {
       val hanimeDeferred = async { resolver.fetchFeeds() }
-      val sexVideoDeferred = async { resolver.fetchSexVideoFeeds() }
-      val animationDeferred = async { resolver.fetchAnimationFeedPage(1) }
+      val sexVideoDeferred =
+        async { resolver.fetchSexVideoFeeds(forceRefresh) }
+      val animationDeferred =
+        async { resolver.fetchAnimationFeedPage(1, forceRefresh) }
+      if (onPartial != null) {
+        var emittedDone = 0
+        while (true) {
+          val doneCount =
+            listOf(hanimeDeferred, sexVideoDeferred, animationDeferred)
+              .count { it.isCompleted }
+          if (doneCount == 3) break
+          if (doneCount > emittedDone) {
+            emittedDone = doneCount
+            onPartial(
+              adultHomeFeeds(
+                hanimeResult =
+                  if (hanimeDeferred.isCompleted) {
+                    hanimeDeferred.await()
+                  } else {
+                    null
+                  },
+                sexVideoResult =
+                  if (sexVideoDeferred.isCompleted) {
+                    sexVideoDeferred.await()
+                  } else {
+                    null
+                  },
+                animationResult =
+                  if (animationDeferred.isCompleted) {
+                    animationDeferred.await()
+                  } else {
+                    null
+                  },
+              ),
+            )
+          }
+          delay(100)
+        }
+      }
       hanimeResult = hanimeDeferred.await()
       sexVideoResult = sexVideoDeferred.await()
       animationResult = animationDeferred.await()
@@ -901,27 +1110,8 @@ class AnimeRepositoryImpl(
     ) {
       return NetworkResult.Error(hanimeResult.failure)
     }
-    val hanimeFeeds =
-      (hanimeResult as? NetworkResult.Success)?.data
-    val sexVideoFeeds =
-      (sexVideoResult as? NetworkResult.Success)?.data
-    val animationFeeds =
-      (animationResult as? NetworkResult.Success)?.data
     return NetworkResult.Success(
-      AdultHomeFeeds(
-        trending = hanimeFeeds?.trending ?: emptyList(),
-        newest = hanimeFeeds?.newest ?: emptyList(),
-        sexVideoTrending = sexVideoFeeds?.trending ?: emptyList(),
-        sexVideoNewest = sexVideoFeeds?.newest ?: emptyList(),
-        sexVideoFullVideo = sexVideoFeeds?.fullVideo ?: emptyList(),
-        sexVideoBrazzers = sexVideoFeeds?.brazzers ?: emptyList(),
-        // 1.0.43: surface the per-side failure — the UI shows a
-        // retry state for the failed side instead of hiding rows.
-        hanimeFailed = hanimeResult is NetworkResult.Error,
-        sexVideoFailed = sexVideoResult is NetworkResult.Error,
-        animation = animationFeeds?.items ?: emptyList(),
-        animationFailed = animationResult is NetworkResult.Error,
-      ),
+      adultHomeFeeds(hanimeResult, sexVideoResult, animationResult),
     )
   }
 
@@ -930,51 +1120,35 @@ class AnimeRepositoryImpl(
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    // 1.0.35: same merge as [getAdultFeeds] (the sex-video feeds are
-    // already the full 30-item lists; the section pages slice them
-    // client-side, exactly like the Hanime full feeds).
-    val hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>
-    val sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>
-    val animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
-    coroutineScope {
-      val hanimeDeferred = async { resolver.fetchFullFeeds() }
-      val sexVideoDeferred = async { resolver.fetchSexVideoFeeds() }
-      val animationDeferred = async { resolver.fetchAnimationFeedPage(1) }
-      hanimeResult = hanimeDeferred.await()
-      sexVideoResult = sexVideoDeferred.await()
-      animationResult = animationDeferred.await()
-    }
+    // 1.0.88: the only callers are the hentai trending/newest
+    // section pages, which slice the full Hanime lists. This
+    // used to also fetch the sex-video feeds (16 requests) and
+    // the animation page (9 sources) and wait for all of them
+    // before showing a hentai list — 25 wasted requests gating
+    // the page. Hanime only now; the other rows stay empty in
+    // the returned shape, exactly as the section pages expect.
+    val hanimeResult = resolver.fetchFullFeeds()
     DiagLogger.log(
       "FEED",
-      "merge kind=section ${adultFeedsSummary(hanimeResult, sexVideoResult, animationResult)}",
+      "merge kind=section hanime=" +
+        when (hanimeResult) {
+          is NetworkResult.Success ->
+            "OK trending=${hanimeResult.data.trending.size} " +
+              "newest=${hanimeResult.data.newest.size}"
+          is NetworkResult.Error ->
+            "FAIL err=${hanimeResult.failure::class.simpleName}"
+        },
     )
-    if (hanimeResult is NetworkResult.Error &&
-      sexVideoResult is NetworkResult.Error &&
-      animationResult is NetworkResult.Error
-    ) {
-      return NetworkResult.Error(hanimeResult.failure)
+    return when (hanimeResult) {
+      is NetworkResult.Success ->
+        NetworkResult.Success(
+          AdultHomeFeeds(
+            trending = hanimeResult.data.trending,
+            newest = hanimeResult.data.newest,
+          ),
+        )
+      is NetworkResult.Error -> NetworkResult.Error(hanimeResult.failure)
     }
-    val hanimeFeeds =
-      (hanimeResult as? NetworkResult.Success)?.data
-    val sexVideoFeeds =
-      (sexVideoResult as? NetworkResult.Success)?.data
-    val animationFeeds =
-      (animationResult as? NetworkResult.Success)?.data
-    return NetworkResult.Success(
-      AdultHomeFeeds(
-        trending = hanimeFeeds?.trending ?: emptyList(),
-        newest = hanimeFeeds?.newest ?: emptyList(),
-        sexVideoTrending = sexVideoFeeds?.trending ?: emptyList(),
-        sexVideoNewest = sexVideoFeeds?.newest ?: emptyList(),
-        sexVideoFullVideo = sexVideoFeeds?.fullVideo ?: emptyList(),
-        sexVideoBrazzers = sexVideoFeeds?.brazzers ?: emptyList(),
-        // 1.0.43: same per-side failure flags as getAdultFeeds.
-        hanimeFailed = hanimeResult is NetworkResult.Error,
-        sexVideoFailed = sexVideoResult is NetworkResult.Error,
-        animation = animationFeeds?.items ?: emptyList(),
-        animationFailed = animationResult is NetworkResult.Error,
-      ),
-    )
   }
 
   override suspend fun searchSexVideoCatalog(
@@ -2163,6 +2337,8 @@ class AnimeRepositoryImpl(
     private const val MAX_GENRE_INTERSECTION_CACHE = 8
     // 1.0.10: in-memory cache TTL for the home feeds.
     const val HOME_FEEDS_CACHE_TTL_MS = 5 * 60 * 1000L
+    const val HOME_SECTION_TIMEOUT_MS = 15_000L
+    const val MAX_CACHED_PAGES = 24
     // 1.0.6: per-source caps for the multi-source search merge (see
     // searchAnime). A timeout is "that source contributed nothing",
     // never a search failure.
