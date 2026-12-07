@@ -135,7 +135,6 @@ fun SearchScreen(
       // content lambda — the popup anchors to the pill in the bar.
       onOpenFilterPopup = viewModel::openFilterPopup,
       isFilterPopupOpen = uiState.isFilterPopupOpen,
-      onFilterPopupDismiss = viewModel::closeFilterPopup,
       onFilterPopupReset = viewModel::resetFilterPopup,
       onFilterPopupApply = viewModel::applyFilterPopup,
       filterPopupTitle = stringResource(R.string.search_filter_popup_title),
