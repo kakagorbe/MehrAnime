@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +65,8 @@ import com.example.R
 import com.example.domain.model.Anime
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.ScrollToTopOnCriteriaChange
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.PosterGridShimmerSkeleton
@@ -456,7 +457,7 @@ fun SearchScreen(
           stringResource(R.string.search_results_count, toPersianNumber(uiState.results.size))
         }
 
-      val listState = rememberLazyListState()
+      val listState = rememberStableLazyListState("search_results_scroll")
       val parallaxOffset = rememberGyroscopeParallaxOffset()
 
       // The scroll watcher is keyed only on listState: keying it on result
@@ -485,22 +486,24 @@ fun SearchScreen(
           }
       }
 
-      // Scroll back to the top when the user commits a filter/preset change.
-      // 1.0.23: genre/country apply through the sheet too, so they are
-      // keys here as well. 1.0.32: a new typed query is a new search, so
-      // the query itself is a key too — and the country-exclude mode.
-      LaunchedEffect(
-        uiState.query,
-        uiState.selectedFilter,
-        uiState.selectedStatus,
-        uiState.selectedYear,
-        uiState.selectedGenres,
-        uiState.selectedCountries,
-        uiState.countryExclude,
-        uiState.activePreset,
-      ) {
-        listState.scrollToItem(0)
-      }
+      // Scroll back to the top only when the committed search actually
+      // changes. Returning from details recreates this composition with
+      // the same query/filters and must keep the restored position.
+      ScrollToTopOnCriteriaChange(
+        listState = listState,
+        criteria =
+          listOf(
+            uiState.query,
+            uiState.selectedFilter,
+            uiState.selectedStatus,
+            uiState.selectedYear,
+            uiState.selectedGenres,
+            uiState.selectedCountries,
+            uiState.countryExclude,
+            uiState.activePreset,
+            uiState.activeGenre,
+          ),
+      )
 
       PullToRefreshBox(
         isRefreshing = uiState.isLoading && uiState.results.isNotEmpty(),
