@@ -78,6 +78,8 @@ fun LazyListScope.AdultsHomeSection(
   // this one row, newest first, «مشاهده همه» opens the full
   // infinite-scroll list. No other comics row/banner exists.
   comicsTitle: String = "",
+  // 1.0.83: the single animation row.
+  animationTitle: String = "",
   onOpenComicsSection: (() -> Unit)? = null,
   onOpenComicDetails: (ComicSummary) -> Unit = {},
 ) {
@@ -157,6 +159,7 @@ fun LazyListScope.AdultsHomeSection(
       if (
         state.adultsHanimeFailed ||
           state.adultsSexVideoFailed ||
+          state.adultsAnimationFailed ||
           state.adultsComicsFailed
       ) {
         item(key = "adults_partial_failed") {
@@ -182,6 +185,8 @@ fun LazyListScope.AdultsHomeSection(
                           R.string.adults_hanime_load_failed
                         state.adultsSexVideoFailed ->
                           R.string.adults_sexvideo_load_failed
+                        state.adultsAnimationFailed ->
+                          R.string.adults_animation_load_failed
                         else -> R.string.adults_comics_load_failed
                       },
                     ),
@@ -299,6 +304,25 @@ fun LazyListScope.AdultsHomeSection(
           onSeeAllClick =
             onOpenAdultsSection?.let { openSection ->
               { openSection(SectionKind.SEXVIDEO_BRAZZERS) }
+            },
+          onAnimeClick = onOpenAnimeDetails,
+        )
+      }
+      // 1.0.83: animation — exactly one row for every animation
+      // source, newest first, with its own see-all page.
+      if (state.adultsAnimation.isNotEmpty()) {
+        animePosterCarouselSection(
+          sectionKey = "adults_animation",
+          title = animationTitle,
+          items = state.adultsAnimation,
+          maxItems = 30,
+          showEpisodeBadge = false,
+          parallaxOffset = parallaxOffset,
+          sharedTransitionScope = sharedTransitionScope,
+          animatedVisibilityScope = animatedVisibilityScope,
+          onSeeAllClick =
+            onOpenAdultsSection?.let { openSection ->
+              { openSection(SectionKind.ANIMATION) }
             },
           onAnimeClick = onOpenAnimeDetails,
         )
