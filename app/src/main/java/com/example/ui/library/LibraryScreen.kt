@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +50,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -71,6 +73,8 @@ import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
 import com.example.domain.repository.EpisodeProgress
 import com.example.ui.components.MehrLottieEmptyState
+import com.example.ui.components.ScrollToTopOnCriteriaChange
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.HomeSectionHeader
@@ -139,6 +143,30 @@ fun LibraryScreen(
   // which is keyed by anime id and resolved against the current list.
   var selectedTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
   var pendingRemovalId by rememberSaveable { mutableStateOf<Int?>(null) }
+  // Every library list owns a stable scroll state: normal/adult
+  // watchlist, normal/adult history kinds, and comic history. The
+  // LazyColumns used to create an implicit state inside conditional
+  // tab branches, so opening details and returning landed at the top.
+  val watchlistListState =
+    rememberStableLazyListState("library_watchlist_${adultsView.name}_scroll")
+  val historyListState =
+    rememberStableLazyListState(
+      "library_history_${adultsView.name}_${adultsHistoryKind.name}_scroll"
+    )
+  val comicHistoryListState =
+    rememberStableLazyListState("library_comic_history_scroll")
+  key(adultsView) {
+    ScrollToTopOnCriteriaChange(
+      listState = watchlistListState,
+      criteria = listOf(statusFilter, sortMode),
+    )
+  }
+  key(adultsView, adultsHistoryKind) {
+    ScrollToTopOnCriteriaChange(
+      listState = historyListState,
+      criteria = sortMode,
+    )
+  }
   val pendingRemoval = activeWatchlist?.firstOrNull { it.animeId == pendingRemovalId }
 
   // 1.0.50: system back closes an open adults view instead of
@@ -310,6 +338,7 @@ fun LibraryScreen(
           } else {
             val chunkedRows = list.chunked(3)
             LazyColumn(
+              state = watchlistListState,
               modifier = Modifier.weight(1f).fillMaxWidth().testTag("library_grid"),
               contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
               verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -368,6 +397,7 @@ fun LibraryScreen(
               adultsHistoryKind == AdultsHistoryKind.COMIC
           ) {
             ComicHistoryList(
+              listState = comicHistoryListState,
               items = comicHistory,
               onOpenComicReader = onOpenComicReader,
               onRemove = viewModel::removeComicFromHistory,
@@ -413,6 +443,7 @@ fun LibraryScreen(
             }
           } else {
             LazyColumn(
+              state = historyListState,
               modifier = Modifier.weight(1f).fillMaxWidth().testTag("library_history_list"),
               contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
               verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1117,6 +1148,7 @@ private fun AdultsHistoryKindRow(
  */
 @Composable
 private fun ComicHistoryList(
+  listState: LazyListState,
   items: List<ComicContinueReading>,
   onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit,
   onRemove: (String) -> Unit,
@@ -1140,6 +1172,7 @@ private fun ComicHistoryList(
     return
   }
   LazyColumn(
+    state = listState,
     modifier = modifier.fillMaxWidth().testTag("library_comic_history_list"),
     contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
