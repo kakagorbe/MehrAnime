@@ -38,7 +38,7 @@ class ImhentaiComicClient(
   override val genreVocabUrl: String? = null
 
   override fun genreSlugOf(filters: ComicFilters): String? =
-    filters.genre?.imhentaiSlug
+    filters.genres.firstOrNull()?.imhentaiSlug
 
   override fun genreOption(slug: String, label: String): ComicGenreOption =
     ComicGenreOption(key = "imhentai:$slug", label = label, imhentaiSlug = slug)
