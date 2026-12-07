@@ -651,8 +651,9 @@ class EhentaiComicClient(
         "female:shotacon",
         "female:yuri",
         "female:futanari",
-        "female:full color",
-        "female:uncensored",
+        // 1.0.81: full color / uncensored exist only under
+        // other: — the female: forms return No hits (verified
+        // live), and the merge kept the dead first key.
         "male:sole male",
         "male:big penis",
         "male:dark skin",
