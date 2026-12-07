@@ -479,11 +479,12 @@ class AdultResolver(
   /** 1.0.83: one animation feed page for the Adults home row/section. */
   suspend fun fetchAnimationFeedPage(
     page: Int,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val client = animation
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = client.fetchFeed(page)) {
+      when (val result = client.fetchFeed(page, forceRefresh)) {
         is NetworkResult.Success ->
           NetworkResult.Success(
             SexVideoFeedPage(
@@ -648,11 +649,13 @@ class AdultResolver(
    * Independent of the Hanime feeds: a sex-video failure never fails
    * the hentai feeds (the repository merges them separately).
    */
-  suspend fun fetchSexVideoFeeds(): NetworkResult<SexVideoHomeFeeds> {
+  suspend fun fetchSexVideoFeeds(
+    forceRefresh: Boolean = false,
+  ): NetworkResult<SexVideoHomeFeeds> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeeds()
+      resolver.fetchFeeds(forceRefresh)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
