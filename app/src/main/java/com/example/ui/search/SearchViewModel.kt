@@ -101,8 +101,13 @@ class SearchViewModel(
     val year: Int? = null,
     // 1.0.23: countries are server-side criteria (the WP country branch
     // in fetchPageForState), so they live here and refetch on change.
-    // Genres are client-side only and stay out of this flow.
     val countries: Set<AnimeCountryOption> = emptySet(),
+    // 1.0.81: genres are criteria too. They used to be client-side
+    // only, so applying two genres merely re-filtered the small
+    // preset list already on screen and emptied valid pairs whose
+    // intersection was not in it (Amin's vc81 bug). Now a genre
+    // change refetches through the real intersection browse.
+    val genres: Set<AnimeGenreOption> = emptySet(),
     // 1.0.32: exclude mode — the same countries, excluded server-side
     // (`?country_exclude=`). Part of the criteria: flipping it refetches.
     val countryExclude: Boolean = false,
@@ -353,10 +358,10 @@ class SearchViewModel(
 
   /**
    * 1.0.23: Apply — copy the draft to the applied sets and close the
-   * popup. Status/year/country are server-side criteria, so a change
-   * refetches through criteriaFlow; genres are client-side only and
-   * recompute from the already-fetched page (no refetch when only
-   * genres changed — criteriaFlow emits nothing for an equal value).
+   * popup. Status/year/country/genres are all criteria, so any
+   * change refetches through criteriaFlow (1.0.81: genres joined
+   * the criteria — re-filtering the on-screen preset list emptied
+   * valid multi-genre pairs).
    */
   fun applyFilterPopup() {
     nextPageJob?.cancel()
@@ -377,6 +382,7 @@ class SearchViewModel(
         year = draft.draftYear,
         countries = draft.draftCountries,
         countryExclude = draft.draftCountryExclude,
+        genres = draft.draftGenres,
       )
     }
     recomputeResultsFromRaw()
@@ -398,7 +404,9 @@ class SearchViewModel(
   /** 1.0.23: remove one applied genre chip (tapping its X). */
   fun removeGenre(genre: AnimeGenreOption) {
     if (genre !in _uiState.value.selectedGenres) return
-    _uiState.update { it.copy(selectedGenres = it.selectedGenres - genre) }
+    val remaining = _uiState.value.selectedGenres - genre
+    _uiState.update { it.copy(selectedGenres = remaining) }
+    criteriaFlow.update { it.copy(genres = remaining) }
     recomputeResultsFromRaw()
   }
 
@@ -473,6 +481,7 @@ class SearchViewModel(
         year = null,
         countries = emptySet(),
         countryExclude = false,
+        genres = emptySet(),
       )
     }
     recomputeResultsFromRaw()
@@ -649,6 +658,7 @@ class SearchViewModel(
         year = state.selectedYear,
         countries = state.selectedCountries,
         countryExclude = state.countryExclude,
+        genres = state.selectedGenres,
       )
     // 1.0.23: genres are client-side only (not in FilterCriteria) —
     // capture them separately for the same staleness check.
@@ -821,6 +831,14 @@ class SearchViewModel(
     val effectiveYear = criteria.year
     val hasServerFilters = effectiveStatus != null || effectiveYear != null
 
+    // 1.0.81: every selected genre (sheet picks + GENRE preset)
+    // goes to the browse/country calls below, which build the
+    // real intersection. Before, only the preset genre reached
+    // the server and sheet genres re-filtered one small page.
+    val genreNames =
+      (criteria.genres.mapNotNull { it.genreName } +
+          listOfNotNull(genreFilter))
+        .distinct()
     return when {
       query.isNotBlank() ->
         // 1.0.10: source search (Filmjoo + Animex + Bolbol, merged by
@@ -838,23 +856,20 @@ class SearchViewModel(
         )
       criteria.countries.isNotEmpty() ->
         // 1.0.23: country filter (empty query) — the animex WP
-        // country endpoint. 1.0.32: multi-country is a parallel union
-        // and exclude mode is one `?country_exclude=` call (both
-        // verified live); see fetchCountryPage. Genre (incl. the
-        // GENRE preset) is NOT passed to the server here — it applies
-        // client-side in applyFilter. Without a wired client, fall
-        // back to the normal discover path.
-        fetchCountryPage(criteria.countries, criteria.countryExclude, page)
-      initialPreset == SearchPreset.GENRE && initialGenre.isNotBlank() ->
-        // 1.0.10: a genre preset is a source browse filtered by that
-        // (Persian) genre name, plus any status/year the user picked.
-        animeRepository.browseAnime(
-          status = effectiveStatus,
-          seasonYear = effectiveYear,
-          genre = genreFilter,
+        // country endpoint. 1.0.81: with genres/status/year picked
+        // it goes through the filtered taxonomy scan, so the
+        // combination returns its real intersection instead of
+        // filtering one 20-item page. Without a wired client,
+        // fall back to the normal discover path.
+        fetchCountryPage(
+          countries = criteria.countries,
+          countryExclude = criteria.countryExclude,
           page = page,
+          genreNames = genreNames,
+          status = effectiveStatus,
+          year = effectiveYear,
         )
-      hasServerFilters -> {
+      genreNames.isNotEmpty() || hasServerFilters -> {
         val sort =
           when (initialPreset) {
             SearchPreset.TOP_RATED -> listOf("SCORE_DESC")
@@ -865,7 +880,7 @@ class SearchViewModel(
           sort = sort,
           status = effectiveStatus,
           seasonYear = effectiveYear,
-          genre = genreFilter,
+          genres = genreNames,
           page = page,
         )
       }
@@ -887,11 +902,26 @@ class SearchViewModel(
     countries: Set<AnimeCountryOption>,
     countryExclude: Boolean,
     page: Int,
+    genreNames: List<String> = emptyList(),
+    status: String? = null,
+    year: Int? = null,
   ): NetworkResult<com.example.domain.model.PagedAnimeResult> {
     val client = animexApiClient ?: return fetchPresetPage(initialPreset, page)
     val countryIds = countries.map { it.id }
+    // 1.0.81: any genre/status/year pick needs the filtered scan;
+    // a bare country selection keeps the plain paged union.
     val result =
-      if (countryExclude) {
+      if (genreNames.isNotEmpty() || status != null || year != null) {
+        client.fetchAnimeByCountriesFiltered(
+          countryIds = countryIds,
+          countryExclude = countryExclude,
+          includedGenres = genreNames,
+          excludedGenres = emptyList(),
+          status = status,
+          year = year,
+          page = page,
+        )
+      } else if (countryExclude) {
         client.fetchAnimeExcludingCountries(countryIds = countryIds, page = page)
       } else {
         client.fetchAnimeByCountries(countryIds = countryIds, page = page)
