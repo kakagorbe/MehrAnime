@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -46,6 +45,8 @@ import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicType
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.ScrollToTopOnCriteriaChange
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.PosterGridShimmerSkeleton
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.components.ActiveFilterChip
@@ -148,6 +149,7 @@ fun ComicSearchSection(
     }
 
     ComicResultsGrid(
+      scrollStateKey = "comic_search_scroll",
       uiState = uiState,
       onLoadMore = viewModel::loadMore,
       onRetry = viewModel::refresh,
@@ -161,6 +163,7 @@ fun ComicSearchSection(
 /** Shared results area: shimmer / unreachable / empty / grid. */
 @Composable
 fun ComicResultsGrid(
+  scrollStateKey: String,
   uiState: ComicBrowseUiState,
   onLoadMore: () -> Unit,
   onRetry: () -> Unit,
@@ -168,6 +171,13 @@ fun ComicResultsGrid(
   onOpenComicDetails: (ComicSummary) -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val listState = rememberStableLazyListState(scrollStateKey)
+  // Only a real query/filter change starts again at the top. Coming
+  // back from comic details with the same filters keeps the position.
+  ScrollToTopOnCriteriaChange(
+    listState = listState,
+    criteria = uiState.filters,
+  )
   Box(
     modifier = modifier.fillMaxWidth(),
     contentAlignment = Alignment.TopCenter,
@@ -217,7 +227,6 @@ fun ComicResultsGrid(
         )
       }
       else -> {
-        val listState = rememberLazyListState()
         LaunchedEffect(listState) {
           snapshotFlow {
             val layoutInfo = listState.layoutInfo
@@ -231,9 +240,6 @@ fun ComicResultsGrid(
                 onLoadMore()
               }
             }
-        }
-        LaunchedEffect(uiState.filters) {
-          listState.scrollToItem(0)
         }
         LazyColumn(
           state = listState,
