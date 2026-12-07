@@ -81,6 +81,7 @@ import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrToastHost
 import com.example.ui.components.localizeQualityLabel
 import com.example.ui.components.rememberMehrToastState
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.toPersianDigitsString
 import com.example.ui.home.components.toPersianNumber
@@ -319,6 +320,7 @@ fun DownloadsScreen(
       ?: uiState.queued.firstOrNull()?.coverImageUrl
       ?: uiState.paused.firstOrNull()?.coverImageUrl
       ?: uiState.failed.firstOrNull()?.coverImageUrl
+  val downloadsListState = rememberStableLazyListState("downloads_scroll")
   GlassBackground(
     posterUrl = downloadsPosterUrl,
     modifier = modifier,
@@ -351,6 +353,7 @@ fun DownloadsScreen(
       )
     } else {
       LazyColumn(
+        state = downloadsListState,
         modifier = Modifier.fillMaxWidth().widthIn(max = 760.dp).testTag("downloads_list"),
         contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
