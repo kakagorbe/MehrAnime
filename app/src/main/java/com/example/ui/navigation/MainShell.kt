@@ -290,6 +290,8 @@ fun MainShell(
           hentaigasm = hentaigasmApiClient,
           watchHentai = watchHentaiApiClient,
           hentaiMama = hentaiMamaApiClient,
+          vocabularyCacheDir =
+            File(appContext.filesDir, "animation-vocabulary"),
         )
       AnimeRepositoryImpl(
         titleMappingDao = database.titleMappingDao(),
