@@ -1,0 +1,70 @@
+package com.example.domain.repository
+
+import com.example.data.remote.common.NetworkResult
+import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicChapterProgress
+import com.example.domain.model.ComicContinueReading
+import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicGenreOption
+import com.example.domain.model.ComicListPage
+import com.example.domain.model.ComicSummary
+import kotlinx.coroutines.flow.Flow
+
+/**
+ * 1.0.71: the adults comics section behind one interface — the
+ * merged multi-source catalogue (nhentai + manhwa18 this round;
+ * a later source is one new client plus wiring in the impl) and
+ * the local reading progress.
+ *
+ * Privacy contract: comic progress lives in its own tables and is
+ * only ever surfaced in the gated Library history. Nothing here
+ * touches continue-watching, the watchlist or episode progress,
+ * and posters are Coil private-cache only, like every adult image.
+ */
+interface ComicRepository {
+
+  /** The single «کمیک هنتای» home row: newest first, all sources. */
+  suspend fun getHomeRow(limit: Int = 30): NetworkResult<List<ComicSummary>>
+
+  /**
+   * One page of merged results for [filters]. [page] is 1-based and
+   * advances every participating source together; a source that
+   * fails or exhausts simply stops contributing — the other side
+   * keeps paging. An error is returned only when every source the
+   * filters allow failed on page 1.
+   */
+  suspend fun search(filters: ComicFilters, page: Int): NetworkResult<ComicListPage>
+
+  /** The live genre/tag vocabulary of all sources, merged. */
+  suspend fun getGenreOptions(): NetworkResult<List<ComicGenreOption>>
+
+  suspend fun getDetails(comicId: String): NetworkResult<ComicDetails>
+
+  suspend fun getChapter(
+    comicId: String,
+    chapterId: String,
+  ): NetworkResult<ComicChapterContent>
+
+  /** Library comic history, last read first. */
+  fun observeContinueReading(limit: Int = 200): Flow<List<ComicContinueReading>>
+
+  fun observeChapterProgress(comicId: String): Flow<List<ComicChapterProgress>>
+
+  suspend fun getContinueReading(comicId: String): ComicContinueReading?
+
+  /**
+   * Saves the reading position: the per-chapter row (details ticks)
+   * and the one-row-per-comic continue-reading entry (Library).
+   */
+  suspend fun saveProgress(
+    details: ComicDetails,
+    chapterId: String,
+    chapterTitle: String,
+    pageIndex: Int,
+    pageCount: Int,
+  )
+
+  /** Removes only the Library history row; chapter progress stays. */
+  suspend fun removeFromHistory(comicId: String)
+}
