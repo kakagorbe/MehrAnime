@@ -278,6 +278,20 @@ object AdultProxyHosts {
       "nhentai.net",
       "manhwa18.net",
       "pornwa.us",
+      // Comics (1.0.72) — e-hentai site, cover host and the
+      // signed page-image hosts (random *.hath.network
+      // subdomains, covered by the suffix); 3hentai site + image
+      // CDN (s1. covered); hentaifox site + image CDN (i/i2/i3
+      // covered — its CDN refuses direct datacenter IPs, so this
+      // route matters); mangadistrict site + cover/chapter CDN
+      // (cdn. covered).
+      "e-hentai.org",
+      "ehgt.org",
+      "hath.network",
+      "3hentai.net",
+      "hentaifox.com",
+      "hentaifoxcd.com",
+      "mangadistrict.com",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
