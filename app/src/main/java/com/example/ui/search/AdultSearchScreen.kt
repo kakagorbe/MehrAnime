@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -36,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,6 +61,8 @@ import com.example.ui.comic.ComicBrowseViewModel
 import com.example.ui.comic.ComicSearchSection
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.ScrollToTopOnCriteriaChange
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.AdultsPasswordError
 import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AnimationWideCard
@@ -405,6 +407,45 @@ fun AdultSearchScreen(
       )
     }
 
+    // Each adult tab owns its scroll position. The state and criteria
+    // watcher live above the loading/empty/results branches: if they
+    // were inside the results branch, a filter change made from an
+    // empty state would lose the watcher and could restore the old
+    // position for the new results. key(tab) restarts the watcher for
+    // the restored tab without scrolling it to the top.
+    key(uiState.tab) {
+      val listState =
+        rememberStableLazyListState("adult_search_${uiState.tab.name}_scroll")
+      LaunchedEffect(listState) {
+        snapshotFlow {
+          val layoutInfo = listState.layoutInfo
+          val totalItems = layoutInfo.totalItemsCount
+          val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+          lastVisible to totalItems
+        }
+          .distinctUntilChanged()
+          .collect { (lastVisible, totalItems) ->
+            val state = viewModel.uiState.value
+            if (
+              totalItems > 0 &&
+                lastVisible >= totalItems - 3 &&
+                state.hasMoreResults &&
+                !state.isLoading
+            ) {
+              viewModel.loadMore()
+            }
+          }
+      }
+      ScrollToTopOnCriteriaChange(
+        listState = listState,
+        criteria =
+          listOf(
+            uiState.query,
+            uiState.selectedGenres,
+            uiState.selectedCountries,
+            uiState.selectedSources,
+          ),
+      )
     Box(
       modifier = Modifier.weight(1f).fillMaxWidth(),
       contentAlignment = Alignment.TopCenter,
@@ -477,43 +518,6 @@ fun AdultSearchScreen(
         }
 
         else -> {
-          val listState = rememberLazyListState()
-
-          // The scroll watcher is keyed only on listState: keying it on result
-          // size / paging flags restarted it on every page load. Live state is
-          // read from the ViewModel inside the collector instead of a stale
-          // composition capture. Same pattern as SearchScreen — appending is
-          // instant local slicing, so there is no loading spinner at the end.
-          LaunchedEffect(listState) {
-            snapshotFlow {
-              val layoutInfo = listState.layoutInfo
-              val totalItems = layoutInfo.totalItemsCount
-              val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-              lastVisible to totalItems
-            }
-              .distinctUntilChanged()
-              .collect { (lastVisible, totalItems) ->
-                val state = viewModel.uiState.value
-                if (
-                  totalItems > 0 &&
-                    lastVisible >= totalItems - 3 &&
-                    state.hasMoreResults &&
-                    !state.isLoading
-                ) {
-                  viewModel.loadMore()
-                }
-              }
-          }
-
-          // 1.0.32: scroll back to the top on a new search or a genre
-          // change — same pattern as SearchScreen/BrowseScreen. The
-          // query changes on every keystroke (300 ms debounce), so a
-          // new search always lands on the first row. 1.0.35: a tab
-          // switch or a country change resets the scroll too.
-          LaunchedEffect(uiState.query, uiState.selectedGenres, uiState.selectedCountries, uiState.tab) {
-            listState.scrollToItem(0)
-          }
-
           LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxWidth().widthIn(max = 760.dp).testTag("adult_search_results_list"),
@@ -570,6 +574,7 @@ fun AdultSearchScreen(
           }
         }
       }
+    }
     }
   }
 
