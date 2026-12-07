@@ -214,6 +214,76 @@ class AdultSearchViewModel(
   }
 
   /**
+   * On return from a details page, re-map the loaded results from
+   * the registries: an animation details load enriches the full
+   * title/profile and a sex-video details page may borrow a
+   * poster — the card must show both on return, like the home
+   * and section lists already do. Local only, no refetch, no
+   * scroll reset. Tab snapshots are patched too, so switching
+   * tabs cannot resurrect the stale copy.
+   */
+  fun refreshCardMetadata() {
+    val state = _uiState.value
+    if (state.tab == AdultSearchTab.COMIC) return
+    val ids = (state.results + allResults).map { it.id }.distinct()
+    if (ids.isEmpty()) return
+    viewModelScope.launch {
+      val cards =
+        runCatching { animeRepository.getAdultRegistryCards(ids) }.getOrNull()
+          ?: return@launch
+      if (cards.isEmpty()) return@launch
+      allResults = allResults.patchRegistryCards(cards)
+      for ((tab, snapshot) in tabSnapshots.toList()) {
+        tabSnapshots[tab] =
+          snapshot.copy(
+            visibleResults = snapshot.visibleResults.patchRegistryCards(cards),
+            allResults = snapshot.allResults.patchRegistryCards(cards),
+          )
+      }
+      _uiState.update { s ->
+        s.copy(results = s.results.patchRegistryCards(cards))
+      }
+    }
+  }
+
+  private fun List<Anime>.patchRegistryCards(
+    cards: Map<Int, Anime>,
+  ): List<Anime> =
+    map { anime ->
+      val card = cards[anime.id] ?: return@map anime
+      val title =
+        card.displayTitle.takeIf { it.isNotBlank() } ?: anime.displayTitle
+      val cover =
+        card.coverImageUrl?.takeIf { it.isNotBlank() } ?: anime.coverImageUrl
+      val duration = card.durationSeconds ?: anime.durationSeconds
+      val views = maxOf(anime.views, card.views)
+      if (
+        title == anime.displayTitle &&
+          cover == anime.coverImageUrl &&
+          duration == anime.durationSeconds &&
+          views == anime.views
+      ) {
+        return@map anime
+      }
+      anime.copy(
+        displayTitle = title,
+        romajiTitle = title,
+        coverImageUrl = cover,
+        durationSeconds = duration,
+        durationMinutes = card.durationMinutes ?: anime.durationMinutes,
+        views = views,
+        episodes =
+          anime.episodes.map { episode ->
+            if (episode.thumbnailUrl.isNullOrBlank() && !cover.isNullOrBlank()) {
+              episode.copy(thumbnailUrl = cover)
+            } else {
+              episode
+            }
+          },
+      )
+    }
+
+  /**
    * Verify the password. On success the session flag is set (inside
    * [AdultPasswordStore.verifyPasswordOrSubscription]) and the
    * catalog loads. Returns null when unlocked — the dialog closes;
