@@ -9,6 +9,10 @@ import com.example.domain.model.Anime
 enum class AdultSearchTab {
   HENTAI,
   SEX_VIDEO,
+  // 1.0.71: «کمیک هنتای» — its own ViewModel/filters/results
+  // (ComicBrowseViewModel); the Anime-shaped state below is never
+  // used for comics.
+  COMIC,
 }
 
 /**
