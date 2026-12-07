@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ContinueWatchingProgress
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.LocalMehrColors
 
 @Composable
@@ -57,7 +57,7 @@ fun ContinueWatchingSection(
 ) {
   if (items.isEmpty()) return
 
-  val rowState = rememberLazyListState()
+  val rowState = rememberStableLazyListState("home_continue_watching_scroll")
   val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = rowState)
 
   Column(
