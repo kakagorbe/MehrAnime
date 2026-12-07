@@ -1,0 +1,67 @@
+package com.example.data.remote.comic
+
+import com.example.data.remote.common.NetworkResult
+import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicGenreOption
+import com.example.domain.model.ComicListPage
+import com.example.domain.model.ComicSourceKind
+
+/**
+ * 1.0.71: one comics source. Adding a later source (the other 13
+ * healthy ones from the research) is one new implementation of
+ * this interface plus one line of wiring in ComicRepositoryImpl
+ * and its hosts in AdultProxyHosts — nothing else changes.
+ *
+ * Every call rides the shared streaming OkHttp client, so the
+ * adult-proxy selector routes it exactly like the other adult
+ * traffic (proxy chain, or DIRECT while the VPN bypass is on).
+ * Normal anime stays direct; comic hosts are registered in
+ * AdultProxyHosts.
+ */
+interface ComicSourceClient {
+
+  val kind: ComicSourceKind
+
+  /**
+   * True when this source can honestly serve [filters]. A source
+   * that cannot (wrong type/country/status/language, or a genre
+   * from the other side's vocabulary) is skipped by the merge —
+   * its results are never faked into the filter.
+   */
+  fun supports(filters: ComicFilters): Boolean
+
+  /** One page (1-based) of this source's results for [filters]. */
+  suspend fun search(filters: ComicFilters, page: Int): NetworkResult<ComicListPage>
+
+  /** This source's live genre/tag vocabulary for the filter sheet. */
+  suspend fun genreOptions(): NetworkResult<List<ComicGenreOption>>
+
+  suspend fun details(sourceKey: String): NetworkResult<ComicDetails>
+
+  suspend fun chapter(
+    sourceKey: String,
+    chapterId: String,
+  ): NetworkResult<ComicChapterContent>
+}
+
+/** "nhentai:123" / "manhwa18:slug" — the one comic id shape. */
+fun comicIdOf(kind: ComicSourceKind, sourceKey: String): String =
+  when (kind) {
+    ComicSourceKind.NHENTAI -> "nhentai:$sourceKey"
+    ComicSourceKind.MANHWA18 -> "manhwa18:$sourceKey"
+  }
+
+/** Splits a comic id back into (kind, sourceKey); null when foreign. */
+fun parseComicId(comicId: String): Pair<ComicSourceKind, String>? {
+  val sep = comicId.indexOf(':')
+  if (sep <= 0 || sep == comicId.length - 1) return null
+  val kind =
+    when (comicId.substring(0, sep)) {
+      "nhentai" -> ComicSourceKind.NHENTAI
+      "manhwa18" -> ComicSourceKind.MANHWA18
+      else -> return null
+    }
+  return kind to comicId.substring(sep + 1)
+}
