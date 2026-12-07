@@ -315,6 +315,16 @@ object AdultProxyHosts {
       // Comics (1.0.76) — hdporncomics site + its l./im./e./
       // image. page-image hosts, covered by the one suffix.
       "hdporncomics.com",
+      // Animation (1.0.83) — dedicated sources, their CDNs, and
+      // redirect/media hosts proven live through the proxy.
+      "rule34video.com",
+      "boomio-cdn.com",
+      "porn3dx.com",
+      "rulevid.com",
+      "ahcdn.com",
+      "userfiles.net",
+      "gdvid.info",
+      "hentaidoge.org",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
@@ -374,6 +384,9 @@ val ADULT_STREAMING_SOURCES =
     StreamingSource.TUBE8, // 1.0.58: 11th sex-video source
     StreamingSource.THUMBZILLA, // 1.0.58: 12th sex-video source
     StreamingSource.TNAFLIX, // 1.0.58: 13th sex-video source
+    StreamingSource.RULE34VIDEO, // 1.0.83: animation
+    StreamingSource.PORN3DX, // 1.0.83: animation
+    StreamingSource.RULEVID, // 1.0.83: animation
   )
 
 val StreamingSource.isAdultSource: Boolean
