@@ -45,7 +45,7 @@ class NhentaiToComicClient(
   override val genreVocabUrl: String? = null
 
   override fun genreSlugOf(filters: ComicFilters): String? =
-    filters.genre?.nhentaiToSlug
+    filters.genres.firstOrNull()?.nhentaiToSlug
 
   override fun genreOption(slug: String, label: String): ComicGenreOption =
     ComicGenreOption(key = "nhentai-to:$slug", label = label, nhentaiToSlug = slug)
