@@ -134,21 +134,21 @@ class SectionViewModel(
    * a poster borrowed on the details page must reach this already-
    * loaded page too, with no refetch. Called on resume from
    * SectionScreen. Adults kinds only; other kinds never hold
-   * registry thumbs, so the map comes back empty for them.
+   * registry cards, so the map comes back empty for them.
+   * Animation included: its details load enriches the registry
+   * entry with the full title/profile, and the card must show it
+   * on return.
    */
-  fun refreshThumbs() {
-    if (!isAdultsKind || kind == SectionKind.ANIMATION) return
-    val missing =
-      _uiState.value.items
-        .filter { it.coverImageUrl.isNullOrBlank() }
-        .map { it.id }
-        .distinct()
-    if (missing.isEmpty()) return
+  fun refreshCardMetadata() {
+    if (!isAdultsKind) return
+    val ids = _uiState.value.items.map { it.id }.distinct()
+    if (ids.isEmpty()) return
     viewModelScope.launch {
-      val thumbs = runCatching { animeRepository.getSexVideoThumbs(missing) }.getOrNull()
-        ?: return@launch
-      if (thumbs.isEmpty()) return@launch
-      _uiState.update { s -> s.copy(items = s.items.patchBorrowedThumbs(thumbs)) }
+      val cards =
+        runCatching { animeRepository.getAdultRegistryCards(ids) }.getOrNull()
+          ?: return@launch
+      if (cards.isEmpty()) return@launch
+      _uiState.update { s -> s.copy(items = s.items.patchRegistryCards(cards)) }
     }
   }
 
@@ -156,7 +156,7 @@ class SectionViewModel(
    * 1.0.52: the section-page half of the home re-filter — a video
    * proven dead on its details page must vanish from this
    * already-loaded page on return, with no refetch. Same resume hook
-   * as [refreshThumbs] (SectionScreen calls both). Adults kinds
+   * as [refreshCardMetadata] (SectionScreen calls both). Adults kinds
    * only; the dead set holds sex-video ids only, so Hanime items
    * are never matched. No network, no scroll reset.
    */
@@ -173,20 +173,45 @@ class SectionViewModel(
   }
 
   /**
-   * 1.0.49 (Fix 1): same patch as HomeViewModel — null covers get
-   * the borrowed thumb from the registry map; everything else is
-   * returned unchanged. (Duplicated rather than shared: the two
-   * ViewModels live in different packages and stay self-contained.)
+   * Same patch as HomeViewModel — title/cover/duration/views from
+   * the registry card win over the stale list copy; everything
+   * else is returned unchanged. (Duplicated rather than shared:
+   * the ViewModels live in different packages and stay
+   * self-contained.)
    */
-  private fun List<Anime>.patchBorrowedThumbs(thumbs: Map<Int, String>): List<Anime> =
+  private fun List<Anime>.patchRegistryCards(
+    cards: Map<Int, Anime>,
+  ): List<Anime> =
     map { anime ->
-      val thumb = thumbs[anime.id] ?: return@map anime
-      if (!anime.coverImageUrl.isNullOrBlank()) return@map anime
+      val card = cards[anime.id] ?: return@map anime
+      val title =
+        card.displayTitle.takeIf { it.isNotBlank() } ?: anime.displayTitle
+      val cover =
+        card.coverImageUrl?.takeIf { it.isNotBlank() } ?: anime.coverImageUrl
+      val duration = card.durationSeconds ?: anime.durationSeconds
+      val views = maxOf(anime.views, card.views)
+      if (
+        title == anime.displayTitle &&
+          cover == anime.coverImageUrl &&
+          duration == anime.durationSeconds &&
+          views == anime.views
+      ) {
+        return@map anime
+      }
       anime.copy(
-        coverImageUrl = thumb,
+        displayTitle = title,
+        romajiTitle = title,
+        coverImageUrl = cover,
+        durationSeconds = duration,
+        durationMinutes = card.durationMinutes ?: anime.durationMinutes,
+        views = views,
         episodes =
           anime.episodes.map { episode ->
-            if (episode.thumbnailUrl.isNullOrBlank()) episode.copy(thumbnailUrl = thumb) else episode
+            if (episode.thumbnailUrl.isNullOrBlank() && !cover.isNullOrBlank()) {
+              episode.copy(thumbnailUrl = cover)
+            } else {
+              episode
+            }
           },
       )
     }
