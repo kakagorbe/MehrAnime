@@ -54,6 +54,9 @@ import com.example.R
 import com.example.data.remote.adult.SexVideoGenres
 import com.example.data.remote.adult.SexVideoSource
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicSummary
+import com.example.ui.comic.ComicBrowseViewModel
+import com.example.ui.comic.ComicSearchSection
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.AdultsPasswordError
@@ -112,6 +115,10 @@ fun AdultSearchScreen(
   onBackClick: () -> Unit,
   onOpenAnimeDetails: (Anime, String) -> Unit,
   onDontKnowPassword: () -> Unit,
+  // 1.0.71: the «کمیک هنتای» tab — its own ViewModel + details
+  // navigation; null keeps the two video tabs exactly as before.
+  comicViewModel: ComicBrowseViewModel? = null,
+  onOpenComicDetails: (ComicSummary) -> Unit = {},
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
   parallaxOffset: ParallaxOffset = ParallaxOffset(),
@@ -170,6 +177,28 @@ fun AdultSearchScreen(
       modifier =
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp),
     )
+
+    // 1.0.71: comics tab — separate section (own query, filters,
+    // infinite scroll); the video search below never sees it.
+    if (uiState.tab == AdultSearchTab.COMIC) {
+      if (!isUnlocked) {
+        Text(
+          text = stringResource(R.string.adult_search_locked_hint),
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+        )
+      } else {
+        comicViewModel?.let { comicVm ->
+          ComicSearchSection(
+            viewModel = comicVm,
+            onOpenComicDetails = onOpenComicDetails,
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+      return@Column
+    }
 
     Row(
       modifier =
@@ -596,8 +625,11 @@ private fun AdultSearchTabSwitch(
         Text(
           text =
             stringResource(
-              if (tab == AdultSearchTab.HENTAI) R.string.adult_search_tab_hentai
-              else R.string.adult_search_tab_sex_video,
+              when (tab) {
+                AdultSearchTab.HENTAI -> R.string.adult_search_tab_hentai
+                AdultSearchTab.SEX_VIDEO -> R.string.adult_search_tab_sex_video
+                AdultSearchTab.COMIC -> R.string.comics_title
+              },
             ),
           style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
           color = textColor,
