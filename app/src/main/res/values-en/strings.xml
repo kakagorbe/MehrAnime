@@ -759,4 +759,12 @@
     <string name="library_history_comic">Comics</string>
     <string name="library_comic_history_empty">No comics read yet</string>
     <string name="library_comic_history_empty_subtitle">Comics you read will show up here so you can continue them</string>
+    <string name="animation_filter_style">Style</string>
+    <string name="animation_filter_content">Content</string>
+    <string name="animation_filter_theme">Theme</string>
+    <string name="animation_filter_all_tags">All tags and categories</string>
+    <string name="animation_vocabulary_search_hint">Search tags or categories</string>
+    <string name="animation_vocabulary_loading">Loading tags…</string>
+    <string name="animation_vocabulary_empty">No tags found</string>
+    <string name="animation_views_format">%1$s views</string>
 </resources>
