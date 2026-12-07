@@ -18,6 +18,14 @@ enum class ComicSourceKind {
   THREEHENTAI,
   HENTAIFOX,
   MANGADISTRICT,
+  // 1.0.73: five more — doujins plus four nhentai-catalogue
+  // mirrors/clones (their overlap is deduplicated by title in
+  // the repository merge).
+  DOUJINS,
+  IMHENTAI,
+  NHENTAI_TO,
+  NHENTAI_XXX,
+  HENTAIERA,
 }
 
 enum class ComicType {
@@ -70,6 +78,13 @@ data class ComicGenreOption(
   val threeHentaiSlug: String? = null,
   val hentaiFoxSlug: String? = null,
   val mangaDistrictSlug: String? = null,
+  // 1.0.73: doujins numeric tag id; the four mirrors share the
+  // nhentai tag-slug vocabulary (sole-female, big-breasts, …).
+  val doujinsTagId: Int? = null,
+  val imhentaiSlug: String? = null,
+  val nhentaiToSlug: String? = null,
+  val nhentaiXxxSlug: String? = null,
+  val hentaiEraSlug: String? = null,
 )
 
 /** The full comics search filter set. Null = no restriction. */
