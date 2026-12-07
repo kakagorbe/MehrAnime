@@ -73,6 +73,10 @@ class MultpornComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type == ComicType.MANHWA) return false
     if (filters.country == ComicCountry.KOREA) return false
     if (filters.type == ComicType.MANGA &&
@@ -90,33 +94,29 @@ class MultpornComicClient(
     if (filters.status != null && filters.status != ComicStatus.ONGOING) {
       return false
     }
-    if (filters.genre != null &&
-      filters.genre.multpornSlug.isNullOrBlank()
-    ) {
+    if (filters.genres.any { it.multpornSlug.isNullOrBlank() }) {
       return false
     }
-    if (filters.genre != null &&
-      comicTagBlacklisted(filters.genre.multpornSlug.orEmpty())
-    ) {
+    if (filters.genres.any { comicTagBlacklisted(it.multpornSlug.orEmpty()) }) {
       return false
     }
     // Language is only expressible on the plain newest list;
     // genre/search/popular/ongoing routes cannot honour it.
     if (filters.language != null &&
-      (filters.genre != null || filters.query.isNotBlank() ||
+      (filters.genres.isNotEmpty() || filters.query.isNotBlank() ||
         filters.sort == ComicSort.POPULAR ||
         filters.status == ComicStatus.ONGOING)
     ) {
       return false
     }
     if (filters.sort == ComicSort.POPULAR &&
-      (filters.genre != null || filters.query.isNotBlank() ||
+      (filters.genres.isNotEmpty() || filters.query.isNotBlank() ||
         filters.status == ComicStatus.ONGOING)
     ) {
       return false
     }
     if (filters.status == ComicStatus.ONGOING &&
-      (filters.genre != null || filters.query.isNotBlank())
+      (filters.genres.isNotEmpty() || filters.query.isNotBlank())
     ) {
       return false
     }
@@ -156,7 +156,7 @@ class MultpornComicClient(
       filters.type == ComicType.MANGA ||
         filters.country == ComicCountry.JAPAN -> listOf(Side.HENTAI)
       // Text search is one mixed route; one pass is enough.
-      filters.query.isNotBlank() && filters.genre == null ->
+      filters.query.isNotBlank() && filters.genres.isEmpty() ->
         listOf(Side.COMICS)
       else -> listOf(Side.COMICS, Side.HENTAI)
     }
@@ -177,13 +177,13 @@ class MultpornComicClient(
     var items = parseCards(html)
     // The mixed search route and the two-sided routes need the
     // side/type and leftover text applied on the fetched page.
-    if (filters.query.isNotBlank() && filters.genre == null) {
+    if (filters.query.isNotBlank() && filters.genres.isEmpty()) {
       items = items.filter {
         (filters.type == null || it.type == filters.type) &&
           (filters.country == null || it.country == filters.country)
       }
     }
-    if (filters.genre != null && filters.query.isNotBlank()) {
+    if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
       val query = filters.query.trim()
       items = items.filter { it.title.contains(query, ignoreCase = true) }
     }
@@ -198,7 +198,7 @@ class MultpornComicClient(
 
   private fun listUrl(filters: ComicFilters, page: Int, side: Side): String {
     val zeroPage = (page - 1).coerceAtLeast(0)
-    val genreSlug = filters.genre?.multpornSlug?.takeIf { it.isNotBlank() }
+    val genreSlug = filters.genres.firstOrNull()?.multpornSlug?.takeIf { it.isNotBlank() }
     return when {
       genreSlug != null -> {
         val route =
@@ -494,7 +494,7 @@ class MultpornComicClient(
     val zeroPage = (page - 1).coerceAtLeast(0)
     var last = zeroPage
     val regex =
-      if (filters.genre != null || filters.status == ComicStatus.ONGOING) {
+      if (filters.genres.isNotEmpty() || filters.status == ComicStatus.ONGOING) {
         TAXONOMY_PAGE_REGEX
       } else {
         PAGE_LINK_REGEX
