@@ -95,6 +95,24 @@ object MehrRoutes {
 
   fun sectionRoute(kind: SectionKind, genre: String = ""): String =
     "section/${kind.name}?$SECTION_ARG_GENRE=${Uri.encode(genre)}"
+
+  // 1.0.71: comics — see-all list, classic details, reader. The
+  // comic id is a String ("source:sourceKey"), URL-encoded into
+  // the route; it never shares the Anime Int id space.
+  const val COMIC_LIST = "comic/list"
+  const val COMIC_ARG_ID = "comicId"
+  const val COMIC_DETAILS = "comic/details/{$COMIC_ARG_ID}"
+  const val COMIC_ARG_CHAPTER_ID = "chapterId"
+  const val COMIC_ARG_PAGE = "page"
+  const val COMIC_READER =
+    "comic/read/{$COMIC_ARG_ID}/{$COMIC_ARG_CHAPTER_ID}?$COMIC_ARG_PAGE={$COMIC_ARG_PAGE}"
+
+  fun comicDetailsRoute(comicId: String): String =
+    "comic/details/${Uri.encode(comicId)}"
+
+  fun comicReaderRoute(comicId: String, chapterId: String, page: Int = 0): String =
+    "comic/read/${Uri.encode(comicId)}/${Uri.encode(chapterId)}" +
+      "?$COMIC_ARG_PAGE=$page"
 }
 
 enum class MehrTopLevelDestination(
