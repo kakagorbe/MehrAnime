@@ -137,6 +137,7 @@ fun SearchScreen(
       isFilterPopupOpen = uiState.isFilterPopupOpen,
       onFilterPopupReset = viewModel::resetFilterPopup,
       onFilterPopupApply = viewModel::applyFilterPopup,
+      onFilterPopupClose = viewModel::closeFilterPopup,
       filterPopupTitle = stringResource(R.string.search_filter_popup_title),
       filterPopupResultCountText =
         stringResource(
