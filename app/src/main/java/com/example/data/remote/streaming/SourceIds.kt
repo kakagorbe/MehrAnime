@@ -44,6 +44,11 @@ object SourceIds {
   const val SEXVIDEO_RANGE = 5_999_999
   const val HENTAI_FALLBACK_BASE = 10_000_000
   const val HENTAI_FALLBACK_RANGE = 5_999_999
+  // Animation has its own range so its history/library rows
+  // never mix into hentai. Old animation rows minted in the
+  // hentai-fallback range keep opening through that range.
+  const val ANIMATION_BASE = 16_000_000
+  const val ANIMATION_RANGE = 5_999_999
 
   fun filmjooDomainId(mediaId: Int): Int = -(FILMJOO_BASE + mediaId)
 
@@ -92,6 +97,17 @@ object SourceIds {
   fun isHentaiFallbackId(domainId: Int): Boolean =
     domainId in -(HENTAI_FALLBACK_BASE + HENTAI_FALLBACK_RANGE)..-HENTAI_FALLBACK_BASE
 
+  fun animationDomainId(
+    source: StreamingSource,
+    key: String,
+  ): Int {
+    val hash = (source.name + "|" + key).hashCode() and Int.MAX_VALUE
+    return -(ANIMATION_BASE + (hash % ANIMATION_RANGE))
+  }
+
+  fun isAnimationId(domainId: Int): Boolean =
+    domainId in -(ANIMATION_BASE + ANIMATION_RANGE)..-ANIMATION_BASE
+
   /** Inverse of [filmjooDomainId], or null when [domainId] is not a Filmjoo id. */
   fun filmjooMediaId(domainId: Int): Int? =
     if (domainId in -1_999_999..-1_000_001) -domainId - FILMJOO_BASE else null
@@ -118,6 +134,7 @@ object SourceIds {
     // Hanime catalog id). Adult, like HANIME — every HANIME guard in
     // the app lists this kind next to it.
     HENTAI_FALLBACK,
+    ANIMATION,
     LEGACY_ANILIST,
   }
 
@@ -134,6 +151,7 @@ object SourceIds {
       hanimeId(domainId) != null -> SourceKind.HANIME
       isSexVideoId(domainId) -> SourceKind.SEXVIDEO
       isHentaiFallbackId(domainId) -> SourceKind.HENTAI_FALLBACK
+      isAnimationId(domainId) -> SourceKind.ANIMATION
       animexId(domainId) != null -> SourceKind.ANIMEX
       else -> null
     }
