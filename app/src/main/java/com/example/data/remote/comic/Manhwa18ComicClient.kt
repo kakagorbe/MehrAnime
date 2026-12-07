@@ -39,10 +39,16 @@ import org.json.JSONObject
  * HTML scraping (verified live in the source research).
  *
  * Routes used:
- * - search/browse: `/tim-kiem?q=…&page=…` (+ `status=1|2|3`, the
- *   one filter parameter the server really honours)
- * - genre browse: `/genre/<slug>?page=…` (genre query parameters
- *   on the search route are ignored server-side — tested)
+ * - browse: `/genre/adult?page=…` — the catalogue is mixed
+ *   (ordinary manhwa beside adult titles, 1.0.77 leak), so the
+ *   default feed is the site's own adult genre, newest first
+ * - genre browse: `/genre/<slug>?page=…`, client-filtered to
+ *   items whose genre slugs carry an adult marker (the genre
+ *   route items embed their genre slugs; live-verified)
+ * - text search without a genre is NOT served by this source:
+ *   `/tim-kiem` items carry no genres and its `is_adult_content`
+ *   field is always 0, so adult items cannot be told apart
+ *   there; supports() declines it and the other sources answer
  * - details: `/manga/<slug>` (manga + chapters, newest first)
  * - chapter: `/manga/<slug>/<chapter-slug>` (chapterImages +
  *   prev/next chapter URLs)
@@ -64,6 +70,8 @@ class Manhwa18ComicClient(
   private var genreCache: Pair<List<ComicGenreOption>, Long>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // Typed search with no genre cannot be adult-verified here.
+    if (filters.query.isNotBlank() && filters.genre == null) return false
     if (filters.type != null && filters.type != ComicType.MANHWA) return false
     if (filters.country != null && filters.country != ComicCountry.KOREA) return false
     if (filters.language != null && filters.language != ComicLanguage.ENGLISH) return false
@@ -76,41 +84,31 @@ class Manhwa18ComicClient(
     page: Int,
   ): NetworkResult<ComicListPage> {
     return try {
-      val genreSlug = filters.genre?.manhwaSlug?.takeIf { it.isNotBlank() }
-      val url =
-        if (genreSlug != null) {
-          "$BASE/genre/${encode(genreSlug)}?page=$page"
-        } else {
-          buildString {
-            append("$BASE/tim-kiem?q=")
-            append(encode(filters.query.trim()))
-            append("&page=")
-            append(page)
-            statusParam(filters.status)?.let {
-              append("&status=")
-              append(it)
-            }
-          }
-        }
+      // Always the genre route: the picked genre, or the site's
+      // adult genre for plain browse. Items embed genre slugs
+      // here, so non-adult catalogue items are filtered out.
+      val genreSlug =
+        filters.genre?.manhwaSlug?.takeIf { it.isNotBlank() } ?: "adult"
+      val url = "$BASE/genre/${encode(genreSlug)}?page=$page"
       val props = fetchProps(url)
       val paginate = props.optJSONObject("paginate") ?: props.optJSONObject("mangas")
       val data = paginate?.optJSONArray("data") ?: JSONArray()
       var items = ArrayList<ComicSummary>(data.length())
       for (i in 0 until data.length()) {
-        data.optJSONObject(i)?.let { items.add(parseListItem(it)) }
+        val obj = data.optJSONObject(i) ?: continue
+        if (!isAdultItem(obj)) continue
+        items.add(parseListItem(obj))
       }
-      if (genreSlug != null) {
-        // The genre route takes no q/status — apply them here.
-        val query = filters.query.trim()
-        if (query.isNotBlank()) {
-          items =
-            ArrayList(
-              items.filter { it.title.contains(query, ignoreCase = true) }
-            )
-        }
-        if (filters.status != null) {
-          items = ArrayList(items.filter { it.status == filters.status })
-        }
+      // The genre route takes no q/status — apply them here.
+      val query = filters.query.trim()
+      if (query.isNotBlank()) {
+        items =
+          ArrayList(
+            items.filter { it.title.contains(query, ignoreCase = true) }
+          )
+      }
+      if (filters.status != null) {
+        items = ArrayList(items.filter { it.status == filters.status })
       }
       if (filters.sort == ComicSort.POPULAR) {
         items = ArrayList(items.sortedByDescending { it.views ?: 0L })
@@ -245,6 +243,21 @@ class Manhwa18ComicClient(
     }
   }
 
+  /**
+   * Adult check on the genre route's embedded genre slugs. The
+   * marker set separates adult from ordinary catalogue items
+   * cleanly in live samples (ordinary action manhwa carries
+   * none of these slugs).
+   */
+  private fun isAdultItem(obj: JSONObject): Boolean {
+    val genres = obj.optJSONArray("genres") ?: return false
+    for (i in 0 until genres.length()) {
+      val slug = genres.optJSONObject(i)?.optString("slug")?.trim().orEmpty()
+      if (slug in ADULT_GENRE_SLUGS) return true
+    }
+    return false
+  }
+
   private fun parseListItem(obj: JSONObject): ComicSummary {
     val slug = obj.optString("slug").trim()
     val genres = namesOf(obj.optJSONArray("genres"))
@@ -275,15 +288,6 @@ class Manhwa18ComicClient(
       1 -> ComicStatus.HIATUS
       2 -> ComicStatus.COMPLETED
       else -> ComicStatus.UNKNOWN
-    }
-
-  /** The search route's status parameter is status_id + 1. */
-  private fun statusParam(status: ComicStatus?): Int? =
-    when (status) {
-      ComicStatus.ONGOING -> 1
-      ComicStatus.HIATUS -> 2
-      ComicStatus.COMPLETED -> 3
-      ComicStatus.UNKNOWN, null -> null
     }
 
   private fun namesOf(array: JSONArray?): List<String> {
@@ -392,6 +396,26 @@ class Manhwa18ComicClient(
 
   companion object {
     private const val BASE = "https://manhwa18.net"
+
+    private val ADULT_GENRE_SLUGS =
+      setOf(
+        "adult",
+        "explicit-sex",
+        "sexual-content",
+        "nudity",
+        "uncensored",
+        "uncensored-anime",
+        "ecchi",
+        "smut",
+        "hentai",
+        "borderline-h",
+        "mature",
+        "fetish",
+        "yaoi",
+        "yuri",
+        "bl-uncensored",
+        "m18scan",
+      )
     private const val GENRE_CACHE_TTL_MS = 30L * 60L * 1000L
   }
 }
