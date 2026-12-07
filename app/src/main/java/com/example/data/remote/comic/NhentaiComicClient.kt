@@ -64,7 +64,9 @@ class NhentaiComicClient(
     if (filters.country != null && filters.country != ComicCountry.JAPAN) return false
     // A gallery is a finished one-shot: ongoing/hiatus can never match.
     if (filters.status != null && filters.status != ComicStatus.COMPLETED) return false
-    if (filters.genre != null && filters.genre.nhentaiTagName.isNullOrBlank()) return false
+    // 1.0.79: multi-genre AND — every picked genre must be a
+    // known nhentai tag; buildQuery ANDs them all.
+    if (filters.genres.any { it.nhentaiTagName.isNullOrBlank() }) return false
     return true
   }
 
@@ -192,8 +194,10 @@ class NhentaiComicClient(
   private fun buildQuery(filters: ComicFilters): String {
     val parts = ArrayList<String>()
     filters.query.trim().takeIf { it.isNotBlank() }?.let { parts.add(it) }
-    filters.genre?.nhentaiTagName?.takeIf { it.isNotBlank() }?.let {
-      parts.add("tag:\"$it\"")
+    for (genre in filters.genres) {
+      genre.nhentaiTagName?.takeIf { it.isNotBlank() }?.let {
+        parts.add("tag:\"$it\"")
+      }
     }
     val language =
       when (filters.language) {
