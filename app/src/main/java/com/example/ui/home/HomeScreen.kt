@@ -29,7 +29,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,6 +73,7 @@ import com.example.domain.model.ComicSummary
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.AdultsHomeSection
 import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AmbientHomeTopBar
@@ -167,7 +167,7 @@ fun HomeScreen(
   val completedItems = uiState.completedItems
   val genreFilteredItems = uiState.genreFilteredItems
 
-  val listState = rememberLazyListState()
+  val listState = rememberStableLazyListState("home_feed_scroll")
   val density = LocalDensity.current
   // Measured hero height: the top bar fades out over exactly one hero height
   // instead of a hardcoded pixel constant (the hero card itself is 238dp).
@@ -579,6 +579,7 @@ private fun NextUpSection(
     )
 
     LazyRow(
+      state = rememberStableLazyListState("home_next_up_scroll"),
       modifier = Modifier.fillMaxWidth().testTag("next_up_row"),
       contentPadding = PaddingValues(horizontal = 16.dp),
       horizontalArrangement = Arrangement.spacedBy(12.dp),
