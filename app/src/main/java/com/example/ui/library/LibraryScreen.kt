@@ -107,6 +107,7 @@ fun LibraryScreen(
   // 1.0.71: adults history split — هنتای | فیلم ۱۸+ | کمیک.
   val hentaiHistory by viewModel.hentaiHistory.collectAsStateWithLifecycle()
   val sexVideoHistory by viewModel.sexVideoHistory.collectAsStateWithLifecycle()
+  val animationHistory by viewModel.animationHistory.collectAsStateWithLifecycle()
   val comicHistory by viewModel.comicHistory.collectAsStateWithLifecycle()
   val adultsHistoryKind by viewModel.adultsHistoryKind.collectAsStateWithLifecycle()
   val adultsView by viewModel.adultsView.collectAsStateWithLifecycle()
@@ -122,6 +123,7 @@ fun LibraryScreen(
       adultsView != LibraryAdultsView.HISTORY -> historyItems
       adultsHistoryKind == AdultsHistoryKind.HENTAI -> hentaiHistory
       adultsHistoryKind == AdultsHistoryKind.SEX_VIDEO -> sexVideoHistory
+      adultsHistoryKind == AdultsHistoryKind.ANIMATION -> animationHistory
       else -> adultHistory
     }
   // 1.0.20: progress rings — completed-episode counts + known totals per
@@ -1060,7 +1062,7 @@ private fun AdultsHistoryKindRow(
 ) {
   Row(
     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     for (kind in AdultsHistoryKind.entries) {
       val isSelected = kind == selected
@@ -1093,13 +1095,14 @@ private fun AdultsHistoryKindRow(
                 AdultsHistoryKind.HENTAI -> R.string.adult_search_tab_hentai
                 AdultsHistoryKind.SEX_VIDEO -> R.string.adult_search_tab_sex_video
                 AdultsHistoryKind.COMIC -> R.string.library_history_comic
+                AdultsHistoryKind.ANIMATION -> R.string.animation_title
               }
             ),
           style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
           color = textColor,
           textAlign = androidx.compose.ui.text.style.TextAlign.Center,
           maxLines = 1,
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+          modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
         )
       }
     }
