@@ -8,6 +8,8 @@ import com.example.data.local.db.entity.BrokenLinkReportEntity
 import com.example.data.local.db.entity.TitleMappingEntity
 import com.example.data.remote.adult.AdultResolver
 import com.example.data.remote.adult.AnimationApiClient
+import com.example.data.remote.adult.AnimationVocabulary
+import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.HStreamApiClient
 import com.example.data.remote.adult.HanimeApiClient
 import com.example.data.remote.adult.HanimeWebSigner
@@ -1045,7 +1047,7 @@ class AnimeRepositoryImpl(
 
   override suspend fun searchAnimationCatalog(
     query: String,
-    selectedGenres: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
@@ -1054,10 +1056,28 @@ class AnimeRepositoryImpl(
       )
     return resolver.searchAnimation(
       query = query,
-      selectedGenres = selectedGenres,
+      selected = selected,
       page = page,
     )
   }
+
+  override fun popularAnimationVocabulary(): List<AnimationVocabularyOption> =
+    adultResolver?.popularAnimationVocabulary()
+      ?: AnimationVocabulary.popularOptions
+
+  override suspend fun searchAnimationVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    adultResolver?.searchAnimationVocabulary(query)
+      ?: AnimationVocabulary.search(
+        AnimationVocabulary.popularOptions,
+        query,
+      )
+
+  override suspend fun suggestAnimationVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    adultResolver?.suggestAnimationVocabulary(query) ?: emptyList()
 
   override suspend fun searchAdultCatalog(
     query: String,
@@ -1098,7 +1118,8 @@ class AnimeRepositoryImpl(
           ?: NetworkResult.Error(NetworkFailure.NotFound())
       // 1.0.59: a hentai fallback id (minted by the multi-source
       // search) opens from the fallback registry, same resolver.
-      SourceIds.SourceKind.HENTAI_FALLBACK ->
+      SourceIds.SourceKind.HENTAI_FALLBACK,
+      SourceIds.SourceKind.ANIMATION ->
         adultResolver?.fetchDetails(animeId)
           ?: NetworkResult.Error(NetworkFailure.NotFound())
       SourceIds.SourceKind.SEXVIDEO ->
@@ -1136,6 +1157,7 @@ class AnimeRepositoryImpl(
     if (
       SourceIds.kindOf(animeId) == SourceIds.SourceKind.HANIME ||
         SourceIds.kindOf(animeId) == SourceIds.SourceKind.HENTAI_FALLBACK ||
+        SourceIds.kindOf(animeId) == SourceIds.SourceKind.ANIMATION ||
         SourceIds.kindOf(animeId) == SourceIds.SourceKind.SEXVIDEO
     ) {
       return NetworkResult.Success(emptyList())
@@ -1228,6 +1250,7 @@ class AnimeRepositoryImpl(
     if (
       SourceIds.kindOf(animeId) == SourceIds.SourceKind.HANIME ||
         SourceIds.kindOf(animeId) == SourceIds.SourceKind.HENTAI_FALLBACK ||
+        SourceIds.kindOf(animeId) == SourceIds.SourceKind.ANIMATION ||
         SourceIds.kindOf(animeId) == SourceIds.SourceKind.SEXVIDEO
     ) {
       return NetworkResult.Success(emptyList())
@@ -1990,6 +2013,7 @@ class AnimeRepositoryImpl(
       if (
         SourceIds.kindOf(anime.id) == SourceIds.SourceKind.HANIME ||
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.HENTAI_FALLBACK ||
+          SourceIds.kindOf(anime.id) == SourceIds.SourceKind.ANIMATION ||
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.SEXVIDEO
       ) {
         // 1.0.22: forward the player's exclusion — the adult branch used
