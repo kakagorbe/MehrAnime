@@ -716,7 +716,8 @@ class SexVideoApiClient(
   }
 
   /**
-   * 1.0.83: animation-tag feed for XVideos/xHamster only. This is a
+   * 1.0.83: animation-tag feed for XVideos/xHamster (1.0.84:
+   * plus Eporner, animation/style TAG pages only). This is a
    * separate mode from real sex-video search/feeds: callers pass an
    * animation/style tag slug and receive the same card shape, but
    * the items are registered as animation by the caller and never
@@ -747,6 +748,19 @@ class SexVideoApiClient(
               parseXHamsterObjects(
                 fetchText("https://xhamster.com/tags/$slug/newest$suffix"),
               )
+            }
+          }
+          SexVideoSource.EPORNER -> {
+            // 1.0.84: only the animation/style TAG feed — never
+            // the real-film API search. A missing tag answers
+            // 404 with unrelated suggestion cards; those cards
+            // are not results, so 404 is an honest empty page.
+            try {
+              parseEpornerAnimationCards(
+                fetchText(epornerTagUrl(slug, safePage)),
+              )
+            } catch (e: HttpStatusException) {
+              if (e.code == 404) emptyList() else throw e
             }
           }
           else -> return NetworkResult.Error(NetworkFailure.SourceUnavailable())
@@ -787,6 +801,25 @@ class SexVideoApiClient(
                 "?page=$safePage"
             parseXHamsterObjects(fetchText(url))
           }
+          SexVideoSource.EPORNER -> {
+            // 1.0.84: anchored slug search. The plain search
+            // redirects to a tag page anyway, and the proven
+            // AND form is "<query>-animation" (live 2026-12-07).
+            // 404 = no such tag = no results (suggestion cards
+            // on the 404 page are never parsed as results).
+            val slug = epornerAnimationSlug(query)
+            if (slug.isBlank()) {
+              emptyList()
+            } else {
+              try {
+                parseEpornerAnimationCards(
+                  fetchText(epornerTagUrl(slug, safePage)),
+                )
+              } catch (e: HttpStatusException) {
+                if (e.code == 404) emptyList() else throw e
+              }
+            }
+          }
           else -> return NetworkResult.Error(NetworkFailure.SourceUnavailable())
         }
       NetworkResult.Success(items)
@@ -801,13 +834,32 @@ class SexVideoApiClient(
   suspend fun fetchAnimationTags(item: SexVideoItem): NetworkResult<List<String>> {
     return try {
       if (item.source != SexVideoSource.XVIDEOS &&
-        item.source != SexVideoSource.XHAMSTER
+        item.source != SexVideoSource.XHAMSTER &&
+        item.source != SexVideoSource.EPORNER
       ) {
         return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
       val html = fetchText(item.pageUrl)
       val doc = Jsoup.parse(html, item.pageUrl)
       val tags = LinkedHashSet<String>()
+      if (item.source == SexVideoSource.EPORNER) {
+        // 1.0.84: detail tags AND categories, slug words plus
+        // link text, returned RAW — the caller blacklist-checks
+        // them before any cleaning strips blocked tags.
+        for (element in doc.select("li.vit-tag a[href], li.vit-category a[href]")) {
+          val href = element.attr("href")
+          val slug =
+            href.substringAfter("/tag/", "")
+              .ifBlank { href.substringAfter("/cat/", "") }
+              .substringBefore("/")
+              .substringBefore("?")
+              .trim()
+          if (slug.isNotBlank()) tags.add(slug.replace('-', ' '))
+          val text = element.text().trim()
+          if (text.isNotBlank() && text.length <= 60) tags.add(text)
+        }
+        return NetworkResult.Success(tags.toList())
+      }
       for (element in doc.select("a[href*=/tags/]")) {
         val href = element.absUrl("href").ifBlank { element.attr("href") }
         val slug =
@@ -826,6 +878,38 @@ class SexVideoApiClient(
         }
       }
       NetworkResult.Success(tags.toList())
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
+   * 1.0.84: playable links for one Eporner ANIMATION item via the
+   * real player path, proven live through the proxy 2026-12-07.
+   * The MP4 in the page HTML (gvideo.eporner.com) is decorative
+   * and 403s everywhere — it is never used here. Instead the
+   * page EP.video.player vid/hash are exchanged at
+   * /xhr/video/<vid> for signed MP4s (240p-1080p, capped at
+   * 720p) plus an HLS master. The media token is IP-bound and
+   * expires in ~2 h, so this resolves per play, never cached.
+   * Real-film Eporner playback ([fetchVideoLinks]) is untouched
+   * by this round.
+   */
+  suspend fun fetchAnimationVideoLinks(
+    item: SexVideoItem,
+  ): NetworkResult<List<SexVideoLink>> {
+    return try {
+      if (item.source != SexVideoSource.EPORNER) {
+        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      }
+      val links = epornerAnimationVideoLinks(item)
+      if (links.isEmpty()) {
+        NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      } else {
+        NetworkResult.Success(links)
+      }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -1388,6 +1472,12 @@ class SexVideoApiClient(
 
   private suspend fun epornerVideoLinks(item: SexVideoItem): List<SexVideoLink> {
     // The embed page carries the direct MP4: gvideo.eporner.com/<id>/<id>.mp4
+    // NOTE 1.0.84: that gvideo MP4 proved decorative — 403 in
+    // every mode through the proxy and direct (live 2026-12-07),
+    // so real-film Eporner playback likely hits the same 403.
+    // This real-film path is deliberately untouched in fix185;
+    // animation playback uses the proven /xhr/video path instead
+    // ([fetchAnimationVideoLinks]).
     val embedHtml =
       runCatching { fetchText("https://www.eporner.com/embed/${item.rawId}/") }.getOrNull()
     val mp4Regex = Regex("https://gvideo\\.eporner\\.com/[^\"'\\s]+\\.mp4")
@@ -1427,6 +1517,186 @@ class SexVideoApiClient(
       )
     }
     return emptyList()
+  }
+
+  // ------------------------------------------------------------------
+  // Eporner animation mode (1.0.84): tag feed + xhr playback.
+  // Separate identity from real-film Eporner: items are registered
+  // as animation by AnimationApiClient and never enter the
+  // sex-video registry or home rows.
+  // ------------------------------------------------------------------
+
+  private fun epornerTagUrl(slug: String, page: Int): String =
+    if (page <= 1) "https://www.eporner.com/tag/$slug/"
+    else "https://www.eporner.com/tag/$slug/$page/"
+
+  /** "<query>-animation" slug; blank when the query has no slug tokens. */
+  private fun epornerAnimationSlug(query: String): String {
+    val tokens =
+      query.lowercase()
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotBlank() }
+        .distinct()
+        .toMutableList()
+    if (tokens.isEmpty()) return ""
+    if ("animation" !in tokens) tokens.add("animation")
+    return tokens.joinToString("-")
+  }
+
+  /**
+   * Tag-page cards (`div.mb`, live 2026-12-07): video link
+   * /video-<vid>/<slug>/, poster on static-eu-cdn.eporner.com,
+   * title p.mbtit, duration span.mbtim, views span.mbvie. Cards
+   * carry NO tags and NO publish date — both stay empty/null,
+   * never faked; detail tags come from [fetchAnimationTags].
+   */
+  private fun parseEpornerAnimationCards(html: String): List<SexVideoItem> {
+    val doc = Jsoup.parse(html, "https://www.eporner.com")
+    val byUrl = LinkedHashMap<String, SexVideoItem>()
+    for (card in doc.select("div.mb")) {
+      val link = card.selectFirst("a[href*=/video-]") ?: continue
+      val href = link.attr("href").trim()
+      val vid =
+        Regex("/video-([^/]+)/").find(href)
+          ?.groupValues?.getOrNull(1) ?: continue
+      val pageUrl =
+        if (href.startsWith("http")) href.substringBefore("#")
+        else "https://www.eporner.com" + href.substringBefore("#")
+      val title =
+        card.selectFirst("p.mbtit a")?.text()?.trim()
+          ?.takeIf { it.isNotBlank() }
+          ?: card.selectFirst("img")?.attr("alt")?.trim()
+            ?.takeIf { it.isNotBlank() }
+          ?: continue
+      val thumb =
+        validThumbUrl(
+          card.selectFirst("img")?.attr("src")
+            ?.takeIf { it.isNotBlank() },
+        )
+      val duration =
+        parseDuration(card.selectFirst("span.mbtim")?.text().orEmpty())
+      val viewsText = card.selectFirst("span.mbvie")?.text().orEmpty()
+      val views =
+        parseCompactCount(viewsText).takeIf { it > 0 }
+          ?: viewsText.replace(",", "").trim().toLongOrNull()
+          ?: 0L
+      byUrl.getOrPut(pageUrl) {
+        SexVideoItem(
+          source = SexVideoSource.EPORNER,
+          rawId = vid,
+          title = title,
+          pageUrl = pageUrl,
+          thumbUrl = thumb,
+          durationSeconds = duration,
+          views = views,
+          ratingPercent = null,
+          publishedAtUnix = null,
+          tags = emptyList(),
+        )
+      }
+    }
+    return byUrl.values.toList()
+  }
+
+  private suspend fun epornerAnimationVideoLinks(
+    item: SexVideoItem,
+  ): List<SexVideoLink> {
+    val html = fetchTextWithReferer(item.pageUrl, "https://www.eporner.com/")
+    // Raw detail tags/categories first: a blacklisted item never
+    // reaches the player exchange. AnimationApiClient already
+    // checked via fetchDetails; this page was fetched anyway.
+    val doc = Jsoup.parse(html, item.pageUrl)
+    val rawTags = ArrayList<String>()
+    for (element in doc.select("li.vit-tag a[href], li.vit-category a[href]")) {
+      val href = element.attr("href")
+      val slug =
+        href.substringAfter("/tag/", "")
+          .ifBlank { href.substringAfter("/cat/", "") }
+          .substringBefore("/")
+          .substringBefore("?")
+          .trim()
+      if (slug.isNotBlank()) rawTags.add(slug.replace('-', ' '))
+      val text = element.text().trim()
+      if (text.isNotBlank()) rawTags.add(text)
+    }
+    if (AnimationBlacklist.isBlockedTags(rawTags)) return emptyList()
+    val vid =
+      Regex("EP\\.video\\.player\\.vid\\s*=\\s*'([^']+)'")
+        .find(html)?.groupValues?.getOrNull(1)?.trim()
+        ?.takeIf { it.isNotBlank() }
+        ?: Regex("/video-([^/]+)/").find(item.pageUrl)
+          ?.groupValues?.getOrNull(1)
+        ?: item.rawId.takeIf { it.isNotBlank() }
+        ?: return emptyList()
+    val hash =
+      Regex("EP\\.video\\.player\\.hash\\s*=\\s*'([0-9a-fA-F]{32})'")
+        .find(html)?.groupValues?.getOrNull(1)
+        ?: return emptyList()
+    // Player JS: four 8-char hex chunks, each parseInt(16).toString(36).
+    val hash36 =
+      hash.chunked(8).joinToString("") { chunk ->
+        chunk.toLong(16).toString(36)
+      }
+    val xhrUrl =
+      "https://www.eporner.com/xhr/video/" + vid +
+        "?hash=" + hash36 +
+        "&domain=www.eporner.com&pixelRatio=1&playerWidth=1280" +
+        "&playerHeight=720&fallback=false&embed=false" +
+        "&supportedFormats=hls,mp4&_=" + System.currentTimeMillis()
+    val body = fetchTextWithReferer(xhrUrl, item.pageUrl)
+    val root = JSONObject(body)
+    if (!root.optBoolean("available", false)) return emptyList()
+    val sources = root.optJSONObject("sources") ?: return emptyList()
+    val out = ArrayList<SexVideoLink>()
+    val mp4 = sources.optJSONObject("mp4")
+    if (mp4 != null) {
+      val keys = mp4.keys()
+      while (keys.hasNext()) {
+        val key = keys.next()
+        val height =
+          Regex("([0-9]{3,4})").find(key)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: continue
+        if (height > MAX_ADULT_HEIGHT) continue
+        val url = epornerSourceUrl(mp4.opt(key)) ?: continue
+        if (out.none { it.url == url }) {
+          out.add(
+            SexVideoLink(
+              url = url,
+              qualityLabel = normalizeQualityLabel("${height}p"),
+              height = height,
+              isDirectMp4 = true,
+            ),
+          )
+        }
+      }
+    }
+    out.sortByDescending { it.height ?: 0 }
+    val hlsUrl = epornerSourceUrl(sources.optJSONObject("hls")?.opt("auto"))
+    if (!hlsUrl.isNullOrBlank() && out.none { it.url == hlsUrl }) {
+      out.add(
+        SexVideoLink(
+          url = hlsUrl,
+          qualityLabel = "Auto",
+          height = null,
+          isDirectMp4 = false,
+        ),
+      )
+    }
+    return out
+  }
+
+  /** xhr source value: plain URL string, or an object carrying one. */
+  private fun epornerSourceUrl(value: Any?): String? {
+    val raw =
+      when (value) {
+        is String -> value
+        is JSONObject ->
+          value.optString("src")
+            .ifBlank { value.optString("url") }
+            .ifBlank { value.optString("file") }
+        else -> ""
+      }.trim()
+    return raw.takeIf { it.startsWith("http") }
   }
 
   // ------------------------------------------------------------------
