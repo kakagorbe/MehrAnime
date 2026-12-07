@@ -83,11 +83,16 @@ import com.example.data.remote.streaming.BolbolJanClient
 import com.example.data.remote.streaming.FilmjooApiClient
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.comic.DoujinsComicClient
 import com.example.data.remote.comic.EhentaiComicClient
+import com.example.data.remote.comic.HentaiEraComicClient
 import com.example.data.remote.comic.HentaiFoxComicClient
+import com.example.data.remote.comic.ImhentaiComicClient
 import com.example.data.remote.comic.MangaDistrictComicClient
 import com.example.data.remote.comic.Manhwa18ComicClient
 import com.example.data.remote.comic.NhentaiComicClient
+import com.example.data.remote.comic.NhentaiToComicClient
+import com.example.data.remote.comic.NhentaiXxxComicClient
 import com.example.data.remote.comic.ThreeHentaiComicClient
 import com.example.data.repository.AnimeRepositoryImpl
 import com.example.data.repository.ComicRepositoryImpl
@@ -347,7 +352,9 @@ fun MainShell(
   // streaming client (adult-proxy selector routes them), progress
   // in its own Room tables. A later source is one more client in
   // this list (1.0.72 added e-hentai, 3hentai, hentaifox and
-  // mangadistrict).
+  // mangadistrict; 1.0.73 added doujins and the four mirrors).
+  // List order is merge priority: title-dedupe keeps the first
+  // copy, so the originals rank above the mirrors.
   val comicRepository =
     remember(appContext, database) {
       val comicOkHttp = NetworkModule.provideStreamingOkHttpClient()
@@ -360,6 +367,11 @@ fun MainShell(
             ThreeHentaiComicClient(comicOkHttp),
             HentaiFoxComicClient(comicOkHttp),
             MangaDistrictComicClient(comicOkHttp),
+            DoujinsComicClient(comicOkHttp),
+            ImhentaiComicClient(comicOkHttp),
+            NhentaiToComicClient(comicOkHttp),
+            NhentaiXxxComicClient(comicOkHttp),
+            HentaiEraComicClient(comicOkHttp),
           ),
         continueReadingDao = database.comicContinueReadingDao(),
         chapterProgressDao = database.comicChapterProgressDao(),
