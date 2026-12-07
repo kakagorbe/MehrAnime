@@ -229,7 +229,9 @@ class HomeViewModel(
     // reach the already-loaded home lists — re-map their covers from
     // the registry (no network, no refetch). Runs even inside the
     // 60 s window below: the lists are fresh, only the thumbs lag.
-    refreshBorrowedThumbs()
+    // The same re-map now carries the full title/profile an
+    // animation details load enriched, animation row included.
+    refreshAdultCardMetadata()
     // 1.0.52: a video proven dead on its details page must vanish
     // from the already-loaded home lists on return — re-filter the
     // four sex-video rows against the dead set (local only, same
@@ -250,28 +252,32 @@ class HomeViewModel(
   /**
    * 1.0.49 (Fix 1): re-map the visible sex-video items' covers from
    * the registry, where the details-page borrow persisted them.
-   * Only items with NO cover are re-mapped, and only when the
-   * registry actually has a thumb — a missing borrow changes
-   * nothing. No network, no feed refetch, no restart.
+   * Extended to the animation row and to titles: an animation
+   * details load enriches the registry entry with the full
+   * title/profile, and the already-loaded card must show it on
+   * return. Local only — no network, no feed refetch, no restart,
+   * no scroll reset.
    */
-  private fun refreshBorrowedThumbs() {
+  private fun refreshAdultCardMetadata() {
     val state = _uiState.value
-    val missing =
-      (state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo + state.sexVideoBrazzers)
-        .filter { it.coverImageUrl.isNullOrBlank() }
+    val ids =
+      (state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo +
+          state.sexVideoBrazzers + state.adultsAnimation)
         .map { it.id }
         .distinct()
-    if (missing.isEmpty()) return
+    if (ids.isEmpty()) return
     viewModelScope.launch {
-      val thumbs = runCatching { animeRepository.getSexVideoThumbs(missing) }.getOrNull()
-        ?: return@launch
-      if (thumbs.isEmpty()) return@launch
+      val cards =
+        runCatching { animeRepository.getAdultRegistryCards(ids) }.getOrNull()
+          ?: return@launch
+      if (cards.isEmpty()) return@launch
       _uiState.update { s ->
         s.copy(
-          sexVideoTrending = s.sexVideoTrending.patchBorrowedThumbs(thumbs),
-          sexVideoNewest = s.sexVideoNewest.patchBorrowedThumbs(thumbs),
-          sexVideoFullVideo = s.sexVideoFullVideo.patchBorrowedThumbs(thumbs),
-          sexVideoBrazzers = s.sexVideoBrazzers.patchBorrowedThumbs(thumbs),
+          sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
+          sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
+          sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
+          sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
+          adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
         )
       }
     }
@@ -533,15 +539,39 @@ class HomeViewModel(
    * does not hold, are returned unchanged. The episode thumbnail
    * is patched the same way — only when it is blank.
    */
-  private fun List<Anime>.patchBorrowedThumbs(thumbs: Map<Int, String>): List<Anime> =
+  private fun List<Anime>.patchRegistryCards(
+    cards: Map<Int, Anime>,
+  ): List<Anime> =
     map { anime ->
-      val thumb = thumbs[anime.id] ?: return@map anime
-      if (!anime.coverImageUrl.isNullOrBlank()) return@map anime
+      val card = cards[anime.id] ?: return@map anime
+      val title =
+        card.displayTitle.takeIf { it.isNotBlank() } ?: anime.displayTitle
+      val cover =
+        card.coverImageUrl?.takeIf { it.isNotBlank() } ?: anime.coverImageUrl
+      val duration = card.durationSeconds ?: anime.durationSeconds
+      val views = maxOf(anime.views, card.views)
+      if (
+        title == anime.displayTitle &&
+          cover == anime.coverImageUrl &&
+          duration == anime.durationSeconds &&
+          views == anime.views
+      ) {
+        return@map anime
+      }
       anime.copy(
-        coverImageUrl = thumb,
+        displayTitle = title,
+        romajiTitle = title,
+        coverImageUrl = cover,
+        durationSeconds = duration,
+        durationMinutes = card.durationMinutes ?: anime.durationMinutes,
+        views = views,
         episodes =
           anime.episodes.map { episode ->
-            if (episode.thumbnailUrl.isNullOrBlank()) episode.copy(thumbnailUrl = thumb) else episode
+            if (episode.thumbnailUrl.isNullOrBlank() && !cover.isNullOrBlank()) {
+              episode.copy(thumbnailUrl = cover)
+            } else {
+              episode
+            }
           },
       )
     }
