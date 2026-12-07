@@ -45,6 +45,7 @@ enum class AdultsHistoryKind {
   HENTAI,
   SEX_VIDEO,
   COMIC,
+  ANIMATION,
 }
 
 class LibraryViewModel(
@@ -241,6 +242,22 @@ class LibraryViewModel(
         initialValue = emptyList(),
       )
 
+  val animationHistory: StateFlow<List<ContinueWatchingProgress>?> =
+    adultContinueWatching
+      .map { list ->
+        list
+          ?.filter { progress ->
+            SourceIds.kindOf(progress.animeId) ==
+              SourceIds.SourceKind.ANIMATION
+          }
+          ?.sortedByDescending { it.updatedAtEpochMs }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = null,
+      )
+
   private val _adultsHistoryKind = MutableStateFlow(AdultsHistoryKind.HENTAI)
   val adultsHistoryKind: StateFlow<AdultsHistoryKind> =
     _adultsHistoryKind.asStateFlow()
@@ -336,6 +353,7 @@ class LibraryViewModel(
     val kind = SourceIds.kindOf(animeId)
     return kind == SourceIds.SourceKind.HANIME ||
       kind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+      kind == SourceIds.SourceKind.ANIMATION ||
       kind == SourceIds.SourceKind.SEXVIDEO
   }
 
