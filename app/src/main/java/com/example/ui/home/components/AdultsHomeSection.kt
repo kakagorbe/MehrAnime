@@ -30,6 +30,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicSummary
+import com.example.ui.comic.comicPosterCarouselSection
 import com.example.ui.home.AdultsStatus
 import com.example.ui.home.HomeUiState
 import com.example.ui.navigation.SectionKind
@@ -72,6 +74,12 @@ fun LazyListScope.AdultsHomeSection(
   // gesture is gone — the header link opens the section page).
   // Null callback = no header link.
   onOpenAdultsSection: ((SectionKind) -> Unit)? = null,
+  // 1.0.71: the single «کمیک هنتای» row — all comic sources in
+  // this one row, newest first, «مشاهده همه» opens the full
+  // infinite-scroll list. No other comics row/banner exists.
+  comicsTitle: String = "",
+  onOpenComicsSection: (() -> Unit)? = null,
+  onOpenComicDetails: (ComicSummary) -> Unit = {},
 ) {
   item(key = "adults_header") {
     Row(
@@ -146,7 +154,11 @@ fun LazyListScope.AdultsHomeSection(
       // this the user could not tell failure from "no hentai".
       // Both flags true never happens here (both failing is an
       // Error -> UNREACHABLE), so the hentai text wins if ever both.
-      if (state.adultsHanimeFailed || state.adultsSexVideoFailed) {
+      if (
+        state.adultsHanimeFailed ||
+          state.adultsSexVideoFailed ||
+          state.adultsComicsFailed
+      ) {
         item(key = "adults_partial_failed") {
           Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             Surface(
@@ -165,8 +177,13 @@ fun LazyListScope.AdultsHomeSection(
                 Text(
                   text =
                     stringResource(
-                      if (state.adultsHanimeFailed) R.string.adults_hanime_load_failed
-                      else R.string.adults_sexvideo_load_failed,
+                      when {
+                        state.adultsHanimeFailed ->
+                          R.string.adults_hanime_load_failed
+                        state.adultsSexVideoFailed ->
+                          R.string.adults_sexvideo_load_failed
+                        else -> R.string.adults_comics_load_failed
+                      },
                     ),
                   style = MaterialTheme.typography.bodyMedium,
                   color = MaterialTheme.colorScheme.onBackground,
@@ -284,6 +301,15 @@ fun LazyListScope.AdultsHomeSection(
               { openSection(SectionKind.SEXVIDEO_BRAZZERS) }
             },
           onAnimeClick = onOpenAnimeDetails,
+        )
+      }
+      // 1.0.71: comics — exactly one row for every comic source.
+      if (state.adultsComics.isNotEmpty()) {
+        comicPosterCarouselSection(
+          title = comicsTitle,
+          items = state.adultsComics,
+          onSeeAllClick = onOpenComicsSection,
+          onComicClick = onOpenComicDetails,
         )
       }
     }
