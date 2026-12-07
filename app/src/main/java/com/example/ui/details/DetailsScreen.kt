@@ -454,7 +454,8 @@ fun DetailsScreen(
               // 1.0.59: same for hentai fallback rows (minted ids).
               showWatchlistButton =
                 SourceIds.kindOf(anime.id) != SourceIds.SourceKind.HANIME &&
-                  SourceIds.kindOf(anime.id) != SourceIds.SourceKind.HENTAI_FALLBACK,
+                  SourceIds.kindOf(anime.id) != SourceIds.SourceKind.HENTAI_FALLBACK &&
+                  SourceIds.kindOf(anime.id) != SourceIds.SourceKind.ANIMATION,
               onPlayClick = {
                 val targetEpNumber = state.continueProgress?.episodeNumber ?: 1
                 val targetEp =
