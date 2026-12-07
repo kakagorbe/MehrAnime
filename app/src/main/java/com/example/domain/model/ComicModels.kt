@@ -26,6 +26,14 @@ enum class ComicSourceKind {
   NHENTAI_TO,
   NHENTAI_XXX,
   HENTAIERA,
+  // 1.0.74: three more healthy sources from the research —
+  // western/rule34 comics, another doujin archive and the
+  // 3hentai mirror. (The paheal booru was probed and dropped:
+  // its tagging policy forbids content tags, so the mandatory
+  // tag blacklist cannot actually filter it.)
+  MULTPORN,
+  HENTAIREAD,
+  THREEHENTAI_TO,
 }
 
 enum class ComicType {
@@ -85,6 +93,11 @@ data class ComicGenreOption(
   val nhentaiToSlug: String? = null,
   val nhentaiXxxSlug: String? = null,
   val hentaiEraSlug: String? = null,
+  // 1.0.74: multporn category slug, hentairead genre slug and
+  // the 3hentai.to tag slug.
+  val multpornSlug: String? = null,
+  val hentaiReadSlug: String? = null,
+  val threeHentaiToSlug: String? = null,
 )
 
 /** The full comics search filter set. Null = no restriction. */
