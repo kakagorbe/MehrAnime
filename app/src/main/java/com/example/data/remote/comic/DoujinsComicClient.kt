@@ -63,6 +63,10 @@ class DoujinsComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null && filters.type != ComicType.MANGA) return false
     if (filters.country != null && filters.country != ComicCountry.JAPAN) {
       return false
@@ -71,11 +75,11 @@ class DoujinsComicClient(
       return false
     }
     if (filters.language == ComicLanguage.JAPANESE) return false
-    if (filters.genre != null && filters.genre.doujinsTagId == null) {
+    if (filters.genres.any { it.doujinsTagId == null }) {
       return false
     }
     if (filters.sort == ComicSort.POPULAR &&
-      (filters.genre != null || filters.query.isNotBlank())
+      (filters.genres.isNotEmpty() || filters.query.isNotBlank())
     ) {
       return false
     }
@@ -93,7 +97,7 @@ class DoujinsComicClient(
       }
       val html = okHttpClient.fetchComicHtml(url)
       var items = parseCards(html)
-      if (filters.genre != null && filters.query.isNotBlank()) {
+      if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
         val query = filters.query.trim()
         items = items.filter { it.title.contains(query, ignoreCase = true) }
       }
@@ -195,7 +199,7 @@ class DoujinsComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val tagId = filters.genre?.doujinsTagId
+    val tagId = filters.genres.firstOrNull()?.doujinsTagId
     return when {
       filters.sort == ComicSort.POPULAR -> "$BASE/top"
       tagId != null ->
