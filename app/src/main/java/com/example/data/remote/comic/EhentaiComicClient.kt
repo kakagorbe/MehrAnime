@@ -101,12 +101,14 @@ class EhentaiComicClient(
     if (filters.status != null && filters.status != ComicStatus.COMPLETED) {
       return false
     }
-    if (filters.genre != null && filters.genre.ehentaiTag.isNullOrBlank()) {
+    // 1.0.79: multi-genre AND — every picked genre must carry
+    // an e-hentai tag; searchTerms ANDs them all.
+    if (filters.genres.any { it.ehentaiTag.isNullOrBlank() }) {
       return false
     }
     // /popular takes no query: popular + text/genre is not served.
     if (filters.sort == ComicSort.POPULAR &&
-      (filters.query.isNotBlank() || filters.genre != null)
+      (filters.query.isNotBlank() || filters.genres.isNotEmpty())
     ) {
       return false
     }
@@ -355,12 +357,14 @@ class EhentaiComicClient(
   private fun searchTerms(filters: ComicFilters): String {
     val parts = ArrayList<String>()
     filters.query.trim().takeIf { it.isNotBlank() }?.let { parts.add(it) }
-    filters.genre?.ehentaiTag?.takeIf { it.isNotBlank() }?.let { tag ->
-      val namespace = tag.substringBefore(':', "female")
-      val name = tag.substringAfter(':', tag)
-      parts.add(
-        if (' ' in name) "$namespace:\"$name\"" else "$namespace:$name"
-      )
+    for (genre in filters.genres) {
+      genre.ehentaiTag?.takeIf { it.isNotBlank() }?.let { tag ->
+        val namespace = tag.substringBefore(':', "female")
+        val name = tag.substringAfter(':', tag)
+        parts.add(
+          if (' ' in name) "$namespace:\"$name\"" else "$namespace:$name"
+        )
+      }
     }
     val language =
       when (filters.language) {
