@@ -97,8 +97,9 @@ fun SectionScreen(
 
   // 1.0.49 (Fix 1): on every return, pick up posters borrowed on a
   // details page — the same resume hook HomeScreen uses for
-  // refreshOnReturn. refreshThumbs is a no-op for non-adults kinds
-  // and when nothing is missing, and it never refetches.
+  // refreshOnReturn. refreshCardMetadata also picks up the full
+  // title/profile an animation details load enriched; it is a
+  // no-op for non-adults kinds and never refetches.
   // 1.0.52: same hook, drop videos proven dead on a details page —
   // refreshDeadVideos filters the already-loaded page against the
   // dead set (local only, no refetch, no scroll reset).
@@ -106,7 +107,7 @@ fun SectionScreen(
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
-        viewModel.refreshThumbs()
+        viewModel.refreshCardMetadata()
         viewModel.refreshDeadVideos()
       }
     }
@@ -259,10 +260,18 @@ fun SectionScreen(
             contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
           ) {
-            if (viewModel.kind == SectionKind.ANIMATION) {
+            if (
+              viewModel.kind == SectionKind.ANIMATION ||
+                viewModel.kind == SectionKind.SEXVIDEO_TRENDING ||
+                viewModel.kind == SectionKind.SEXVIDEO_NEWEST ||
+                viewModel.kind == SectionKind.SEXVIDEO_FULL_VIDEO ||
+                viewModel.kind == SectionKind.SEXVIDEO_BRAZZERS
+            ) {
+              // Long descriptive titles: the wide 16:9 card shows
+              // the full title (the poster grid cut it to 2 lines).
               itemsIndexed(
                 items = uiState.items,
-                key = { _, anime -> "section_animation_${anime.id}" },
+                key = { _, anime -> "section_wide_${anime.id}" },
               ) { _, anime ->
                 val sharedKey = "section_poster_${anime.id}"
                 AnimationWideCard(
