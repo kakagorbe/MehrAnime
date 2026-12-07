@@ -3,6 +3,7 @@ package com.example.data.remote.adult
 import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.common.fetchTextCancellable
 import com.example.data.remote.streaming.normalizeQualityLabel
 import java.io.IOException
@@ -148,7 +149,15 @@ class HentaiMamaApiClient(
       var lastError: NetworkFailure? = null
       for (option in orderedOptions) {
         when (val result = fetchOptionLinks(episodeUrl, postId, option)) {
-          is NetworkResult.Success -> return result
+          is NetworkResult.Success -> {
+            // 1.0.83: a mirror can parse a ladder whose media file
+            // is already gone (proven live on genre-3D items: the
+            // first mirror's HLS 404s while later mirrors answer).
+            // Validate the best link with a one-byte Range request
+            // and only accept a mirror that really serves bytes.
+            if (mirrorServesBytes(result.data, episodeUrl)) return result
+            lastError = NetworkFailure.NotFound()
+          }
           is NetworkResult.Error -> lastError = result.failure
         }
       }
@@ -157,6 +166,36 @@ class HentaiMamaApiClient(
       throw e
     } catch (e: Exception) {
       NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
+   * 1.0.83: true when the mirror's best link answers a Range
+   * request with success (200/206). HLS playlists and MP4s both
+   * answer this; a dead mirror 404s. Network trouble reads as
+   * false so the next mirror gets its chance.
+   */
+  private suspend fun mirrorServesBytes(
+    links: List<HentaiMamaLink>,
+    episodeUrl: String,
+  ): Boolean {
+    val best = links.firstOrNull() ?: return false
+    return try {
+      val request =
+        Request.Builder()
+          .url(best.url)
+          .header("Accept", "*/*")
+          .header("User-Agent", CHROME_USER_AGENT)
+          .header("Referer", episodeUrl)
+          .header("Range", "bytes=0-0")
+          .build()
+      okHttpClient.executeCancellable(request).use { response ->
+        response.isSuccessful
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      false
     }
   }
 
