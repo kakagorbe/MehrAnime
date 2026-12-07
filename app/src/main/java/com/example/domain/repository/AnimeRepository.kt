@@ -63,6 +63,10 @@ interface AnimeRepository {
     // Both true never reaches the UI (both failing is an Error).
     val hanimeFailed: Boolean = false,
     val sexVideoFailed: Boolean = false,
+    // 1.0.83: animation row (all animation sources merged,
+    // newest first) + its own partial-failure flag.
+    val animation: List<Anime> = emptyList(),
+    val animationFailed: Boolean = false,
   )
 
   /**
@@ -162,6 +166,25 @@ interface AnimeRepository {
   suspend fun getSexVideoBrazzersFeedPage(
     page: Int,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
+
+  /**
+   * 1.0.83: one animation feed page for the Adults home row and
+   * its «مشاهده همه» section page. Pages while hasMore is true.
+   */
+  suspend fun getAnimationFeedPage(
+    page: Int,
+  ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
+
+  /**
+   * 1.0.83: animation search behind the hentai genre filter.
+   * [selectedGenres] carries the synthetic animation/style keys
+   * plus any ordinary genres, which stay required tags.
+   */
+  suspend fun searchAnimationCatalog(
+    query: String,
+    selectedGenres: Set<String>,
+    page: Int,
+  ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /** 1.0.17: true when the adult sources answer from this network. */
   suspend fun probeAdultReachability(): Boolean
