@@ -189,6 +189,11 @@ data class HentaiFallbackEntry(
   val description: String? = null,
   val episodePageUrls: List<String> = emptyList(),
   val episodeTitles: List<String> = emptyList(),
+  // True once a details load enriched this entry (full
+  // title/profile). A later feed/search re-register of the same
+  // video must not clobber the enriched fields with the list
+  // copy — same protection as the sex-video borrowed thumb.
+  val detailsEnriched: Boolean = false,
 )
 
 class AdultResolver(
@@ -259,7 +264,33 @@ class AdultResolver(
       domainId--
       guard++
     }
-    val effective = entry.copy(domainId = domainId)
+    val existing = fallbackRegistry[domainId]
+    val merged =
+      if (
+        existing != null &&
+          existing.pageUrl == entry.pageUrl &&
+          existing.detailsEnriched &&
+          !entry.detailsEnriched
+      ) {
+        entry.copy(
+          displayTitle = existing.displayTitle,
+          posterUrl = existing.posterUrl ?: entry.posterUrl,
+          rawId = entry.rawId.ifBlank { existing.rawId },
+          durationSeconds = entry.durationSeconds ?: existing.durationSeconds,
+          views = maxOf(entry.views, existing.views),
+          tags = existing.tags.ifEmpty { entry.tags },
+          publishedAtUnix = entry.publishedAtUnix ?: existing.publishedAtUnix,
+          description = existing.description ?: entry.description,
+          episodePageUrls =
+            existing.episodePageUrls.ifEmpty { entry.episodePageUrls },
+          episodeTitles =
+            existing.episodeTitles.ifEmpty { entry.episodeTitles },
+          detailsEnriched = true,
+        )
+      } else {
+        entry
+      }
+    val effective = merged.copy(domainId = domainId)
     fallbackRegistry[domainId] = effective
     while (fallbackRegistry.size > FALLBACK_REGISTRY_MAX_ITEMS) {
       fallbackRegistry.remove(fallbackRegistry.keys.first())
@@ -309,6 +340,7 @@ class AdultResolver(
               obj.optString("description").takeIf { it.isNotBlank() },
             episodePageUrls = jsonStringList(obj.optJSONArray("episodePageUrls")),
             episodeTitles = jsonStringList(obj.optJSONArray("episodeTitles")),
+            detailsEnriched = obj.optBoolean("detailsEnriched", false),
           )
         if (entry.displayTitle.isBlank() || domainId == 0) continue
         if (fallbackRegistry[domainId] == null) {
@@ -342,6 +374,7 @@ class AdultResolver(
         obj.put("description", entry.description ?: "")
         obj.put("episodePageUrls", JSONArray(entry.episodePageUrls))
         obj.put("episodeTitles", JSONArray(entry.episodeTitles))
+        obj.put("detailsEnriched", entry.detailsEnriched)
         arr.put(obj)
       }
       File(dir, FALLBACK_REGISTRY_FILE).writeText(arr.toString())
@@ -519,7 +552,8 @@ class AdultResolver(
       is NetworkResult.Success -> {
         val enriched =
           entry.copy(
-            displayTitle = result.data.item.title,
+            displayTitle =
+              result.data.item.title.ifBlank { entry.displayTitle },
             posterUrl = result.data.item.posterUrl ?: entry.posterUrl,
             rawId = result.data.item.rawId.ifBlank { entry.rawId },
             durationSeconds =
@@ -533,6 +567,7 @@ class AdultResolver(
               result.data.episodePageUrls.ifEmpty { entry.episodePageUrls },
             episodeTitles =
               result.data.episodeTitles.ifEmpty { entry.episodeTitles },
+            detailsEnriched = true,
           )
         val effective = registerFallback(enriched)
         saveFallbackRegistryToDisk()
@@ -763,6 +798,38 @@ class AdultResolver(
   suspend fun sexVideoThumbs(domainIds: Collection<Int>): Map<Int, String> {
     return try {
       sexVideo?.thumbsFor(domainIds) ?: emptyMap()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyMap()
+    }
+  }
+
+  /**
+   * Current registry cards for the given adult domain ids —
+   * animation and hentai-fallback ids from the fallback registry
+   * (details-enriched title/profile included), sex-video ids
+   * from the sex-video registry (borrowed poster included). No
+   * network. The home/section/search lists re-map their
+   * already-loaded items from this on return from details.
+   */
+  suspend fun registryCards(domainIds: Collection<Int>): Map<Int, Anime> {
+    return try {
+      val out = LinkedHashMap<Int, Anime>()
+      for (domainId in domainIds) {
+        if (
+          SourceIds.isAnimationId(domainId) ||
+            SourceIds.isHentaiFallbackId(domainId)
+        ) {
+          lookupFallback(domainId)?.let { out[domainId] = it.toAnime() }
+        }
+      }
+      val sexVideoIds =
+        domainIds.filter { SourceIds.kindOf(it) == SourceIds.SourceKind.SEXVIDEO }
+      if (sexVideoIds.isNotEmpty()) {
+        out.putAll(sexVideo?.registryCardsFor(sexVideoIds) ?: emptyMap())
+      }
+      out
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
