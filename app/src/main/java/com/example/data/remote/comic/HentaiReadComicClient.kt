@@ -196,6 +196,7 @@ class HentaiReadComicClient(
           .mapIndexed { index, (_, url) ->
             ComicPageImage(index = index, imageUrl = url, thumbnailUrl = url)
           }
+          .toList()
       if (pages.isEmpty()) {
         return NetworkResult.Error(NetworkFailure.NotFound())
       }
