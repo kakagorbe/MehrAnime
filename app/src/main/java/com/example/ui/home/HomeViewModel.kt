@@ -108,6 +108,7 @@ class HomeViewModel(
     val kind = SourceIds.kindOf(animeId)
     return kind == SourceIds.SourceKind.HANIME ||
       kind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+      kind == SourceIds.SourceKind.ANIMATION ||
       kind == SourceIds.SourceKind.SEXVIDEO
   }
 
