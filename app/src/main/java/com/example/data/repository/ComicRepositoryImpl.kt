@@ -68,6 +68,16 @@ class ComicRepositoryImpl(
     }
     val merged = interleave(successes.map { it.data.items })
       .distinctBy { it.id }
+      // 1.0.73: the nhentai-catalogue mirrors (and the other
+      // doujin archives) carry the same galleries under different
+      // ids, so id-dedupe alone shows the same work several times
+      // in one merged page. A second pass on the normalised title
+      // keeps the first (highest-priority source) copy. Titles
+      // that normalise to nothing are never merged away.
+      .distinctBy { item ->
+        val key = titleDedupeKey(item.title)
+        if (key.isBlank()) item.id else "title:$key"
+      }
     return NetworkResult.Success(
       ComicListPage(
         items = merged,
@@ -113,10 +123,28 @@ class ComicRepositoryImpl(
             hentaiFoxSlug = existing.hentaiFoxSlug ?: option.hentaiFoxSlug,
             mangaDistrictSlug =
               existing.mangaDistrictSlug ?: option.mangaDistrictSlug,
+            doujinsTagId = existing.doujinsTagId ?: option.doujinsTagId,
+            imhentaiSlug = existing.imhentaiSlug ?: option.imhentaiSlug,
+            nhentaiToSlug = existing.nhentaiToSlug ?: option.nhentaiToSlug,
+            nhentaiXxxSlug = existing.nhentaiXxxSlug ?: option.nhentaiXxxSlug,
+            hentaiEraSlug = existing.hentaiEraSlug ?: option.hentaiEraSlug,
           )
         }
     }
-    return NetworkResult.Success(byLabel.values.sortedBy { it.label.lowercase() })
+    // imhentai.to and nhentai.to publish no popular-tags page, so
+    // their clients return no vocabulary of their own; both use
+    // the standard nhentai tag slugs, so an option merged from
+    // the other sources gets their slug by slugifying the label.
+    // A slug that does not exist there simply returns an empty
+    // page from that source — the merge never fakes a match.
+    val completed = byLabel.values.map { option ->
+      val slug = genreSlugOf(option.label)
+      option.copy(
+        imhentaiSlug = option.imhentaiSlug ?: slug,
+        nhentaiToSlug = option.nhentaiToSlug ?: slug,
+      )
+    }
+    return NetworkResult.Success(completed.sortedBy { it.label.lowercase() })
   }
 
   override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
@@ -236,6 +264,31 @@ class ComicRepositoryImpl(
       if (key.endsWith(suffix)) key = key.dropLast(suffix.length).trim()
     }
     return key
+  }
+
+  /** Label -> nhentai-style tag slug ("Big Breasts" -> "big-breasts"). */
+  private fun genreSlugOf(label: String): String? {
+    val slug = genreMergeKey(label)
+      .replace(Regex("[^a-z0-9]+"), "-")
+      .trim('-')
+    return slug.takeIf { it.isNotBlank() }
+  }
+
+  /**
+   * Cross-source duplicate key for one title: bracketed segments
+   * (artist credits, [English], [Digital], parody in parentheses)
+   * and punctuation are dropped, so the same gallery listed by
+   * several mirrors under slightly different titles still lands
+   * on one key. The remaining words must match exactly.
+   */
+  private fun titleDedupeKey(title: String): String {
+    val withoutBrackets = title
+      .replace(Regex("\\[[^\\]]*\\]"), " ")
+      .replace(Regex("\\([^)]*\\)"), " ")
+    return withoutBrackets.lowercase()
+      .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+      .trim()
+      .replace(Regex("\\s+"), " ")
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
