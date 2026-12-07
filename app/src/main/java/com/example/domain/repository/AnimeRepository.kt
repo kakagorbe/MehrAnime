@@ -207,7 +207,15 @@ interface AnimeRepository {
    * 1.0.17: the adults feeds (trending + newest). Manual-only: called
    * only after the password gate unlocks the section.
    */
-  suspend fun getAdultFeeds(forceRefresh: Boolean = false): NetworkResult<AdultHomeFeeds>
+  suspend fun getAdultFeeds(
+    forceRefresh: Boolean = false,
+    // 1.0.88: progressive home rows — called with a partial
+    // snapshot each time one side (hentai / sex-video /
+    // animation) lands, so the slowest side no longer holds
+    // the whole section behind the spinner. Pending sides are
+    // empty with their failed flag false.
+    onPartial: ((AdultHomeFeeds) -> Unit)? = null,
+  ): NetworkResult<AdultHomeFeeds>
 
   /**
    * 1.0.26: the FULL adults lists (trending + newest, whole catalog).
@@ -377,6 +385,11 @@ interface AnimeRepository {
    */
   suspend fun getSourceHomeFeeds(
     forceRefresh: Boolean = false,
+    // 1.0.88: progressive home rows — a partial snapshot each
+    // time one of the five section fetches lands, so the
+    // slowest section no longer gates the whole home screen.
+    // Pending sections are empty lists.
+    onPartial: ((SourceHomeFeeds) -> Unit)? = null,
   ): NetworkResult<SourceHomeFeeds>
 
   /**
