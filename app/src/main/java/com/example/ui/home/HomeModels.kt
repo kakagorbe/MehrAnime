@@ -179,6 +179,10 @@ data class HomeUiState(
   // normal home rows or Continue Watching.
   val adultsComics: List<ComicSummary> = emptyList(),
   val adultsComicsFailed: Boolean = false,
+  // 1.0.83: the single animation row (all animation sources
+  // merged, newest first) + its partial-failure flag.
+  val adultsAnimation: List<Anime> = emptyList(),
+  val adultsAnimationFailed: Boolean = false,
   val adultsStatus: AdultsStatus = AdultsStatus.IDLE,
   val showAdultsPasswordDialog: Boolean = false,
   val adultsPasswordError: AdultsPasswordError? = null,
