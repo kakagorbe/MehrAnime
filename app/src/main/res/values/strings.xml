@@ -436,6 +436,9 @@
     <string name="search_filter_popup_title">فیلترها</string>
     <string name="search_filter_button">🎛️ فیلتر</string>
     <string name="filter_apply">اعمال فیلتر</string>
+    <string name="filter_option_search_hint">جستجوی گزینه…</string>
+    <string name="filter_no_options_found">موردی پیدا نشد</string>
+    <string name="filter_current_results_count">نتایج فعلی: %1$s</string>
     <string name="search_filter_query_note">ژانر و کشور روی نتایج جستجو اعمال نمی‌شوند؛ برای فیلتر کردن، جستجو را پاک کن</string>
 
     <string name="details_season_third">فصل سوم</string>
