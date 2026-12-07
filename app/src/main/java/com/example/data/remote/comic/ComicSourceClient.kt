@@ -15,7 +15,10 @@ import com.example.domain.model.ComicSourceKind
  * hosts in AdultProxyHosts — nothing else changes. 1.0.72 added
  * e-hentai, 3hentai, hentaifox and mangadistrict exactly that way;
  * 1.0.73 added doujins, imhentai.to, nhentai.to, nhentai.xxx and
- * hentaiera the same way.
+ * hentaiera the same way; 1.0.74 adds multporn, hentairead.moe
+ * and 3hentai.to (fourteen sources; the paheal booru was
+ * probed and dropped — it forbids content tags, so the
+ * mandatory tag blacklist cannot filter it).
  *
  * Every call rides the shared streaming OkHttp client, so the
  * adult-proxy selector routes it exactly like the other adult
@@ -63,6 +66,9 @@ fun comicIdOf(kind: ComicSourceKind, sourceKey: String): String =
     ComicSourceKind.NHENTAI_TO -> "nhentai-to:$sourceKey"
     ComicSourceKind.NHENTAI_XXX -> "nhentai-xxx:$sourceKey"
     ComicSourceKind.HENTAIERA -> "hentaiera:$sourceKey"
+    ComicSourceKind.MULTPORN -> "multporn:$sourceKey"
+    ComicSourceKind.HENTAIREAD -> "hentairead:$sourceKey"
+    ComicSourceKind.THREEHENTAI_TO -> "3hentai-to:$sourceKey"
   }
 
 /** Splits a comic id back into (kind, sourceKey); null when foreign. */
@@ -82,6 +88,9 @@ fun parseComicId(comicId: String): Pair<ComicSourceKind, String>? {
       "nhentai-to" -> ComicSourceKind.NHENTAI_TO
       "nhentai-xxx" -> ComicSourceKind.NHENTAI_XXX
       "hentaiera" -> ComicSourceKind.HENTAIERA
+      "multporn" -> ComicSourceKind.MULTPORN
+      "hentairead" -> ComicSourceKind.HENTAIREAD
+      "3hentai-to" -> ComicSourceKind.THREEHENTAI_TO
       else -> return null
     }
   return kind to comicId.substring(sep + 1)
