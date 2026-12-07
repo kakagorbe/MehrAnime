@@ -444,6 +444,7 @@ private fun isTrailerLike(anime: Anime): Boolean {
 @Composable
 private fun detailsKindTagText(anime: Anime): String =
   when (SourceIds.kindOf(anime.id)) {
+    SourceIds.SourceKind.ANIMATION -> stringResource(R.string.animation_title)
     SourceIds.SourceKind.SEXVIDEO -> stringResource(R.string.details_kind_sex_video)
     SourceIds.SourceKind.HANIME, SourceIds.SourceKind.HENTAI_FALLBACK ->
       stringResource(R.string.adult_search_tab_hentai)
