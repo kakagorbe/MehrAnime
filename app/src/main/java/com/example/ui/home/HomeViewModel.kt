@@ -11,8 +11,10 @@ import com.example.data.remote.common.VpnDetector
 import com.example.data.remote.streaming.SourceIds
 import com.example.domain.model.Anime
 import com.example.domain.repository.AnimeRepository
+import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.LibraryRepository
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +34,9 @@ class HomeViewModel(
   // Nullable so other call sites keep compiling; without it the gate
   // never unlocks.
   private val adultPasswordStore: AdultPasswordStore? = null,
+  // 1.0.71: comics row source. Nullable so other call sites keep
+  // compiling; without it the row simply stays empty.
+  private val comicRepository: ComicRepository? = null,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(HomeUiState())
@@ -411,7 +416,16 @@ class HomeViewModel(
       // cache is fresh) — covers the password-entry path, where the
       // probe ran just before but the bypass must still be current.
       VpnDetector.refreshIfStale()
-      when (val result = animeRepository.getAdultFeeds()) {
+      // 1.0.71: the comics row loads in parallel with the video
+      // feeds — one side failing must not hide the other.
+      val comicsDeferred = async { comicRepository?.getHomeRow() }
+      val result = animeRepository.getAdultFeeds()
+      val comicsResult = comicsDeferred.await()
+      val comics =
+        (comicsResult as? NetworkResult.Success)?.data.orEmpty()
+          .distinctBy { comic -> comic.id }
+      val comicsFailed = comicsResult is NetworkResult.Error
+      when (result) {
         is NetworkResult.Success -> {
           _uiState.update {
             it.copy(
@@ -423,13 +437,34 @@ class HomeViewModel(
               sexVideoBrazzers = result.data.sexVideoBrazzers.distinctBy { anime -> anime.id },
               adultsHanimeFailed = result.data.hanimeFailed,
               adultsSexVideoFailed = result.data.sexVideoFailed,
+              adultsComics = comics,
+              adultsComicsFailed = comicsFailed,
               adultsStatus = AdultsStatus.UNLOCKED,
             )
           }
         }
         is NetworkResult.Error -> {
-          // Silent: the section just reports unreachable, no toast.
-          _uiState.update { it.copy(adultsStatus = AdultsStatus.UNREACHABLE) }
+          if (comics.isNotEmpty()) {
+            // The video side is unreachable but comics loaded —
+            // unlock with the comics row and honest failure flags.
+            _uiState.update {
+              it.copy(
+                adultsHanimeFailed = true,
+                adultsSexVideoFailed = true,
+                adultsComics = comics,
+                adultsComicsFailed = false,
+                adultsStatus = AdultsStatus.UNLOCKED,
+              )
+            }
+          } else {
+            // Silent: the section just reports unreachable, no toast.
+            _uiState.update {
+              it.copy(
+                adultsComicsFailed = comicsFailed,
+                adultsStatus = AdultsStatus.UNREACHABLE,
+              )
+            }
+          }
         }
       }
     }
@@ -510,6 +545,7 @@ class HomeViewModel(
     private val libraryRepository: LibraryRepository,
     private val isDeviceOnline: () -> Boolean = { true },
     private val adultPasswordStore: AdultPasswordStore? = null,
+    private val comicRepository: ComicRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -519,6 +555,7 @@ class HomeViewModel(
           libraryRepository,
           isDeviceOnline,
           adultPasswordStore,
+          comicRepository,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
