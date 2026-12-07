@@ -272,6 +272,12 @@ object AdultProxyHosts {
       "xvideos-cdn.com",
       "xnxx-cdn.com",
       "fpvcdn.com",
+      // Comics (1.0.71) — nhentai API + image hosts (t./i. are
+      // subdomains, covered by the suffix), manhwa18 site + image
+      // CDN (min. covered) and its chapter-image host.
+      "nhentai.net",
+      "manhwa18.net",
+      "pornwa.us",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
