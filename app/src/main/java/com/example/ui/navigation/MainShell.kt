@@ -86,6 +86,7 @@ import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.comic.DoujinsComicClient
 import com.example.data.remote.comic.EhentaiComicClient
 import com.example.data.remote.comic.HentaiEraComicClient
+import com.example.data.remote.comic.HdPornComicsComicClient
 import com.example.data.remote.comic.HentaiFoxComicClient
 import com.example.data.remote.comic.HentaiReadComicClient
 import com.example.data.remote.comic.ImhentaiComicClient
@@ -381,6 +382,7 @@ fun MainShell(
             MultpornComicClient(comicOkHttp),
             HentaiReadComicClient(comicOkHttp),
             ThreeHentaiToComicClient(comicOkHttp),
+            HdPornComicsComicClient(comicOkHttp),
           ),
         continueReadingDao = database.comicContinueReadingDao(),
         chapterProgressDao = database.comicChapterProgressDao(),
