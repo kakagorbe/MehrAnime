@@ -15,9 +15,11 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -285,6 +287,41 @@ class SexVideoApiClient(
   private val okHttpClient: OkHttpClient,
 ) {
   /**
+   * 1.0.88: await per-source lists without letting one hung
+   * source hold the page hostage. Every job is already capped
+   * at [SOURCE_TIMEOUT_MS]; once the soft deadline passes with
+   * enough sources and items in hand, stragglers are cut and
+   * read as empty — exactly like their own timeout, just
+   * earlier. Order is preserved for the merge. When few
+   * sources answered, the page still waits for the full cap.
+   */
+  private suspend fun awaitSourceLists(
+    deferreds: List<Deferred<List<SexVideoItem>>>,
+    minDone: Int,
+    minItems: Int,
+  ): List<List<SexVideoItem>> {
+    val startedAtMs = System.currentTimeMillis()
+    while (true) {
+      val ready = deferreds.filter { it.isCompleted }
+      if (ready.size == deferreds.size) break
+      val elapsedMs = System.currentTimeMillis() - startedAtMs
+      if (elapsedMs >= SOURCE_TIMEOUT_MS) break
+      if (elapsedMs >= SOFT_DEADLINE_MS && ready.size >= minDone) {
+        if (ready.sumOf { it.await().size } >= minItems) break
+      }
+      delay(DEADLINE_POLL_MS)
+    }
+    deferreds.forEach { if (!it.isCompleted) it.cancel() }
+    return deferreds.map { deferred ->
+      if (deferred.isCompleted && !deferred.isCancelled) {
+        deferred.await()
+      } else {
+        emptyList()
+      }
+    }
+  }
+
+  /**
    * One source only, by title — used by the resolver's cross-source
    * fallback (same title on the next source). No filters: the caller
    * proves the identity itself. A failing source yields an empty
@@ -359,7 +396,7 @@ class SexVideoApiClient(
         else SexVideoSource.entries.filter { it in sources }
       val rawPerSource =
         coroutineScope {
-          activeSources.map { source ->
+          val jobs = activeSources.map { source ->
             async {
               // 1.0.46: log the per-source outcome (never the query).
               val searchStartMs = System.currentTimeMillis()
@@ -416,7 +453,12 @@ class SexVideoApiClient(
                 emptyList()
               }
             }
-          }.awaitAll()
+          }
+          awaitSourceLists(
+            deferreds = jobs,
+            minDone = (activeSources.size * 2 + 2) / 3,
+            minItems = MIN_ITEMS_SOFT_DEADLINE,
+          )
         }
       // 1.0.36: hasMore is judged on the RAW pages (see SexVideoPage).
       val hasMore = rawPerSource.any { it.isNotEmpty() }
@@ -512,7 +554,22 @@ class SexVideoApiClient(
           val t8 = async { cappedFeedFetch("TUBE8") { tube8Feed() } }
           val tz = async { cappedFeedFetch("THUMBZILLA") { thumbzillaFeed() } }
           val tn = async { cappedFeedFetch("TNAFLIX") { tnaFlixFeed() } }
-          FeedPages(phMv.await(), phNew.await(), rt.await(), ep.await(), hqT.await(), hqN.await(), fpvMp.await(), fpvLat.await(), fpvBrz.await(), xv.await(), xh.await(), pt.await(), yj.await(), t8.await(), tz.await(), tn.await())
+          val pages =
+            awaitSourceLists(
+              deferreds =
+                listOf(
+                  phMv, phNew, rt, ep, hqT, hqN, fpvMp, fpvLat,
+                  fpvBrz, xv, xh, pt, yj, t8, tz, tn,
+                ),
+              minDone = 11,
+              minItems = 120,
+            )
+          FeedPages(
+            pages[0], pages[1], pages[2], pages[3], pages[4],
+            pages[5], pages[6], pages[7], pages[8], pages[9],
+            pages[10], pages[11], pages[12], pages[13], pages[14],
+            pages[15],
+          )
         }
       val trending =
         roundRobinMerge(
@@ -608,7 +665,11 @@ class SexVideoApiClient(
                 async { cappedFeedFetch("TNAFLIX") { tnaFlixFeed(page) } },
               )
             }
-          jobs.awaitAll()
+          awaitSourceLists(
+            deferreds = jobs,
+            minDone = (jobs.size * 2 + 2) / 3,
+            minItems = MIN_ITEMS_SOFT_DEADLINE,
+          )
         }
       val hasMore = rawLists.any { it.isNotEmpty() }
       val merged =
@@ -2402,5 +2463,9 @@ class SexVideoApiClient(
     // their own client, and 20 s is still a bounded wait on a slow
     // phone leg.
     const val SOURCE_TIMEOUT_MS = 20_000L
+    // 1.0.88: straggler cut (see awaitSourceLists).
+    const val SOFT_DEADLINE_MS = 9_000L
+    const val MIN_ITEMS_SOFT_DEADLINE = 40
+    const val DEADLINE_POLL_MS = 100L
   }
 }
