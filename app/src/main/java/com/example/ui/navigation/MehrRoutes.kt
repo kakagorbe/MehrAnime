@@ -46,6 +46,8 @@ enum class SectionKind {
   SEXVIDEO_FULL_VIDEO,
   // 1.0.42: "Brazzers" studio see-all page (FreePornVideos only).
   SEXVIDEO_BRAZZERS,
+  // 1.0.83: animation row see-all page (same Adults gate).
+  ANIMATION,
 }
 
 enum class LibraryTab {
