@@ -60,11 +60,11 @@ import com.example.ui.home.components.toPersianNumber
  *   dismissing on an outside tap or back press. 320dp wide (a bit
  *   wider than the download menu's 280dp — filter chips need the
  *   room); 28dp corners (much rounder than the menu default 4dp).
- *   The middle (the groups) is capped at 280dp and scrolls
- *   internally — about 10 chips in view, the rest by scrolling —
- *   so the popup never stretches to the bottom of the screen,
- *   however long the genre/country lists are. Header and footer
- *   stay fixed while the middle scrolls.
+ *   The middle (the trigger groups, 1.0.75) is capped at 420dp
+ *   and scrolls internally, so every collapsed trigger stays in
+ *   view and an opened group's options scroll inside the popup
+ *   instead of stretching it to the bottom of the screen. Header
+ *   and footer stay fixed while the middle scrolls.
  * - Header: title + X (close = Cancel — the draft is discarded).
  * - Middle: the caller's groups (multi-select chips, single-select
  *   chips, an in-popup search field).
@@ -78,28 +78,30 @@ import com.example.ui.home.components.toPersianNumber
  * unchanged and shared by both screens.
  */
 
-/** One chip inside a [FilterChipFlow]: label, optional count, state, toggle. */
+/**
+ * One chip inside a [FilterChipFlow]: label, optional count, state,
+ * toggle. [searchText] is what the trigger group's option search
+ * matches against — callers include the Persian label plus the
+ * English key/name wherever the data carries both (1.0.75).
+ */
 data class FilterSheetItem(
   val key: String,
   val label: String,
   val count: Int? = null,
   val selected: Boolean,
   val onToggle: () -> Unit,
+  val searchText: String = label,
 )
 
 /**
- * 1.0.35e: max height of the popup's scrollable middle, measured
- * from the live layout — popup width 320dp, 16dp side padding, so
- * the content is 288dp wide. A Material3 FilterChip is 32dp tall
- * and [FilterChipFlow] spaces rows 8dp apart (40dp row pitch);
- * the first (genre) group costs ~104dp for its title + in-popup
- * search field + spacer. 280dp therefore shows the title, the
- * search field and ~4 chip rows — about 10–12 chips — and the
- * rest scrolls. Total popup height stays ~400dp (header + capped
- * middle + footer), compact on any phone. [Modifier.heightIn] only
- * caps: shorter filter sets keep the popup small.
+ * 1.0.75: max height of the popup's scrollable middle. The groups
+ * are collapsed triggers now (about 48dp each with spacing), so
+ * 420dp keeps even the six comic triggers in view at once and
+ * still leaves room for an opened group's search field + chips;
+ * longer option lists scroll inside the cap. [Modifier.heightIn]
+ * only caps: shorter filter sets keep the popup small.
  */
-private val FILTER_POPUP_CONTENT_MAX_HEIGHT = 280.dp
+private val FILTER_POPUP_CONTENT_MAX_HEIGHT = 420.dp
 
 /** Corner radius of the popup surface — 28dp (Material3 extraLarge),
  * clearly rounder than the DropdownMenu default (4dp). */
@@ -112,12 +114,12 @@ private val FILTER_POPUP_CORNER_RADIUS = 28.dp
  * anchoring (below the button, flipping above when there is no
  * room), outside-tap and back-press dismissal.
  *
- * 1.0.35e: the middle is capped at [FILTER_POPUP_CONTENT_MAX_HEIGHT]
- * and scrolls inside it — about 10 chips in view, the rest reached
- * by scrolling — so the popup stays compact no matter how long the
- * genre/country lists are. Header (title + X) and footer (Reset /
- * Apply) stay fixed outside the scroll area. Corners are 28dp,
- * much rounder than the menu default (4dp).
+ * The middle is capped at [FILTER_POPUP_CONTENT_MAX_HEIGHT] and
+ * scrolls inside it, so the popup stays compact no matter how
+ * long the genre/country lists are. Header (title + X), the
+ * current-result count and footer (Reset / Apply) stay fixed
+ * outside the scroll area. Corners are 28dp, much rounder than
+ * the menu default (4dp).
  */
 @Composable
 fun FilterPopup(
@@ -126,6 +128,10 @@ fun FilterPopup(
   onReset: () -> Unit,
   onApply: () -> Unit,
   testTag: String = "filter_popup",
+  // 1.0.75: honest current-result count (already-loaded results,
+  // with a trailing + while more pages exist) — never a predicted
+  // draft count, which the sources cannot know before Apply.
+  resultCountText: String? = null,
   content: @Composable ColumnScope.() -> Unit,
 ) {
   DropdownMenu(
@@ -152,6 +158,14 @@ fun FilterPopup(
           contentDescription = stringResource(R.string.action_cancel),
         )
       }
+    }
+    if (resultCountText != null) {
+      Text(
+        text = resultCountText,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
+      )
     }
     Column(
       modifier =
