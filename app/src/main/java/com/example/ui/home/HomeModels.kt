@@ -111,6 +111,8 @@ fun buildNextUpItems(
     // 1.0.59: same for hentai fallback rows (minted ids).
     .filter { SourceIds.kindOf(it.animeId) != SourceIds.SourceKind.HANIME }
     .filter { SourceIds.kindOf(it.animeId) != SourceIds.SourceKind.HENTAI_FALLBACK }
+    .filter { SourceIds.kindOf(it.animeId) != SourceIds.SourceKind.ANIMATION }
+    .filter { SourceIds.kindOf(it.animeId) != SourceIds.SourceKind.SEXVIDEO }
     .filter { it.progressFraction * 100f >= EpisodeProgress.WATCHED_THRESHOLD_PERCENT }
     .mapNotNull { progress ->
       val nextEpisode = progress.episodeNumber + 1
