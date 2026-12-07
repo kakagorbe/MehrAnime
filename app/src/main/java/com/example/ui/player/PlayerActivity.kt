@@ -52,6 +52,7 @@ import com.example.data.local.db.dao.DownloadDao
 import com.example.data.remote.common.AdultProxyHosts
 import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.isAdultSource
+import com.example.data.remote.adult.AnimationApiClient
 import com.example.data.remote.adult.CHROME_USER_AGENT
 import com.example.data.remote.adult.HanimeApiClient
 import com.example.data.remote.adult.HanimeWebSigner
@@ -297,6 +298,15 @@ class PlayerActivity : ComponentActivity() {
     // chain (same shared client).
     val hentaiPlayApiClient = HentaiPlayApiClient(streamingOkHttpClient)
     val sexVideoApiClient = SexVideoApiClient(streamingOkHttpClient)
+    // 1.0.83: animation re-resolve must work mid-playback too.
+    val animationApiClient =
+      AnimationApiClient(
+        okHttpClient = streamingOkHttpClient,
+        sexVideo = sexVideoApiClient,
+        hentaigasm = hentaigasmApiClient,
+        watchHentai = watchHentaiApiClient,
+        hentaiMama = hentaiMamaApiClient,
+      )
     animeRepository =
       AnimeRepositoryImpl(
         titleMappingDao = db.titleMappingDao(),
@@ -334,6 +344,7 @@ class PlayerActivity : ComponentActivity() {
         hentaigasmApiClient = hentaigasmApiClient,
         hentaiPlayApiClient = hentaiPlayApiClient,
         sexVideoApiClient = sexVideoApiClient,
+        animationApiClient = animationApiClient,
         streamingCacheDir = streamingCacheDir,
       )
     // 1.0.5: skip times run on the streaming client (no AniList
@@ -1898,7 +1909,9 @@ class PlayerActivity : ComponentActivity() {
     okHttpDataSourceFactory.setDefaultRequestProperties(headers)
 
     val mediaItemBuilder = MediaItem.Builder().setUri(option.url)
-    if (option.url.contains(".m3u8", ignoreCase = true)) {
+    if (option.url.contains(".m3u8", ignoreCase = true) ||
+      option.url.startsWith("data:application/vnd.apple.mpegurl")
+    ) {
       mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
     }
 
