@@ -161,55 +161,72 @@ fun BrowseScreen(
 
         // 1.0.5 (group F): full browse filters (year / excluded genres)
         // — same Tune button + badge pattern as the search top bar; the
-        // panel itself sits under the genre row. 1.0.10: format / season
+        // popup anchors to this button like the search popups. 1.0.10: format / season
         // are gone — the sources have no equivalent, so the panel no
         // longer offers them.
-        Surface(
-          shape = CircleShape,
-          color =
-            if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
-              MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
-            } else {
-              mehrColors.glassSurface
-            },
-          border =
-            BorderStroke(
-              width = 1.dp,
-              color =
-                if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
-                  MaterialTheme.colorScheme.primary
-                } else {
-                  mehrColors.glassBorder.copy(alpha = 0.45f)
-                },
-            ),
-        ) {
-          IconButton(
-            onClick = viewModel::openFilterSheet,
-            modifier = Modifier.minimumInteractiveComponentSize().testTag("browse_filters_toggle"),
-          ) {
-            BadgedBox(
-              badge = {
-                if (uiState.activeBrowseFilterCount > 0) {
-                  Badge(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                  ) {
-                    Text(text = toPersianNumber(uiState.activeBrowseFilterCount))
-                  }
-                }
-              }
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.Tune,
-                contentDescription = stringResource(R.string.search_advanced_filters),
-                tint =
+        // 1.0.80: the Box anchors the filter popup to this button,
+        // exactly like the search screens' filter popup anchor.
+        Box {
+          Surface(
+            shape = CircleShape,
+            color =
+              if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
+              } else {
+                mehrColors.glassSurface
+              },
+            border =
+              BorderStroke(
+                width = 1.dp,
+                color =
                   if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
                     MaterialTheme.colorScheme.primary
                   } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
+                    mehrColors.glassBorder.copy(alpha = 0.45f)
                   },
-              )
+              ),
+          ) {
+            IconButton(
+              onClick = viewModel::openFilterSheet,
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("browse_filters_toggle"),
+            ) {
+              BadgedBox(
+                badge = {
+                  if (uiState.activeBrowseFilterCount > 0) {
+                    Badge(
+                      containerColor = MaterialTheme.colorScheme.primary,
+                      contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ) {
+                      Text(text = toPersianNumber(uiState.activeBrowseFilterCount))
+                    }
+                  }
+                }
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Tune,
+                  contentDescription = stringResource(R.string.search_advanced_filters),
+                  tint =
+                    if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
+                      MaterialTheme.colorScheme.primary
+                    } else {
+                      MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+              }
             }
+          }
+
+          if (uiState.isFilterSheetOpen) {
+            BrowseFilterSheet(
+              uiState = uiState,
+              onToggleDraftGenre = { viewModel.toggleDraftGenre(it) },
+              onToggleDraftCountry = viewModel::toggleDraftCountry,
+              onSetDraftCountryExclude = viewModel::setDraftCountryExclude,
+              onSelectDraftYear = viewModel::selectDraftYear,
+              onToggleDraftExcludedGenre = { viewModel.toggleDraftExcludedGenre(it) },
+              onReset = viewModel::resetFilterSheet,
+              onApply = viewModel::applyFilterSheet,
+            )
           }
         }
 
@@ -252,7 +269,8 @@ fun BrowseScreen(
 
     // 1.0.79: applied filters stay visible as removable chips
     // (removal applies immediately, like the search screens);
-    // picking happens in the sheet below, on a draft that only
+    // picking happens in the popup anchored to the filter button
+    // above, on a draft that only
     // «اعمال فیلتر» commits — the sheet closes no other way.
     BrowseActiveFilterChips(
       uiState = uiState,
@@ -262,19 +280,6 @@ fun BrowseScreen(
       onSelectYear = viewModel::selectYear,
       onToggleExcludedGenre = { viewModel.toggleExcludedGenre(it) },
     )
-
-    if (uiState.isFilterSheetOpen) {
-      BrowseFilterSheet(
-        uiState = uiState,
-        onToggleDraftGenre = { viewModel.toggleDraftGenre(it) },
-        onToggleDraftCountry = viewModel::toggleDraftCountry,
-        onSetDraftCountryExclude = viewModel::setDraftCountryExclude,
-        onSelectDraftYear = viewModel::selectDraftYear,
-        onToggleDraftExcludedGenre = { viewModel.toggleDraftExcludedGenre(it) },
-        onReset = viewModel::resetFilterSheet,
-        onApply = viewModel::applyFilterSheet,
-      )
-    }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       val listState = rememberLazyListState()
@@ -539,7 +544,7 @@ private fun BrowseActiveFilterChips(
 }
 
 /**
- * 1.0.79: the browse filter sheet — the same shell and draft
+ * 1.0.80: the browse filter popup — the same anchored shell and draft
  * semantics as the four searches (closes only via «اعمال
  * فیلتر», «پاکسازی فیلتر» clears the draft). Groups and options
  * are the old inline panel's: genre (with its All chip),
