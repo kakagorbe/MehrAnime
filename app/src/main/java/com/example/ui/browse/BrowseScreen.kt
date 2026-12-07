@@ -226,6 +226,7 @@ fun BrowseScreen(
               onToggleDraftExcludedGenre = { viewModel.toggleDraftExcludedGenre(it) },
               onReset = viewModel::resetFilterSheet,
               onApply = viewModel::applyFilterSheet,
+              onClose = viewModel::closeFilterSheet,
             )
           }
         }
@@ -560,11 +561,13 @@ private fun BrowseFilterSheet(
   onToggleDraftExcludedGenre: (AnimeGenreOption) -> Unit,
   onReset: () -> Unit,
   onApply: () -> Unit,
+  onClose: () -> Unit,
 ) {
   FilterPopup(
     title = stringResource(R.string.search_advanced_filters),
     onReset = onReset,
     onApply = onApply,
+    onClose = onClose,
     testTag = "browse_filter_sheet",
     resultCountText =
       stringResource(
