@@ -59,6 +59,7 @@ fun ComicListScreen(
       )
     }
     ComicResultsGrid(
+      scrollStateKey = "comic_see_all_scroll",
       uiState = uiState,
       onLoadMore = viewModel::loadMore,
       onRetry = viewModel::refresh,
