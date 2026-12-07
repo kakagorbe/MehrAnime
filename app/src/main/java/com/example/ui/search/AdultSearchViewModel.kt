@@ -3,6 +3,7 @@ package com.example.ui.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.adult.AdultGenreCount
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.AnimationVocabulary
 import com.example.data.remote.adult.AnimationVocabularyOption
@@ -110,6 +111,77 @@ class AdultSearchViewModel(
   private var vocabularyJob: Job? = null
   private var vocabularyGeneration = 0
 
+  // Loaded results are kept per adult tab, together with the visible
+  // window and paging state. Switching tabs used to clear the list and
+  // refetch page 1, so returning to a tab lost every loaded page even
+  // though its filters were restored. A snapshot is reused only when
+  // the shared query and that tab's restored filters still match.
+  private data class AdultTabCriteria(
+    val query: String,
+    val genres: Set<String>,
+    val countries: Set<String>,
+    val sources: Set<SexVideoSource>,
+  )
+
+  private data class AdultTabSnapshot(
+    val criteria: AdultTabCriteria,
+    val visibleResults: List<Anime>,
+    val allResults: List<Anime>,
+    val hasMoreResults: Boolean,
+    val genreCounts: List<AdultGenreCount>,
+    val sexVideoNextPage: Int,
+    val sexVideoHasMore: Boolean,
+    val sexVideoSeenIds: Set<Int>,
+    val animationNextPage: Int,
+    val animationHasMore: Boolean,
+    val animationSeenIds: Set<Int>,
+  )
+
+  private val tabSnapshots = mutableMapOf<AdultSearchTab, AdultTabSnapshot>()
+
+  private fun criteriaFor(
+    query: String,
+    genres: Set<String>,
+    countries: Set<String>,
+    sources: Set<SexVideoSource>,
+  ): AdultTabCriteria = AdultTabCriteria(query, genres, countries, sources)
+
+  private fun saveCurrentTabSnapshot(state: AdultSearchUiState) {
+    if (state.tab == AdultSearchTab.COMIC) return
+    val settled =
+      !state.isLoading &&
+        !state.isUnreachable &&
+        state.results.isNotEmpty() &&
+        allResults.isNotEmpty() &&
+        !sexVideoLoadingMore &&
+        !animationLoadingMore &&
+        fallbackJob?.isActive != true
+    if (!settled) {
+      tabSnapshots.remove(state.tab)
+      return
+    }
+    tabSnapshots[state.tab] =
+      AdultTabSnapshot(
+        criteria =
+          criteriaFor(
+            query = state.query,
+            genres = state.selectedGenres,
+            countries = state.selectedCountries,
+            sources = state.selectedSources,
+          ),
+        visibleResults = state.results,
+        allResults = allResults,
+        hasMoreResults = state.hasMoreResults,
+        genreCounts = state.genreCounts,
+        sexVideoNextPage = sexVideoNextPage,
+        sexVideoHasMore = sexVideoHasMore,
+        sexVideoSeenIds = sexVideoSeenIds.toSet(),
+        animationNextPage = animationNextPage,
+        animationHasMore = animationHasMore,
+        animationSeenIds = animationSeenIds.toSet(),
+      )
+  }
+
   private fun resetAnimationPaging() {
     animationPageJob?.cancel()
     animationPageJob = null
@@ -180,6 +252,7 @@ class AdultSearchViewModel(
   fun selectTab(tab: AdultSearchTab) {
     val current = _uiState.value
     if (current.tab == tab) return
+    saveCurrentTabSnapshot(current)
     val savedHentaiGenres =
       if (current.tab == AdultSearchTab.HENTAI) current.selectedGenres else current.savedHentaiGenres
     val savedSexVideoGenres =
@@ -213,6 +286,16 @@ class AdultSearchViewModel(
       if (tab == AdultSearchTab.SEX_VIDEO) savedSexVideoCountries else emptySet()
     val restoredSources =
       if (tab == AdultSearchTab.SEX_VIDEO) savedSexVideoSources else emptySet()
+    val restoredSnapshot =
+      tabSnapshots[tab]?.takeIf { snapshot ->
+        snapshot.criteria ==
+          criteriaFor(
+            query = current.query,
+            genres = restoredGenres,
+            countries = restoredCountries,
+            sources = restoredSources,
+          )
+      }
     _uiState.update {
       it.copy(
         tab = tab,
@@ -238,20 +321,43 @@ class AdultSearchViewModel(
         animationVocabularySuggestions = emptyList(),
         isAnimationVocabularyLoading = false,
         isFilterPopupOpen = false,
-        results = emptyList(),
-        hasMoreResults = false,
+        isLoading =
+          restoredSnapshot == null && _isUnlocked.value && tab != AdultSearchTab.COMIC,
+        isCatalogLoading =
+          if (restoredSnapshot != null) false else it.isCatalogLoading,
+        isUnreachable = false,
+        results = restoredSnapshot?.visibleResults ?: emptyList(),
+        hasMoreResults = restoredSnapshot?.hasMoreResults ?: false,
+        genreCounts = restoredSnapshot?.genreCounts ?: it.genreCounts,
       )
     }
-    allResults = emptyList()
+    // Invalidate and stop work belonging to the tab being left. Its
+    // settled results/paging are in the snapshot above; an in-flight
+    // search is deliberately not snapshotted and reruns on return.
+    searchGeneration += 1
+    searchJob?.cancel()
+    searchJob = null
+    allResults = restoredSnapshot?.allResults ?: emptyList()
     resetSexVideoPaging()
     resetAnimationPaging()
+    if (restoredSnapshot != null) {
+      sexVideoNextPage = restoredSnapshot.sexVideoNextPage
+      sexVideoHasMore = restoredSnapshot.sexVideoHasMore
+      sexVideoSeenIds.addAll(restoredSnapshot.sexVideoSeenIds)
+      animationNextPage = restoredSnapshot.animationNextPage
+      animationHasMore = restoredSnapshot.animationHasMore
+      animationSeenIds.addAll(restoredSnapshot.animationSeenIds)
+    }
     fallbackJob?.cancel()
     fallbackJob = null
     vocabularyJob?.cancel()
     vocabularyJob = null
     // Locked (password dialog still up): switch the tab visually,
-    // but do not search — unlock() runs the search.
-    if (_isUnlocked.value && tab != AdultSearchTab.COMIC) refresh()
+    // but do not search — unlock() runs the search. A restored tab
+    // keeps its loaded pages and does not refetch page 1.
+    if (restoredSnapshot == null && _isUnlocked.value && tab != AdultSearchTab.COMIC) {
+      refresh()
+    }
   }
 
   /** (Re)load for the current query + filters + tab. */
