@@ -91,6 +91,7 @@ import com.example.ui.search.SearchUiState
 import com.example.ui.search.SearchViewMode
 import com.example.ui.search.components.ActiveFilterChip
 import com.example.ui.search.components.ActiveFilterChips
+import com.example.ui.search.components.FilterPopup
 import com.example.ui.search.components.FilterSheetItem
 import com.example.ui.search.components.FilterTriggerGroup
 import com.example.ui.search.components.FilterTriggerIcon
@@ -166,7 +167,7 @@ fun BrowseScreen(
         Surface(
           shape = CircleShape,
           color =
-            if (uiState.isFiltersExpanded || uiState.activeBrowseFilterCount > 0) {
+            if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
               MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
             } else {
               mehrColors.glassSurface
@@ -175,7 +176,7 @@ fun BrowseScreen(
             BorderStroke(
               width = 1.dp,
               color =
-                if (uiState.isFiltersExpanded || uiState.activeBrowseFilterCount > 0) {
+                if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
                   MaterialTheme.colorScheme.primary
                 } else {
                   mehrColors.glassBorder.copy(alpha = 0.45f)
@@ -183,7 +184,7 @@ fun BrowseScreen(
             ),
         ) {
           IconButton(
-            onClick = viewModel::toggleFiltersExpanded,
+            onClick = viewModel::openFilterSheet,
             modifier = Modifier.minimumInteractiveComponentSize().testTag("browse_filters_toggle"),
           ) {
             BadgedBox(
@@ -202,7 +203,7 @@ fun BrowseScreen(
                 imageVector = Icons.Rounded.Tune,
                 contentDescription = stringResource(R.string.search_advanced_filters),
                 tint =
-                  if (uiState.isFiltersExpanded || uiState.activeBrowseFilterCount > 0) {
+                  if (uiState.isFilterSheetOpen || uiState.activeBrowseFilterCount > 0) {
                     MaterialTheme.colorScheme.primary
                   } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -249,33 +250,31 @@ fun BrowseScreen(
       modifier = Modifier.padding(bottom = 8.dp),
     )
 
-    // 1.0.63: genre + country moved INTO the panel (Amin's call) —
-    // only sort + status stay on top. The panel scrolls internally,
-    // so its bottom (excluded genres) is always reachable.
-    // 1.0.5 (group F): the toggleGenre lambda is on purpose —
-    // `viewModel::toggleGenre` has a second (defaulted) parameter and
-    // relying on the reference adapting to a 1-arg function type is a
-    // needlessly uncertain compile point (known since 1.0.2).
-    BrowseFiltersPanel(
-      visible = uiState.isFiltersExpanded,
-      availableGenres = uiState.availableGenres,
-      selectedGenres = uiState.selectedGenres,
-      availableCountries = uiState.availableCountries,
-      selectedCountries = uiState.selectedCountries,
-      countryExclude = uiState.countryExclude,
-      selectedYear = uiState.selectedYear,
-      excludedGenres = uiState.excludedGenres,
-      activeFilterCount = uiState.activeBrowseFilterCount,
-      activeResultCount = uiState.items.size,
-      hasMoreResults = uiState.hasNextPage,
+    // 1.0.79: applied filters stay visible as removable chips
+    // (removal applies immediately, like the search screens);
+    // picking happens in the sheet below, on a draft that only
+    // «اعمال فیلتر» commits — the sheet closes no other way.
+    BrowseActiveFilterChips(
+      uiState = uiState,
       onToggleGenre = { viewModel.toggleGenre(it) },
       onToggleCountry = viewModel::toggleCountry,
       onSetCountryExclude = viewModel::setCountryExclude,
       onSelectYear = viewModel::selectYear,
       onToggleExcludedGenre = { viewModel.toggleExcludedGenre(it) },
-      onResetFilters = viewModel::resetBrowseFilters,
-      modifier = Modifier.padding(bottom = 10.dp),
     )
+
+    if (uiState.isFilterSheetOpen) {
+      BrowseFilterSheet(
+        uiState = uiState,
+        onToggleDraftGenre = { viewModel.toggleDraftGenre(it) },
+        onToggleDraftCountry = viewModel::toggleDraftCountry,
+        onSetDraftCountryExclude = viewModel::setDraftCountryExclude,
+        onSelectDraftYear = viewModel::selectDraftYear,
+        onToggleDraftExcludedGenre = { viewModel.toggleDraftExcludedGenre(it) },
+        onReset = viewModel::resetFilterSheet,
+        onApply = viewModel::applyFilterSheet,
+      )
+    }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       val listState = rememberLazyListState()
@@ -463,292 +462,243 @@ fun BrowseScreen(
  *  everything below the cap is reached by scrolling inside the panel. */
 private val BROWSE_FILTERS_PANEL_MAX_HEIGHT = 420.dp
 
+/**
+ * 1.0.79: the applied browse filters as removable chips under
+ * the status row (they used to live inside the inline panel).
+ * Removal reuses the immediate toggles — no draft here.
+ */
 @Composable
-private fun BrowseFiltersPanel(
-  visible: Boolean,
-  availableGenres: List<AnimeGenreOption>,
-  selectedGenres: Set<AnimeGenreOption>,
-  availableCountries: List<AnimeCountryOption>,
-  selectedCountries: Set<AnimeCountryOption>,
-  countryExclude: Boolean,
-  selectedYear: Int?,
-  excludedGenres: Set<AnimeGenreOption>,
-  activeFilterCount: Int,
-  activeResultCount: Int,
-  hasMoreResults: Boolean,
+private fun BrowseActiveFilterChips(
+  uiState: BrowseUiState,
   onToggleGenre: (AnimeGenreOption) -> Unit,
   onToggleCountry: (AnimeCountryOption?) -> Unit,
   onSetCountryExclude: (Boolean) -> Unit,
   onSelectYear: (Int?) -> Unit,
   onToggleExcludedGenre: (AnimeGenreOption) -> Unit,
-  onResetFilters: () -> Unit,
-  modifier: Modifier = Modifier,
 ) {
-  val mehrColors = LocalMehrColors.current
-
-  AnimatedVisibility(
-    visible = visible,
-    enter = fadeIn() + expandVertically(),
-    exit = fadeOut() + shrinkVertically(),
-    modifier = modifier.fillMaxWidth(),
-  ) {
-    Surface(
-      modifier =
-        Modifier.fillMaxWidth()
-          .padding(horizontal = 16.dp, vertical = 4.dp)
-          .testTag("browse_filters_panel")
-          // 1.0.20 (Glass): real 10dp backdrop blur. No-op in other themes.
-          .glassBackdropBlur(shape = RoundedCornerShape(20.dp)),
-      shape = RoundedCornerShape(20.dp),
-      color = mehrColors.glassSurface,
-      border = BorderStroke(1.dp, mehrColors.glassBorder.copy(alpha = 0.45f)),
-    ) {
-      // 1.0.63: the panel scrolls internally, capped at
-      // BROWSE_FILTERS_PANEL_MAX_HEIGHT — heightIn goes BEFORE
-      // verticalScroll (1.0.61 lesson: the other order caps the
-      // measured content and the scroll range is zero).
-      Column(
-        modifier =
-          Modifier.fillMaxWidth()
-            .heightIn(max = BROWSE_FILTERS_PANEL_MAX_HEIGHT)
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-              text = stringResource(R.string.search_advanced_filters),
-              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-              color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-              text =
-                stringResource(
-                  R.string.filter_current_results_count,
-                  toPersianNumber(activeResultCount) +
-                    (if (hasMoreResults) "+" else ""),
-                ),
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          if (activeFilterCount > 0) {
-            TextButton(
-              onClick = onResetFilters,
-              modifier = Modifier.minimumInteractiveComponentSize().testTag("browse_filters_reset"),
-            ) {
-              Text(
-                text = stringResource(R.string.search_filter_reset),
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.primary,
-              )
-            }
-          }
-        }
-
-        // 1.0.75: active browse filters as removable chips, like
-        // the search screens. Removal reuses the same toggles the
-        // trigger options call — no new filter logic.
-        val activeChips = buildList {
-          selectedGenres.sortedBy { it.genreName }.forEach { genre ->
-            add(
-              ActiveFilterChip(
-                key = "browse_genre_${genre.genreName}",
-                label =
-                  genre.customLabel
-                    ?: genre.labelRes?.let { stringResource(it) }.orEmpty(),
-                onRemove = { onToggleGenre(genre) },
-              )
-            )
-          }
-          if (countryExclude && selectedCountries.isNotEmpty()) {
-            add(
-              ActiveFilterChip(
-                key = "browse_country_except",
-                label = stringResource(R.string.search_filter_country_except),
-                onRemove = { onSetCountryExclude(false) },
-              )
-            )
-          }
-          selectedCountries.sortedBy { it.name }.forEach { country ->
-            add(
-              ActiveFilterChip(
-                key = "browse_country_${country.id}",
-                label = country.name,
-                onRemove = { onToggleCountry(country) },
-              )
-            )
-          }
-          selectedYear?.let { year ->
-            add(
-              ActiveFilterChip(
-                key = "browse_year_$year",
-                label = toPersianNumber(year),
-                onRemove = { onSelectYear(null) },
-              )
-            )
-          }
-          excludedGenres.sortedBy { it.genreName }.forEach { genre ->
-            val label =
-              genre.customLabel
-                ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
-            add(
-              ActiveFilterChip(
-                key = "browse_excluded_${genre.genreName}",
-                label =
-                  stringResource(R.string.browse_filter_excluded_genres) +
-                    ": " + label,
-                onRemove = { onToggleExcludedGenre(genre) },
-              )
-            )
-          }
-        }
-        if (activeChips.isNotEmpty()) {
-          ActiveFilterChips(chips = activeChips)
-        }
-
-        // 1.0.75: trigger groups (Amin's approved design), same
-        // options and immediate-apply behaviour as the old rows:
-        // genre (with its All chip), country (All + mode + list),
-        // year, excluded genres (with hint).
-        FilterTriggerGroup(
-          title = stringResource(R.string.search_filter_genre),
-          icon = FilterTriggerIcon.GENRE,
-          selectedCount = selectedGenres.size,
-          stateKey = "browse_genre",
-          items =
-            availableGenres.map { genre ->
-              val label =
-                genre.customLabel
-                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
-              FilterSheetItem(
-                key = genre.genreName ?: "all",
-                label = label,
-                selected =
-                  if (genre.genreName == null) selectedGenres.isEmpty()
-                  else genre in selectedGenres,
-                onToggle = { onToggleGenre(genre) },
-                searchText = "$label ${genre.genreName.orEmpty()}",
-              )
-            },
+  val activeChips = buildList {
+    uiState.selectedGenres.sortedBy { it.genreName }.forEach { genre ->
+      add(
+        ActiveFilterChip(
+          key = "browse_genre_${genre.genreName}",
+          label =
+            genre.customLabel
+              ?: genre.labelRes?.let { stringResource(it) }.orEmpty(),
+          onRemove = { onToggleGenre(genre) },
         )
+      )
+    }
+    if (uiState.countryExclude && uiState.selectedCountries.isNotEmpty()) {
+      add(
+        ActiveFilterChip(
+          key = "browse_country_except",
+          label = stringResource(R.string.search_filter_country_except),
+          onRemove = { onSetCountryExclude(false) },
+        )
+      )
+    }
+    uiState.selectedCountries.sortedBy { it.name }.forEach { country ->
+      add(
+        ActiveFilterChip(
+          key = "browse_country_${country.id}",
+          label = country.name,
+          onRemove = { onToggleCountry(country) },
+        )
+      )
+    }
+    uiState.selectedYear?.let { year ->
+      add(
+        ActiveFilterChip(
+          key = "browse_year_$year",
+          label = toPersianNumber(year),
+          onRemove = { onSelectYear(null) },
+        )
+      )
+    }
+    uiState.excludedGenres.sortedBy { it.genreName }.forEach { genre ->
+      val label =
+        genre.customLabel
+          ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+      add(
+        ActiveFilterChip(
+          key = "browse_excluded_${genre.genreName}",
+          label =
+            stringResource(R.string.browse_filter_excluded_genres) +
+              ": " + label,
+          onRemove = { onToggleExcludedGenre(genre) },
+        )
+      )
+    }
+  }
+  if (activeChips.isNotEmpty()) {
+    ActiveFilterChips(
+      chips = activeChips,
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+    )
+  }
+}
 
-        if (availableCountries.isNotEmpty()) {
-          FilterTriggerGroup(
-            title = stringResource(R.string.search_filter_country),
-            icon = FilterTriggerIcon.COUNTRY,
-            selectedCount = selectedCountries.size,
-            stateKey = "browse_country",
-            items =
-              buildList {
-                add(
-                  FilterSheetItem(
-                    key = "country_all",
-                    label = stringResource(R.string.country_all),
-                    selected = selectedCountries.isEmpty(),
-                    onToggle = { onToggleCountry(null) },
-                    searchText =
-                      stringResource(R.string.country_all) + " all countries",
-                  )
-                )
-                if (selectedCountries.isNotEmpty()) {
-                  add(
-                    FilterSheetItem(
-                      key = "country_mode_include",
-                      label = stringResource(R.string.search_filter_country_only),
-                      selected = !countryExclude,
-                      onToggle = { onSetCountryExclude(false) },
-                      searchText =
-                        stringResource(R.string.search_filter_country_only) +
-                          " only include",
-                    )
-                  )
-                  add(
-                    FilterSheetItem(
-                      key = "country_mode_except",
-                      label = stringResource(R.string.search_filter_country_except),
-                      selected = countryExclude,
-                      onToggle = { onSetCountryExclude(true) },
-                      searchText =
-                        stringResource(R.string.search_filter_country_except) +
-                          " except exclude",
-                    )
-                  )
-                }
-                availableCountries.forEach { country ->
-                  add(
-                    FilterSheetItem(
-                      key = country.id.toString(),
-                      label = country.name,
-                      selected = country in selectedCountries,
-                      onToggle = { onToggleCountry(country) },
-                      searchText = "${country.name} ${country.id}",
-                    )
-                  )
-                }
-              },
+/**
+ * 1.0.79: the browse filter sheet — the same shell and draft
+ * semantics as the four searches (closes only via «اعمال
+ * فیلتر», «پاکسازی فیلتر» clears the draft). Groups and options
+ * are the old inline panel's: genre (with its All chip),
+ * country (All + mode + list), year, excluded genres.
+ */
+@Composable
+private fun BrowseFilterSheet(
+  uiState: BrowseUiState,
+  onToggleDraftGenre: (AnimeGenreOption) -> Unit,
+  onToggleDraftCountry: (AnimeCountryOption?) -> Unit,
+  onSetDraftCountryExclude: (Boolean) -> Unit,
+  onSelectDraftYear: (Int?) -> Unit,
+  onToggleDraftExcludedGenre: (AnimeGenreOption) -> Unit,
+  onReset: () -> Unit,
+  onApply: () -> Unit,
+) {
+  FilterPopup(
+    title = stringResource(R.string.search_advanced_filters),
+    onReset = onReset,
+    onApply = onApply,
+    testTag = "browse_filter_sheet",
+    resultCountText =
+      stringResource(
+        R.string.filter_current_results_count,
+        toPersianNumber(uiState.items.size) +
+          (if (uiState.hasNextPage) "+" else ""),
+      ),
+  ) {
+    FilterTriggerGroup(
+      title = stringResource(R.string.search_filter_genre),
+      icon = FilterTriggerIcon.GENRE,
+      selectedCount = uiState.draftGenres.size,
+      stateKey = "browse_genre",
+      items =
+        uiState.availableGenres.map { genre ->
+          val label =
+            genre.customLabel
+              ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+          FilterSheetItem(
+            key = genre.genreName ?: "all",
+            label = label,
+            selected =
+              if (genre.genreName == null) uiState.draftGenres.isEmpty()
+              else genre in uiState.draftGenres,
+            onToggle = { onToggleDraftGenre(genre) },
+            searchText = "$label ${genre.genreName.orEmpty()}",
           )
-        }
+        },
+    )
 
-        FilterTriggerGroup(
-          title = stringResource(R.string.search_filter_year),
-          icon = FilterTriggerIcon.YEAR,
-          selectedCount = if (selectedYear != null) 1 else 0,
-          stateKey = "browse_year",
-          items =
-            buildList {
+    if (uiState.availableCountries.isNotEmpty()) {
+      FilterTriggerGroup(
+        title = stringResource(R.string.search_filter_country),
+        icon = FilterTriggerIcon.COUNTRY,
+        selectedCount = uiState.draftCountries.size,
+        stateKey = "browse_country",
+        items =
+          buildList {
+            add(
+              FilterSheetItem(
+                key = "country_all",
+                label = stringResource(R.string.country_all),
+                selected = uiState.draftCountries.isEmpty(),
+                onToggle = { onToggleDraftCountry(null) },
+                searchText =
+                  stringResource(R.string.country_all) + " all countries",
+              )
+            )
+            if (uiState.draftCountries.isNotEmpty()) {
               add(
                 FilterSheetItem(
-                  key = "year_all",
-                  label = stringResource(R.string.filter_all),
-                  selected = selectedYear == null,
-                  onToggle = { onSelectYear(null) },
-                  searchText = stringResource(R.string.filter_all) + " all",
+                  key = "country_mode_include",
+                  label = stringResource(R.string.search_filter_country_only),
+                  selected = !uiState.draftCountryExclude,
+                  onToggle = { onSetDraftCountryExclude(false) },
+                  searchText =
+                    stringResource(R.string.search_filter_country_only) +
+                      " only include",
                 )
               )
-              SearchUiState.availableYears.forEach { year ->
-                add(
-                  FilterSheetItem(
-                    key = "year_$year",
-                    label = toPersianNumber(year),
-                    selected = selectedYear == year,
-                    onToggle = { onSelectYear(year) },
-                    searchText = "${toPersianNumber(year)} $year",
-                  )
+              add(
+                FilterSheetItem(
+                  key = "country_mode_except",
+                  label = stringResource(R.string.search_filter_country_except),
+                  selected = uiState.draftCountryExclude,
+                  onToggle = { onSetDraftCountryExclude(true) },
+                  searchText =
+                    stringResource(R.string.search_filter_country_except) +
+                      " except exclude",
                 )
-              }
-            },
-        )
-
-        FilterTriggerGroup(
-          title = stringResource(R.string.browse_filter_excluded_genres),
-          icon = FilterTriggerIcon.EXCLUDED,
-          selectedCount = excludedGenres.size,
-          stateKey = "browse_excluded_genres",
-          description = stringResource(R.string.browse_filter_excluded_genres_hint),
-          items =
-            availableGenres.map { genre ->
-              val label =
-                genre.customLabel
-                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
-              FilterSheetItem(
-                key = genre.genreName ?: "all",
-                label = label,
-                selected =
-                  if (genre.genreName == null) excludedGenres.isEmpty()
-                  else genre in excludedGenres,
-                onToggle = { onToggleExcludedGenre(genre) },
-                searchText = "$label ${genre.genreName.orEmpty()}",
               )
-            },
-        )
-      }
+            }
+            uiState.availableCountries.forEach { country ->
+              add(
+                FilterSheetItem(
+                  key = country.id.toString(),
+                  label = country.name,
+                  selected = country in uiState.draftCountries,
+                  onToggle = { onToggleDraftCountry(country) },
+                  searchText = "${country.name} ${country.id}",
+                )
+              )
+            }
+          },
+      )
     }
+
+    FilterTriggerGroup(
+      title = stringResource(R.string.search_filter_year),
+      icon = FilterTriggerIcon.YEAR,
+      selectedCount = if (uiState.draftYear != null) 1 else 0,
+      stateKey = "browse_year",
+      items =
+        buildList {
+          add(
+            FilterSheetItem(
+              key = "year_all",
+              label = stringResource(R.string.filter_all),
+              selected = uiState.draftYear == null,
+              onToggle = { onSelectDraftYear(null) },
+              searchText = stringResource(R.string.filter_all) + " all",
+            )
+          )
+          SearchUiState.availableYears.forEach { year ->
+            add(
+              FilterSheetItem(
+                key = "year_$year",
+                label = toPersianNumber(year),
+                selected = uiState.draftYear == year,
+                onToggle = { onSelectDraftYear(year) },
+                searchText = "${toPersianNumber(year)} $year",
+              )
+            )
+          }
+        },
+    )
+
+    FilterTriggerGroup(
+      title = stringResource(R.string.browse_filter_excluded_genres),
+      icon = FilterTriggerIcon.EXCLUDED,
+      selectedCount = uiState.draftExcludedGenres.size,
+      stateKey = "browse_excluded_genres",
+      description = stringResource(R.string.browse_filter_excluded_genres_hint),
+      items =
+        uiState.availableGenres.map { genre ->
+          val label =
+            genre.customLabel
+              ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+          FilterSheetItem(
+            key = genre.genreName ?: "all",
+            label = label,
+            selected =
+              if (genre.genreName == null) uiState.draftExcludedGenres.isEmpty()
+              else genre in uiState.draftExcludedGenres,
+            onToggle = { onToggleDraftExcludedGenre(genre) },
+            searchText = "$label ${genre.genreName.orEmpty()}",
+          )
+        },
+    )
   }
 }
 
