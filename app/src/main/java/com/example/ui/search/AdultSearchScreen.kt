@@ -247,6 +247,7 @@ fun AdultSearchScreen(
             title = stringResource(R.string.adult_search_filter_title),
             onReset = viewModel::resetFilterPopup,
             onApply = viewModel::applyFilterPopup,
+            onClose = viewModel::closeFilterPopup,
             testTag = "adult_search_filter_popup",
             resultCountText =
               stringResource(
