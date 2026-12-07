@@ -51,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.R
+import com.example.data.remote.adult.AnimationGenres
+import com.example.data.remote.adult.AnimationStyle
 import com.example.data.remote.adult.SexVideoGenres
 import com.example.data.remote.adult.SexVideoSource
 import com.example.domain.model.Anime
@@ -283,16 +285,57 @@ fun AdultSearchScreen(
                   )
                 }
               } else {
-                uiState.genreCounts.map { genre ->
-                  FilterSheetItem(
-                    key = genre.tag,
-                    label = genre.tag,
-                    count = genre.count,
-                    selected = genre.tag in uiState.draftGenres,
-                    onToggle = { viewModel.toggleDraftGenre(genre.tag) },
-                    searchText = genre.tag,
+                val animationTitle = stringResource(R.string.animation_title)
+                val animationStyleLabels =
+                  mapOf(
+                    AnimationStyle.THREE_D to
+                      stringResource(R.string.animation_style_3d),
+                    AnimationStyle.MMD to
+                      stringResource(R.string.animation_style_mmd),
+                    AnimationStyle.TWO_D to
+                      stringResource(R.string.animation_style_2d),
+                    AnimationStyle.SFM to
+                      stringResource(R.string.animation_style_sfm),
+                    AnimationStyle.BLENDER to
+                      stringResource(R.string.animation_style_blender),
+                    AnimationStyle.GAME_PARODY to
+                      stringResource(R.string.animation_style_game_parody),
                   )
-                }
+                val animationItems =
+                  listOf(
+                    FilterSheetItem(
+                      key = AnimationGenres.ANIMATION,
+                      label = animationTitle,
+                      count = null,
+                      selected = AnimationGenres.ANIMATION in uiState.draftGenres,
+                      onToggle = {
+                        viewModel.toggleDraftGenre(AnimationGenres.ANIMATION)
+                      },
+                      searchText = "animation انیمیشن",
+                    ),
+                  ) +
+                    AnimationStyle.entries.map { style ->
+                      val label = animationStyleLabels.getValue(style)
+                      FilterSheetItem(
+                        key = style.key,
+                        label = label,
+                        count = null,
+                        selected = style.key in uiState.draftGenres,
+                        onToggle = { viewModel.toggleDraftGenre(style.key) },
+                        searchText = "$label ${style.key}",
+                      )
+                    }
+                animationItems +
+                  uiState.genreCounts.map { genre ->
+                    FilterSheetItem(
+                      key = genre.tag,
+                      label = genre.tag,
+                      count = genre.count,
+                      selected = genre.tag in uiState.draftGenres,
+                      onToggle = { viewModel.toggleDraftGenre(genre.tag) },
+                      searchText = genre.tag,
+                    )
+                  }
               },
           )
           // 1.0.35: the country group exists ONLY on the sex-video tab —
@@ -360,6 +403,19 @@ fun AdultSearchScreen(
     }
 
     if (uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty() || uiState.isSourceFilterActive) {
+      val animationChipLabels =
+        mapOf(
+          AnimationGenres.ANIMATION to stringResource(R.string.animation_title),
+          AnimationStyle.THREE_D.key to
+            stringResource(R.string.animation_style_3d),
+          AnimationStyle.MMD.key to stringResource(R.string.animation_style_mmd),
+          AnimationStyle.TWO_D.key to stringResource(R.string.animation_style_2d),
+          AnimationStyle.SFM.key to stringResource(R.string.animation_style_sfm),
+          AnimationStyle.BLENDER.key to
+            stringResource(R.string.animation_style_blender),
+          AnimationStyle.GAME_PARODY.key to
+            stringResource(R.string.animation_style_game_parody),
+        )
       val chips =
         uiState.selectedGenres.sorted().map { tag ->
           ActiveFilterChip(
@@ -368,7 +424,7 @@ fun AdultSearchScreen(
               if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
                 SexVideoGenres.GENRE_BY_KEY[tag]?.label ?: tag
               } else {
-                tag
+                animationChipLabels[tag] ?: tag
               },
             onRemove = { viewModel.removeGenre(tag) },
           )
