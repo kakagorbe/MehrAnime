@@ -116,7 +116,11 @@ fun ComicDetailsScreen(
               ),
           ) {
             Text(
-              text = stringResource(R.string.adults_vpn_message),
+              text =
+                stringResource(
+                  if (uiState.isNotFound) R.string.err_not_found
+                  else R.string.adults_vpn_message
+                ),
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onBackground,
               modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
