@@ -196,7 +196,7 @@ fun FilterTriggerGroup(
 
       if (expanded) {
         Box(modifier = Modifier.weight(1f)) {
-          AnimatedVisibility(
+          androidx.compose.animation.AnimatedVisibility(
             visible = true,
             enter = fadeIn() + expandHorizontally(),
           ) {
