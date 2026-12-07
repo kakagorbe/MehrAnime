@@ -161,12 +161,19 @@ class AdultSearchViewModel(
     // tab like the other filters (the hentai tab has no sources).
     val savedSexVideoSources =
       if (current.tab == AdultSearchTab.SEX_VIDEO) current.selectedSources else current.savedSexVideoSources
+    // 1.0.71: the COMIC tab keeps its own state in its own
+    // ViewModel — switching to it only parks the video tabs'
+    // selections; switching back restores them untouched.
     val restoredGenres =
-      if (tab == AdultSearchTab.HENTAI) savedHentaiGenres else savedSexVideoGenres
+      when (tab) {
+        AdultSearchTab.HENTAI -> savedHentaiGenres
+        AdultSearchTab.SEX_VIDEO -> savedSexVideoGenres
+        AdultSearchTab.COMIC -> emptySet()
+      }
     val restoredCountries =
-      if (tab == AdultSearchTab.HENTAI) emptySet() else savedSexVideoCountries
+      if (tab == AdultSearchTab.SEX_VIDEO) savedSexVideoCountries else emptySet()
     val restoredSources =
-      if (tab == AdultSearchTab.HENTAI) emptySet() else savedSexVideoSources
+      if (tab == AdultSearchTab.SEX_VIDEO) savedSexVideoSources else emptySet()
     _uiState.update {
       it.copy(
         tab = tab,
@@ -193,11 +200,13 @@ class AdultSearchViewModel(
     fallbackJob = null
     // Locked (password dialog still up): switch the tab visually,
     // but do not search — unlock() runs the search.
-    if (_isUnlocked.value) refresh()
+    if (_isUnlocked.value && tab != AdultSearchTab.COMIC) refresh()
   }
 
   /** (Re)load for the current query + filters + tab. */
   fun refresh() {
+    // 1.0.71: comics search lives in ComicBrowseViewModel.
+    if (_uiState.value.tab == AdultSearchTab.COMIC) return
     searchJob?.cancel()
     sexVideoPageJob?.cancel()
     fallbackJob?.cancel()
