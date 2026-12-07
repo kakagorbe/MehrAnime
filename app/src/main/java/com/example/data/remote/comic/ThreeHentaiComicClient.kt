@@ -66,6 +66,10 @@ class ThreeHentaiComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null && filters.type != ComicType.MANGA) return false
     if (filters.country != null && filters.country != ComicCountry.JAPAN) {
       return false
@@ -73,11 +77,11 @@ class ThreeHentaiComicClient(
     if (filters.status != null && filters.status != ComicStatus.COMPLETED) {
       return false
     }
-    if (filters.genre != null && filters.genre.threeHentaiSlug.isNullOrBlank()) {
+    if (filters.genres.any { it.threeHentaiSlug.isNullOrBlank() }) {
       return false
     }
     // The tag route has no popular sort; do not fake it.
-    if (filters.sort == ComicSort.POPULAR && filters.genre != null) {
+    if (filters.sort == ComicSort.POPULAR && filters.genres.isNotEmpty()) {
       return false
     }
     return true
@@ -88,7 +92,7 @@ class ThreeHentaiComicClient(
     page: Int,
   ): NetworkResult<ComicListPage> {
     return try {
-      val genreSlug = filters.genre?.threeHentaiSlug?.takeIf { it.isNotBlank() }
+      val genreSlug = filters.genres.firstOrNull()?.threeHentaiSlug?.takeIf { it.isNotBlank() }
       val url =
         if (genreSlug != null) {
           if (page <= 1) "$BASE/tags/${comicEncode(genreSlug)}"
