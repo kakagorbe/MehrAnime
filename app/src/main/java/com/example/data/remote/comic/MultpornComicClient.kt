@@ -130,9 +130,21 @@ class MultpornComicClient(
     return try {
       val sides = sidesOf(filters)
       val pages = ArrayList<ComicListPage>()
+      var firstFailure: Exception? = null
       for (side in sides) {
-        pages.add(fetchList(filters, page, side))
+        try {
+          pages.add(fetchList(filters, page, side))
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          // 1.0.81: most genre slugs exist on only ONE side
+          // (109 of 158; verified live) and the other side 404s.
+          // That used to fail the whole source; now the missing
+          // side simply contributes nothing.
+          if (firstFailure == null) firstFailure = e
+        }
       }
+      if (pages.isEmpty() && firstFailure != null) throw firstFailure
       val items = interleave(pages.map { it.items })
         .distinctBy { it.id }
       NetworkResult.Success(
