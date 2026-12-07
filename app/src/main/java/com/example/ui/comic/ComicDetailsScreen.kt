@@ -1,0 +1,460 @@
+package com.example.ui.comic
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.domain.model.ComicChapter
+import com.example.domain.model.ComicChapterProgress
+import com.example.domain.model.ComicDetails
+import com.example.ui.components.EpisodeSortButton
+import com.example.ui.components.GenreTrigger
+import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.home.components.HomeSectionHeader
+import com.example.ui.home.components.rememberPosterPlaceholderPainter
+import com.example.ui.home.components.toPersianDigitsString
+import com.example.ui.home.components.toPersianNumber
+import com.example.ui.theme.LocalMehrColors
+
+/**
+ * 1.0.71: classic comic details (Amin's chosen template) — cover,
+ * title, statistics, the small «ژانرها» trigger, synopsis, chapter
+ * list with read status, and the read/continue button. Chapters
+ * are oldest first by default with the sort capsule to reverse,
+ * the same rule as anime/hentai/sex-video episode lists.
+ */
+@Composable
+fun ComicDetailsScreen(
+  viewModel: ComicDetailsViewModel,
+  onBackClick: () -> Unit,
+  onOpenReader: (chapterId: String, page: Int) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  Column(
+    modifier = modifier.fillMaxSize().statusBarsPadding(),
+  ) {
+    Row(
+      modifier =
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      IconButton(onClick = onBackClick) {
+        Icon(
+          imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+          contentDescription = stringResource(R.string.cd_back),
+        )
+      }
+      Text(
+        text = stringResource(R.string.comics_title),
+        style = MaterialTheme.typography.titleLarge,
+        modifier = Modifier.weight(1f),
+      )
+    }
+    when {
+      uiState.isLoading && uiState.details == null -> {
+        MehrLottieLoadingBadge()
+      }
+      uiState.details == null -> {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+          Surface(
+            shape = RoundedCornerShape(100.dp),
+            color = LocalMehrColors.current.goldAccent.copy(alpha = 0.12f),
+            border =
+              BorderStroke(
+                width = 1.dp,
+                color = LocalMehrColors.current.goldAccent.copy(alpha = 0.5f),
+              ),
+          ) {
+            Text(
+              text = stringResource(R.string.adults_vpn_message),
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onBackground,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+          }
+          Button(onClick = viewModel::retry) {
+            Text(text = stringResource(R.string.action_retry))
+          }
+        }
+      }
+      else -> {
+        val details = uiState.details!!
+        var newestFirst by remember(details.summary.id) { mutableStateOf(false) }
+        val chapters =
+          if (newestFirst) details.chapters.reversed() else details.chapters
+        val continueReading = uiState.continueReading
+        val readTargetChapter =
+          continueReading?.chapterId
+            ?: details.chapters.firstOrNull()?.id
+        val readTargetPage = continueReading?.pageIndex ?: 0
+
+        LazyColumn(
+          modifier =
+            Modifier.fillMaxWidth().widthIn(max = 760.dp)
+              .navigationBarsPadding()
+              .testTag("comic_details_list"),
+          contentPadding = PaddingValues(bottom = 28.dp),
+          verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+          item(key = "comic_details_hero") {
+            ComicDetailsHero(details = details)
+          }
+          item(key = "comic_details_read") {
+            Button(
+              onClick = {
+                readTargetChapter?.let { onOpenReader(it, readTargetPage) }
+              },
+              enabled = readTargetChapter != null,
+              shape = RoundedCornerShape(100.dp),
+              modifier =
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                  .testTag("comic_read_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.AutoStories,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text =
+                  stringResource(
+                    if (continueReading != null) R.string.comic_continue_reading
+                    else R.string.comic_read
+                  ),
+                style =
+                  MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+              )
+            }
+          }
+          if (details.summary.genres.isNotEmpty()) {
+            item(key = "comic_details_genres") {
+              GenreTrigger(
+                genres = details.summary.genres,
+                stateKey = details.summary.id,
+              )
+            }
+          }
+          details.synopsis?.takeIf { it.isNotBlank() }?.let { synopsis ->
+            item(key = "comic_details_synopsis") {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = stringResource(R.string.comic_synopsis),
+                  style =
+                    MaterialTheme.typography.titleMedium.copy(
+                      fontWeight = FontWeight.Bold
+                    ),
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = synopsis,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+          item(key = "comic_details_chapters_header") {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Box(modifier = Modifier.weight(1f)) {
+                HomeSectionHeader(
+                  title = stringResource(R.string.comic_chapters),
+                  showSeeAll = false,
+                )
+              }
+              if (details.chapters.size > 1) {
+                EpisodeSortButton(
+                  newestFirst = newestFirst,
+                  onToggle = { newestFirst = !newestFirst },
+                  modifier = Modifier.padding(end = 16.dp),
+                )
+              }
+            }
+          }
+          items(
+            items = chapters,
+            key = { chapter -> "comic_chapter_${chapter.id}" },
+          ) { chapter ->
+            ComicChapterRow(
+              chapter = chapter,
+              progress = uiState.progressByChapter[chapter.id],
+              isSingleChapter = details.chapters.size == 1,
+              onClick = {
+                val page =
+                  uiState.progressByChapter[chapter.id]?.pageIndex ?: 0
+                onOpenReader(chapter.id, page)
+              },
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ComicDetailsHero(details: ComicDetails) {
+  val summary = details.summary
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    horizontalArrangement = Arrangement.spacedBy(16.dp),
+  ) {
+    Surface(
+      modifier = Modifier.width(132.dp).aspectRatio(2f / 3f),
+      shape = RoundedCornerShape(16.dp),
+      color = MaterialTheme.colorScheme.surfaceContainerLow,
+      border =
+        BorderStroke(
+          width = 1.dp,
+          color = LocalMehrColors.current.glassBorder.copy(alpha = 0.36f),
+        ),
+    ) {
+      val placeholder = rememberPosterPlaceholderPainter()
+      AsyncImage(
+        model = summary.coverUrl,
+        contentDescription = summary.title,
+        contentScale = ContentScale.Crop,
+        placeholder = placeholder,
+        error = placeholder,
+        fallback = placeholder,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+    Column(
+      modifier = Modifier.weight(1f),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(
+        text = summary.title,
+        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 4,
+        overflow = TextOverflow.Ellipsis,
+      )
+      details.alternateTitle?.let { alternate ->
+        Text(
+          text = alternate,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      ComicStatLine(
+        label = stringResource(R.string.comic_filter_type),
+        value = comicTypeLabel(summary.type),
+      )
+      ComicStatLine(
+        label = stringResource(R.string.adult_search_filter_country),
+        value = comicCountryLabel(summary.country),
+      )
+      ComicStatLine(
+        label = stringResource(R.string.comic_filter_status),
+        value = comicStatusLabel(summary.status),
+      )
+      summary.rating?.let { rating ->
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Star,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text =
+              toPersianDigitsString(
+                String.format(java.util.Locale.US, "%.1f", rating)
+              ),
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+        }
+      }
+      val countText =
+        when {
+          details.chapters.size > 1 ->
+            stringResource(
+              R.string.comic_chapters_count,
+              toPersianNumber(details.chapters.size),
+            )
+          summary.pageCount != null ->
+            stringResource(
+              R.string.comic_pages_count,
+              toPersianNumber(summary.pageCount),
+            )
+          else -> null
+        }
+      countText?.let { text ->
+        Text(
+          text = text,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      val people = (details.authors + details.artists).distinct()
+      if (people.isNotEmpty()) {
+        Text(
+          text = people.joinToString(", "),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ComicStatLine(label: String, value: String) {
+  Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Text(
+      text = "$label:",
+      style = MaterialTheme.typography.bodyMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Text(
+      text = value,
+      style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+  }
+}
+
+@Composable
+private fun ComicChapterRow(
+  chapter: ComicChapter,
+  progress: ComicChapterProgress?,
+  isSingleChapter: Boolean,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border =
+      BorderStroke(
+        width = 1.dp,
+        color = LocalMehrColors.current.glassBorder.copy(alpha = 0.3f),
+      ),
+    modifier =
+      Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+        .testTag("comic_chapter_row_${chapter.id}"),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Text(
+          text =
+            chapter.title.ifBlank {
+              if (isSingleChapter) {
+                stringResource(R.string.comic_single_chapter)
+              } else {
+                stringResource(
+                  R.string.comic_chapter_number,
+                  toPersianNumber(chapter.number.toInt()),
+                )
+              }
+            },
+          style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        when {
+          progress?.isFinished == true -> {
+            Icon(
+              imageVector = Icons.Rounded.CheckCircle,
+              contentDescription = stringResource(R.string.comic_chapter_read),
+              tint = LocalMehrColors.current.goldAccent,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+          progress != null -> {
+            Text(
+              text =
+                stringResource(
+                  R.string.comic_chapter_progress_page,
+                  toPersianNumber(progress.pageIndex + 1),
+                  toPersianNumber(progress.pageCount),
+                ),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+      if (progress != null && !progress.isFinished && progress.progressFraction > 0f) {
+        LinearProgressIndicator(
+          progress = { progress.progressFraction },
+          modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(100.dp)),
+        )
+      }
+    }
+  }
+}
