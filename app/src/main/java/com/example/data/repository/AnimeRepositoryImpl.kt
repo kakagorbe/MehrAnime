@@ -7,6 +7,7 @@ import com.example.data.local.db.dao.WatchlistDao
 import com.example.data.local.db.entity.BrokenLinkReportEntity
 import com.example.data.local.db.entity.TitleMappingEntity
 import com.example.data.remote.adult.AdultResolver
+import com.example.data.remote.adult.AnimationApiClient
 import com.example.data.remote.adult.HStreamApiClient
 import com.example.data.remote.adult.HanimeApiClient
 import com.example.data.remote.adult.HanimeWebSigner
@@ -100,6 +101,8 @@ class AnimeRepositoryImpl(
   // XVideos -> XNXX -> xHamster). Same nullable-optional pattern;
   // the cache dir backs the sex-video registry (see [adultResolver]).
   private val sexVideoApiClient: SexVideoApiClient? = null,
+  // 1.0.83: animation sources, same nullable-optional pattern.
+  private val animationApiClient: AnimationApiClient? = null,
   private val streamingCacheDir: File? = null,
 ) : AnimeRepository {
 
@@ -143,6 +146,7 @@ class AnimeRepositoryImpl(
         hentaigasm = hentaigasmApiClient,
         hentaiPlay = hentaiPlayApiClient,
         sexVideo = sexVideoResolver,
+        animation = animationApiClient,
         // 1.0.59: the hentai fallback registry persists here (same
         // cache dir as the sex-video registry).
         registryDir = streamingCacheDir,
@@ -845,6 +849,7 @@ class AnimeRepositoryImpl(
   private fun adultFeedsSummary(
     hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>,
     sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>,
+    animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>,
   ): String {
     val hanime =
       (hanimeResult as? NetworkResult.Success)?.data?.let {
@@ -855,7 +860,11 @@ class AnimeRepositoryImpl(
         "OK trending=${it.trending.size} newest=${it.newest.size} " +
           "full=${it.fullVideo.size} brazzers=${it.brazzers.size}"
       } ?: "FAIL err=${(sexVideoResult as? NetworkResult.Error)?.failure?.let { it::class.simpleName } ?: "?"}"
-    return "hanime=$hanime sexVideo=$sexVideo"
+    val animation =
+      (animationResult as? NetworkResult.Success)?.data?.let {
+        "OK n=${it.items.size}"
+      } ?: "FAIL err=${(animationResult as? NetworkResult.Error)?.failure?.let { it::class.simpleName } ?: "?"}"
+    return "hanime=$hanime sexVideo=$sexVideo animation=$animation"
   }
 
   override suspend fun getAdultFeeds(
@@ -871,20 +880,31 @@ class AnimeRepositoryImpl(
     // versa) — only a failure on BOTH sides is an error.
     val hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>
     val sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>
+    val animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
     coroutineScope {
       val hanimeDeferred = async { resolver.fetchFeeds() }
       val sexVideoDeferred = async { resolver.fetchSexVideoFeeds() }
+      val animationDeferred = async { resolver.fetchAnimationFeedPage(1) }
       hanimeResult = hanimeDeferred.await()
       sexVideoResult = sexVideoDeferred.await()
+      animationResult = animationDeferred.await()
     }
-    DiagLogger.log("FEED", "merge kind=home ${adultFeedsSummary(hanimeResult, sexVideoResult)}")
-    if (hanimeResult is NetworkResult.Error && sexVideoResult is NetworkResult.Error) {
+    DiagLogger.log(
+      "FEED",
+      "merge kind=home ${adultFeedsSummary(hanimeResult, sexVideoResult, animationResult)}",
+    )
+    if (hanimeResult is NetworkResult.Error &&
+      sexVideoResult is NetworkResult.Error &&
+      animationResult is NetworkResult.Error
+    ) {
       return NetworkResult.Error(hanimeResult.failure)
     }
     val hanimeFeeds =
       (hanimeResult as? NetworkResult.Success)?.data
     val sexVideoFeeds =
       (sexVideoResult as? NetworkResult.Success)?.data
+    val animationFeeds =
+      (animationResult as? NetworkResult.Success)?.data
     return NetworkResult.Success(
       AdultHomeFeeds(
         trending = hanimeFeeds?.trending ?: emptyList(),
@@ -897,6 +917,8 @@ class AnimeRepositoryImpl(
         // retry state for the failed side instead of hiding rows.
         hanimeFailed = hanimeResult is NetworkResult.Error,
         sexVideoFailed = sexVideoResult is NetworkResult.Error,
+        animation = animationFeeds?.items ?: emptyList(),
+        animationFailed = animationResult is NetworkResult.Error,
       ),
     )
   }
@@ -911,20 +933,31 @@ class AnimeRepositoryImpl(
     // client-side, exactly like the Hanime full feeds).
     val hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>
     val sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>
+    val animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
     coroutineScope {
       val hanimeDeferred = async { resolver.fetchFullFeeds() }
       val sexVideoDeferred = async { resolver.fetchSexVideoFeeds() }
+      val animationDeferred = async { resolver.fetchAnimationFeedPage(1) }
       hanimeResult = hanimeDeferred.await()
       sexVideoResult = sexVideoDeferred.await()
+      animationResult = animationDeferred.await()
     }
-    DiagLogger.log("FEED", "merge kind=section ${adultFeedsSummary(hanimeResult, sexVideoResult)}")
-    if (hanimeResult is NetworkResult.Error && sexVideoResult is NetworkResult.Error) {
+    DiagLogger.log(
+      "FEED",
+      "merge kind=section ${adultFeedsSummary(hanimeResult, sexVideoResult, animationResult)}",
+    )
+    if (hanimeResult is NetworkResult.Error &&
+      sexVideoResult is NetworkResult.Error &&
+      animationResult is NetworkResult.Error
+    ) {
       return NetworkResult.Error(hanimeResult.failure)
     }
     val hanimeFeeds =
       (hanimeResult as? NetworkResult.Success)?.data
     val sexVideoFeeds =
       (sexVideoResult as? NetworkResult.Success)?.data
+    val animationFeeds =
+      (animationResult as? NetworkResult.Success)?.data
     return NetworkResult.Success(
       AdultHomeFeeds(
         trending = hanimeFeeds?.trending ?: emptyList(),
@@ -936,6 +969,8 @@ class AnimeRepositoryImpl(
         // 1.0.43: same per-side failure flags as getAdultFeeds.
         hanimeFailed = hanimeResult is NetworkResult.Error,
         sexVideoFailed = sexVideoResult is NetworkResult.Error,
+        animation = animationFeeds?.items ?: emptyList(),
+        animationFailed = animationResult is NetworkResult.Error,
       ),
     )
   }
@@ -996,6 +1031,32 @@ class AnimeRepositoryImpl(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
     return resolver.fetchBrazzersFeedPage(page = page)
+  }
+
+  override suspend fun getAnimationFeedPage(
+    page: Int,
+  ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
+    val resolver = adultResolver
+      ?: return NetworkResult.Error(
+        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+      )
+    return resolver.fetchAnimationFeedPage(page = page)
+  }
+
+  override suspend fun searchAnimationCatalog(
+    query: String,
+    selectedGenres: Set<String>,
+    page: Int,
+  ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
+    val resolver = adultResolver
+      ?: return NetworkResult.Error(
+        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+      )
+    return resolver.searchAnimation(
+      query = query,
+      selectedGenres = selectedGenres,
+      page = page,
+    )
   }
 
   override suspend fun searchAdultCatalog(
