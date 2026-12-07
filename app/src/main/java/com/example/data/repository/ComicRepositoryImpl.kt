@@ -31,7 +31,8 @@ import kotlinx.coroutines.flow.map
  * without pretending two catalogues share one clock). A source
  * that fails or runs out stops contributing; the page is an error
  * only when every allowed source failed. Adding a source later is
- * one client in [clients] — this file does not change.
+ * one client in [clients] — this file does not change (1.0.72
+ * added four that way; only the genre merge learned their keys).
  */
 class ComicRepositoryImpl(
   private val clients: List<ComicSourceClient>,
@@ -89,11 +90,15 @@ class ComicRepositoryImpl(
           ?: NetworkFailure.Unknown()
       return NetworkResult.Error(failure)
     }
-    // One option per label: a genre both sides know carries both
-    // keys, so picking it searches both sources.
+    // One option per genre: a genre several sources know carries
+    // every source key, so picking it searches all of them. Labels
+    // are normalised for the merge only (e-hentai namespaces and
+    // 3hentai's "(female)"/"(male)" suffixes name the same genre
+    // the other sources list plainly); the shown label stays the
+    // first source's own wording.
     val byLabel = LinkedHashMap<String, ComicGenreOption>()
     for (option in successes.flatMap { it.data }) {
-      val key = option.label.lowercase()
+      val key = genreMergeKey(option.label)
       val existing = byLabel[key]
       byLabel[key] =
         if (existing == null) {
@@ -103,6 +108,11 @@ class ComicRepositoryImpl(
             nhentaiTagId = existing.nhentaiTagId ?: option.nhentaiTagId,
             nhentaiTagName = existing.nhentaiTagName ?: option.nhentaiTagName,
             manhwaSlug = existing.manhwaSlug ?: option.manhwaSlug,
+            ehentaiTag = existing.ehentaiTag ?: option.ehentaiTag,
+            threeHentaiSlug = existing.threeHentaiSlug ?: option.threeHentaiSlug,
+            hentaiFoxSlug = existing.hentaiFoxSlug ?: option.hentaiFoxSlug,
+            mangaDistrictSlug =
+              existing.mangaDistrictSlug ?: option.mangaDistrictSlug,
           )
         }
     }
@@ -210,6 +220,22 @@ class ComicRepositoryImpl(
 
   override suspend fun removeFromHistory(comicId: String) {
     continueReadingDao.deleteByComicId(comicId)
+  }
+
+  /**
+   * Merge key for one genre label: lowercased, e-hentai namespace
+   * prefix ("female:", "male:", "other:", …) and 3hentai's
+   * trailing "(female)"/"(male)" stripped, so the same genre from
+   * different vocabularies lands on one filter chip.
+   */
+  private fun genreMergeKey(label: String): String {
+    var key = label.trim().lowercase()
+    val colon = key.indexOf(':')
+    if (colon in 1..12) key = key.substring(colon + 1).trim()
+    for (suffix in listOf(" (female)", " (male)")) {
+      if (key.endsWith(suffix)) key = key.dropLast(suffix.length).trim()
+    }
+    return key
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
