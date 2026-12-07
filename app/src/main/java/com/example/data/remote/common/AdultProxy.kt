@@ -292,6 +292,18 @@ object AdultProxyHosts {
       "hentaifox.com",
       "hentaifoxcd.com",
       "mangadistrict.com",
+      // Comics (1.0.73) — doujins site + signed-image host
+      // (static. covered); the four nhentai-catalogue mirrors and
+      // their image CDNs (supercdn.site serves imhentai.to and
+      // nhentai.to covers/pages; i5.nhentaimg.com serves
+      // nhentai.xxx; m11.hentaiera.com is covered by its suffix).
+      "doujins.com",
+      "imhentai.to",
+      "supercdn.site",
+      "nhentai.to",
+      "nhentai.xxx",
+      "nhentaimg.com",
+      "hentaiera.com",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
