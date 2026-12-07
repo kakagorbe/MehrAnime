@@ -381,9 +381,9 @@ class EhentaiComicClient(
       val token = link.groupValues[2]
       if (!seen.add(gid)) continue
       val category =
-        comicFirstGroup(row, CATEGORY_\\)?.trim().orEmpty()
+        comicFirstGroup(row, CATEGORY_REGEX)?.trim().orEmpty()
       val western = category.equals("Western", ignoreCase = true)
-      val title = comicFirstGroup(row, TITLE_\\).orEmpty()
+      val title = comicFirstGroup(row, TITLE_REGEX).orEmpty()
       if (title.isBlank()) continue
       val cover =
         COVER_REGEX.find(row)?.let { match ->
@@ -411,7 +411,7 @@ class EhentaiComicClient(
           pageCount =
             PAGES_REGEX.find(row)?.groupValues?.getOrNull(1)?.toIntOrNull(),
           updatedAtEpochSec =
-            comicFirstGroup(row, POSTED_\\)?.let { parsePosted(it) },
+            comicFirstGroup(row, POSTED_REGEX)?.let { parsePosted(it) },
         )
       )
     }
@@ -419,12 +419,12 @@ class EhentaiComicClient(
   }
 
   private fun parseDetails(html: String, sourceKey: String): ComicDetails {
-    val englishTitle = comicFirstGroup(html, GN_\\).orEmpty()
-    val japaneseTitle = comicFirstGroup(html, GJ_\\).orEmpty()
-    val category = comicFirstGroup(html, DETAILS_CATEGORY_\\).orEmpty()
+    val englishTitle = comicFirstGroup(html, GN_REGEX).orEmpty()
+    val japaneseTitle = comicFirstGroup(html, GJ_REGEX).orEmpty()
+    val category = comicFirstGroup(html, DETAILS_CATEGORY_REGEX).orEmpty()
     val western = category.equals("Western", ignoreCase = true)
     val cover =
-      comicFirstGroup(html, DETAILS_COVER_\\)?.takeIf { it.isNotBlank() }
+      comicFirstGroup(html, DETAILS_COVER_REGEX)?.takeIf { it.isNotBlank() }
     val pageCount =
       LENGTH_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
     val favorites =
@@ -433,7 +433,7 @@ class EhentaiComicClient(
     val rating =
       RATING_REGEX.find(html)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
     val posted =
-      comicFirstGroup(html, DETAILS_POSTED_\\)?.let { parsePosted(it) }
+      comicFirstGroup(html, DETAILS_POSTED_REGEX)?.let { parsePosted(it) }
 
     val genres = ArrayList<String>()
     val authors = ArrayList<String>()
