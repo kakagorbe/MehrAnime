@@ -312,6 +312,9 @@ object AdultProxyHosts {
       "readimg.site",
       "3hentai.to",
       "3-hentai.xyz",
+      // Comics (1.0.76) — hdporncomics site + its l./im./e./
+      // image. page-image hosts, covered by the one suffix.
+      "hdporncomics.com",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
