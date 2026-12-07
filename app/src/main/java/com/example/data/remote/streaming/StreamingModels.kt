@@ -213,6 +213,15 @@ enum class StreamingSource(
     persianName = "بزرگسالان",
     baseUrl = "https://rulevid.com",
     priority = 27,
+  ),
+  // 1.0.84: rule34.tube — dedicated animation source (KVS tube,
+  // license_code hash decode proven live through the proxy).
+  // Priority 28: append-only, never renumbered. Eporner animation
+  // reuses EPORNER above, like XVideos/xHamster animation.
+  RULE34TUBE(
+    persianName = "بزرگسالان",
+    baseUrl = "https://rule34.tube",
+    priority = 28,
   );
 
   companion object {
