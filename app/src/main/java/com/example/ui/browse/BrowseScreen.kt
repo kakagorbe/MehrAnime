@@ -9,8 +9,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,12 +16,9 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,8 +32,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -87,18 +80,20 @@ import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.AnimeCountryOption
 import com.example.ui.home.AnimeGenreOption
 import com.example.ui.home.components.AnimePosterGridCard
-import com.example.ui.home.components.HomeGenreChipsRow
 import com.example.ui.home.components.PosterGridShimmerSkeleton
 import com.example.ui.home.components.diagonalGlassShimmer
 import com.example.ui.home.components.formatScorePersian
 import com.example.ui.home.components.liquidMorphPoster
-import com.example.ui.home.components.neonEdgeGlow
 import com.example.ui.home.components.rememberGyroscopeParallaxOffset
-import com.example.ui.home.components.rememberNeonPulseAlpha
 import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.SearchUiState
 import com.example.ui.search.SearchViewMode
+import com.example.ui.search.components.ActiveFilterChip
+import com.example.ui.search.components.ActiveFilterChips
+import com.example.ui.search.components.FilterSheetItem
+import com.example.ui.search.components.FilterTriggerGroup
+import com.example.ui.search.components.FilterTriggerIcon
 import com.example.ui.search.components.SearchFilterChipsRow
 import com.example.ui.theme.GlassBackground
 import com.example.ui.theme.LocalMehrColors
@@ -271,6 +266,8 @@ fun BrowseScreen(
       selectedYear = uiState.selectedYear,
       excludedGenres = uiState.excludedGenres,
       activeFilterCount = uiState.activeBrowseFilterCount,
+      activeResultCount = uiState.items.size,
+      hasMoreResults = uiState.hasNextPage,
       onToggleGenre = { viewModel.toggleGenre(it) },
       onToggleCountry = viewModel::toggleCountry,
       onSetCountryExclude = viewModel::setCountryExclude,
@@ -464,9 +461,8 @@ fun BrowseScreen(
 /** 1.0.63: max height of the panel's scrollable content — the panel
  *  sits above the results list, so it must not eat the whole screen;
  *  everything below the cap is reached by scrolling inside the panel. */
-private val BROWSE_FILTERS_PANEL_MAX_HEIGHT = 320.dp
+private val BROWSE_FILTERS_PANEL_MAX_HEIGHT = 420.dp
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BrowseFiltersPanel(
   visible: Boolean,
@@ -478,6 +474,8 @@ private fun BrowseFiltersPanel(
   selectedYear: Int?,
   excludedGenres: Set<AnimeGenreOption>,
   activeFilterCount: Int,
+  activeResultCount: Int,
+  hasMoreResults: Boolean,
   onToggleGenre: (AnimeGenreOption) -> Unit,
   onToggleCountry: (AnimeCountryOption?) -> Unit,
   onSetCountryExclude: (Boolean) -> Unit,
@@ -522,11 +520,23 @@ private fun BrowseFiltersPanel(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Text(
-            text = stringResource(R.string.search_advanced_filters),
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onSurface,
-          )
+          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = stringResource(R.string.search_advanced_filters),
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text =
+                stringResource(
+                  R.string.filter_current_results_count,
+                  toPersianNumber(activeResultCount) +
+                    (if (hasMoreResults) "+" else ""),
+                ),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
           if (activeFilterCount > 0) {
             TextButton(
               onClick = onResetFilters,
@@ -541,140 +551,203 @@ private fun BrowseFiltersPanel(
           }
         }
 
-        // 1.0.63: genre moved in from the top (Amin's call).
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = stringResource(R.string.search_filter_genre),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          HomeGenreChipsRow(
-            genres = availableGenres,
-            selectedGenres = selectedGenres,
-            onToggleGenre = onToggleGenre,
-            modifier = Modifier.testTag("browse_panel_genre_row"),
-          )
-        }
-
-        // 1.0.63: country moved in from the top (Amin's call).
-        if (availableCountries.isNotEmpty()) {
-          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-              text = stringResource(R.string.search_filter_country),
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            BrowseCountryChipsRow(
-              countries = availableCountries,
-              selectedCountries = selectedCountries,
-              countryExclude = countryExclude,
-              onToggleCountry = onToggleCountry,
-              onSetCountryExclude = onSetCountryExclude,
+        // 1.0.75: active browse filters as removable chips, like
+        // the search screens. Removal reuses the same toggles the
+        // trigger options call — no new filter logic.
+        val activeChips = buildList {
+          selectedGenres.sortedBy { it.genreName }.forEach { genre ->
+            add(
+              ActiveFilterChip(
+                key = "browse_genre_${genre.genreName}",
+                label =
+                  genre.customLabel
+                    ?: genre.labelRes?.let { stringResource(it) }.orEmpty(),
+                onRemove = { onToggleGenre(genre) },
+              )
             )
           }
-        }
-
-        // Year Filter Row
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = stringResource(R.string.search_filter_year),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            BrowseFilterPill(
-              label = stringResource(R.string.filter_all),
-              selected = selectedYear == null,
-              onClick = { onSelectYear(null) },
-              testTag = "browse_filter_year_all",
+          if (countryExclude && selectedCountries.isNotEmpty()) {
+            add(
+              ActiveFilterChip(
+                key = "browse_country_except",
+                label = stringResource(R.string.search_filter_country_except),
+                onRemove = { onSetCountryExclude(false) },
+              )
             )
-            SearchUiState.availableYears.forEach { year ->
-              BrowseFilterPill(
+          }
+          selectedCountries.sortedBy { it.name }.forEach { country ->
+            add(
+              ActiveFilterChip(
+                key = "browse_country_${country.id}",
+                label = country.name,
+                onRemove = { onToggleCountry(country) },
+              )
+            )
+          }
+          selectedYear?.let { year ->
+            add(
+              ActiveFilterChip(
+                key = "browse_year_$year",
                 label = toPersianNumber(year),
-                selected = selectedYear == year,
-                onClick = { onSelectYear(year) },
-                testTag = "browse_filter_year_$year",
+                onRemove = { onSelectYear(null) },
               )
-            }
+            )
           }
+          excludedGenres.sortedBy { it.genreName }.forEach { genre ->
+            val label =
+              genre.customLabel
+                ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+            add(
+              ActiveFilterChip(
+                key = "browse_excluded_${genre.genreName}",
+                label =
+                  stringResource(R.string.browse_filter_excluded_genres) +
+                    ": " + label,
+                onRemove = { onToggleExcludedGenre(genre) },
+              )
+            )
+          }
+        }
+        if (activeChips.isNotEmpty()) {
+          ActiveFilterChips(chips = activeChips)
         }
 
-        // 1.0.63: excluded genres as a wrapping FlowRow with a hint —
-        // it was a single horizontal LazyRow, so the options were
-        // invisible without sideways scrolling and the section read
-        // as empty. "All" (genreName == null) means no exclusions.
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = stringResource(R.string.browse_filter_excluded_genres),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          Text(
-            text = stringResource(R.string.browse_filter_excluded_genres_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth().testTag("browse_excluded_genres_row"),
-          ) {
-            availableGenres.forEach { genre ->
-              val isAll = genre.genreName == null
-              BrowseFilterPill(
-                label = genre.customLabel
-                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty(),
-                selected = if (isAll) excludedGenres.isEmpty() else genre in excludedGenres,
-                onClick = { onToggleExcludedGenre(genre) },
-                testTag = "browse_excluded_genre_${genre.genreName ?: "all"}",
+        // 1.0.75: trigger groups (Amin's approved design), same
+        // options and immediate-apply behaviour as the old rows:
+        // genre (with its All chip), country (All + mode + list),
+        // year, excluded genres (with hint).
+        FilterTriggerGroup(
+          title = stringResource(R.string.search_filter_genre),
+          icon = FilterTriggerIcon.GENRE,
+          selectedCount = selectedGenres.size,
+          stateKey = "browse_genre",
+          items =
+            availableGenres.map { genre ->
+              val label =
+                genre.customLabel
+                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+              FilterSheetItem(
+                key = genre.genreName ?: "all",
+                label = label,
+                selected =
+                  if (genre.genreName == null) selectedGenres.isEmpty()
+                  else genre in selectedGenres,
+                onToggle = { onToggleGenre(genre) },
+                searchText = "$label ${genre.genreName.orEmpty()}",
               )
-            }
-          }
+            },
+        )
+
+        if (availableCountries.isNotEmpty()) {
+          FilterTriggerGroup(
+            title = stringResource(R.string.search_filter_country),
+            icon = FilterTriggerIcon.COUNTRY,
+            selectedCount = selectedCountries.size,
+            stateKey = "browse_country",
+            items =
+              buildList {
+                add(
+                  FilterSheetItem(
+                    key = "country_all",
+                    label = stringResource(R.string.country_all),
+                    selected = selectedCountries.isEmpty(),
+                    onToggle = { onToggleCountry(null) },
+                    searchText =
+                      stringResource(R.string.country_all) + " all countries",
+                  )
+                )
+                if (selectedCountries.isNotEmpty()) {
+                  add(
+                    FilterSheetItem(
+                      key = "country_mode_include",
+                      label = stringResource(R.string.search_filter_country_only),
+                      selected = !countryExclude,
+                      onToggle = { onSetCountryExclude(false) },
+                      searchText =
+                        stringResource(R.string.search_filter_country_only) +
+                          " only include",
+                    )
+                  )
+                  add(
+                    FilterSheetItem(
+                      key = "country_mode_except",
+                      label = stringResource(R.string.search_filter_country_except),
+                      selected = countryExclude,
+                      onToggle = { onSetCountryExclude(true) },
+                      searchText =
+                        stringResource(R.string.search_filter_country_except) +
+                          " except exclude",
+                    )
+                  )
+                }
+                availableCountries.forEach { country ->
+                  add(
+                    FilterSheetItem(
+                      key = country.id.toString(),
+                      label = country.name,
+                      selected = country in selectedCountries,
+                      onToggle = { onToggleCountry(country) },
+                      searchText = "${country.name} ${country.id}",
+                    )
+                  )
+                }
+              },
+          )
         }
+
+        FilterTriggerGroup(
+          title = stringResource(R.string.search_filter_year),
+          icon = FilterTriggerIcon.YEAR,
+          selectedCount = if (selectedYear != null) 1 else 0,
+          stateKey = "browse_year",
+          items =
+            buildList {
+              add(
+                FilterSheetItem(
+                  key = "year_all",
+                  label = stringResource(R.string.filter_all),
+                  selected = selectedYear == null,
+                  onToggle = { onSelectYear(null) },
+                  searchText = stringResource(R.string.filter_all) + " all",
+                )
+              )
+              SearchUiState.availableYears.forEach { year ->
+                add(
+                  FilterSheetItem(
+                    key = "year_$year",
+                    label = toPersianNumber(year),
+                    selected = selectedYear == year,
+                    onToggle = { onSelectYear(year) },
+                    searchText = "${toPersianNumber(year)} $year",
+                  )
+                )
+              }
+            },
+        )
+
+        FilterTriggerGroup(
+          title = stringResource(R.string.browse_filter_excluded_genres),
+          icon = FilterTriggerIcon.EXCLUDED,
+          selectedCount = excludedGenres.size,
+          stateKey = "browse_excluded_genres",
+          description = stringResource(R.string.browse_filter_excluded_genres_hint),
+          items =
+            availableGenres.map { genre ->
+              val label =
+                genre.customLabel
+                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+              FilterSheetItem(
+                key = genre.genreName ?: "all",
+                label = label,
+                selected =
+                  if (genre.genreName == null) excludedGenres.isEmpty()
+                  else genre in excludedGenres,
+                onToggle = { onToggleExcludedGenre(genre) },
+                searchText = "$label ${genre.genreName.orEmpty()}",
+              )
+            },
+        )
       }
-    }
-  }
-}
-
-@Composable
-private fun BrowseFilterPill(
-  label: String,
-  selected: Boolean,
-  onClick: () -> Unit,
-  testTag: String,
-) {
-  val shape = RoundedCornerShape(100.dp)
-  Surface(
-    modifier =
-      Modifier.minimumInteractiveComponentSize()
-        .clip(shape)
-        .clickable(onClick = onClick)
-        .testTag(testTag),
-    shape = shape,
-    color =
-      if (selected) MaterialTheme.colorScheme.primary
-      else MaterialTheme.colorScheme.surfaceContainerLow,
-    border =
-      if (selected) null
-      else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-  ) {
-    Box(
-      modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-      contentAlignment = Alignment.Center,
-    ) {
-      Text(
-        text = label,
-        style =
-          MaterialTheme.typography.labelMedium.copy(
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-          ),
-        color =
-          if (selected) MaterialTheme.colorScheme.onPrimary
-          else MaterialTheme.colorScheme.onSurfaceVariant,
-      )
     }
   }
 }
@@ -787,159 +860,6 @@ private fun BrowseSortRow(
           )
         }
       }
-    }
-  }
-}
-
-/**
- * 1.0.15: country chips row — the same visual pattern as
- * [HomeGenreChipsRow] (LazyRow + Surface chips, selected chip in the
- * primary colour with the neon edge glow), typed to countries. The
- * "All" chip comes first and clears the selection. Hidden entirely
- * (by the call site) until the source list lands.
- * 1.0.32: multi-select (tap toggles) + a mode row below it once at
- * least one country is picked: "only these countries" vs "except
- * these countries".
- */
-@Composable
-private fun BrowseCountryChipsRow(
-  countries: List<AnimeCountryOption>,
-  selectedCountries: Set<AnimeCountryOption>,
-  countryExclude: Boolean,
-  onToggleCountry: (AnimeCountryOption?) -> Unit,
-  onSetCountryExclude: (Boolean) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val pulseAlpha = rememberNeonPulseAlpha(minAlpha = 0.50f, maxAlpha = 0.95f)
-  val rowState = rememberLazyListState()
-  val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = rowState)
-
-  Column(modifier = modifier.fillMaxWidth()) {
-    LazyRow(
-      state = rowState,
-      flingBehavior = snapFlingBehavior,
-      modifier = Modifier.fillMaxWidth().testTag("browse_country_chips_row"),
-      contentPadding = PaddingValues(horizontal = 16.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      // "All countries" — clears the selection (null).
-      item(key = "all") {
-        BrowseCountryChip(
-          label = stringResource(R.string.country_all),
-          selected = selectedCountries.isEmpty(),
-          pulseAlpha = pulseAlpha,
-          testTag = "country_chip_all",
-          onClick = { onToggleCountry(null) },
-        )
-      }
-      items(items = countries, key = { it.id }) { country ->
-        BrowseCountryChip(
-          label = country.name,
-          selected = country in selectedCountries,
-          pulseAlpha = pulseAlpha,
-          testTag = "country_chip_${country.id}",
-          onClick = { onToggleCountry(country) },
-        )
-      }
-    }
-    // 1.0.32: country mode — only meaningful with a selection, so it
-    // stays hidden until at least one country is picked.
-    if (selectedCountries.isNotEmpty()) {
-      LazyRow(
-        modifier =
-          Modifier.fillMaxWidth().padding(top = 8.dp).testTag("browse_country_mode_row"),
-        contentPadding = PaddingValues(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        item(key = "mode_include") {
-          BrowseCountryChip(
-            label = stringResource(R.string.search_filter_country_only),
-            selected = !countryExclude,
-            pulseAlpha = pulseAlpha,
-            testTag = "country_mode_include",
-            onClick = { onSetCountryExclude(false) },
-          )
-        }
-        item(key = "mode_except") {
-          BrowseCountryChip(
-            label = stringResource(R.string.search_filter_country_except),
-            selected = countryExclude,
-            pulseAlpha = pulseAlpha,
-            testTag = "country_mode_except",
-            onClick = { onSetCountryExclude(true) },
-          )
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun BrowseCountryChip(
-  label: String,
-  selected: Boolean,
-  pulseAlpha: Float,
-  testTag: String,
-  onClick: () -> Unit,
-) {
-  val chipShape = RoundedCornerShape(100.dp)
-  val containerColor by
-    animateColorAsState(
-      targetValue =
-        if (selected) MaterialTheme.colorScheme.primary
-        else MaterialTheme.colorScheme.surfaceContainerLow,
-      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-      label = "country_chip_bg",
-    )
-  val textColor by
-    animateColorAsState(
-      targetValue =
-        if (selected) MaterialTheme.colorScheme.onPrimary
-        else MaterialTheme.colorScheme.onSurfaceVariant,
-      animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-      label = "country_chip_text",
-    )
-  Surface(
-    modifier =
-      Modifier.minimumInteractiveComponentSize()
-        .heightIn(min = 40.dp)
-        .clip(chipShape)
-        .then(
-          if (selected) {
-            Modifier.neonEdgeGlow(
-              shape = chipShape,
-              enabled = true,
-              accentColor = MaterialTheme.colorScheme.primary,
-              pulseAlpha = pulseAlpha,
-              borderWidth = 1.dp,
-            )
-          } else {
-            Modifier
-          }
-        )
-        .clickable { onClick() }
-        .testTag(testTag),
-    shape = chipShape,
-    color = containerColor,
-    border =
-      if (selected) null
-      else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-  ) {
-    Box(
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-      contentAlignment = Alignment.Center,
-    ) {
-      Text(
-        text = label,
-        style =
-          MaterialTheme.typography.labelLarge.copy(
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-          ),
-        color = textColor,
-        maxLines = 1,
-      )
     }
   }
 }
