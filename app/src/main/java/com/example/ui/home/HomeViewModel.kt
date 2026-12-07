@@ -132,7 +132,72 @@ class HomeViewModel(
         val previous = _uiState.value
         // 1.0.10: DESIGN §2 — getSourceHomeFeeds(forceRefresh) bypasses
         // the repo's 5-min in-memory cache, like the other feed calls.
-        when (val result = animeRepository.getSourceHomeFeeds(forceRefresh = forceRefresh)) {
+        // 1.0.88: rows appear as each of the five section
+        // fetches lands; a pending section is empty, so its
+        // current row is kept until the final result lands.
+        val result =
+          animeRepository.getSourceHomeFeeds(
+            forceRefresh = forceRefresh,
+            onPartial = { partial ->
+              _uiState.update { state ->
+                val trending =
+                  partial.trending.distinctBy { it.id }
+                state.copy(
+                  isInitialLoading =
+                    state.isInitialLoading &&
+                      trending.isEmpty() &&
+                      partial.latest.isEmpty() &&
+                      partial.topRated.isEmpty() &&
+                      partial.weekly.isEmpty() &&
+                      partial.airing.isEmpty() &&
+                      partial.completed.isEmpty(),
+                  heroItems =
+                    if (trending.isNotEmpty()) {
+                      trending.take(6)
+                    } else {
+                      state.heroItems
+                    },
+                  trendingItems =
+                    if (trending.isNotEmpty()) {
+                      trending
+                    } else {
+                      state.trendingItems
+                    },
+                  latestItems =
+                    if (partial.latest.isNotEmpty()) {
+                      partial.latest.distinctBy { it.id }
+                    } else {
+                      state.latestItems
+                    },
+                  topRatedItems =
+                    if (partial.topRated.isNotEmpty()) {
+                      partial.topRated.distinctBy { it.id }
+                    } else {
+                      state.topRatedItems
+                    },
+                  weeklyReleaseItems =
+                    if (partial.weekly.isNotEmpty()) {
+                      partial.weekly.distinctBy { it.id }
+                    } else {
+                      state.weeklyReleaseItems
+                    },
+                  airingItems =
+                    if (partial.airing.isNotEmpty()) {
+                      partial.airing.distinctBy { it.id }
+                    } else {
+                      state.airingItems
+                    },
+                  completedItems =
+                    if (partial.completed.isNotEmpty()) {
+                      partial.completed.distinctBy { it.id }
+                    } else {
+                      state.completedItems
+                    },
+                )
+              }
+            },
+          )
+        when (result) {
           is NetworkResult.Success -> {
             val feeds = result.data
             val trending = feeds.trending.distinctBy { it.id }
@@ -336,7 +401,9 @@ class HomeViewModel(
     // away, no second password prompt. The probe + dialog run only
     // for the first unlock of the session.
     if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED) {
-      loadAdultsFeeds()
+      // 1.0.88: a manual refresh bypasses the animation page
+      // cache instead of repainting the same row.
+      loadAdultsFeeds(forceRefresh = true)
       return
     }
     _uiState.update {
@@ -411,7 +478,7 @@ class HomeViewModel(
     _uiState.update { it.copy(showAdultsPasswordDialog = false, adultsPasswordError = null) }
   }
 
-  private fun loadAdultsFeeds() {
+  private fun loadAdultsFeeds(forceRefresh: Boolean = false) {
     // 1.0.22: show the section spinner while the catalog loads — after
     // a correct password the dialog is already closed, and without this
     // a slow catalog fetch looked like nothing was happening. CHECKING
@@ -426,7 +493,105 @@ class HomeViewModel(
       // 1.0.71: the comics row loads in parallel with the video
       // feeds — one side failing must not hide the other.
       val comicsDeferred = async { comicRepository?.getHomeRow() }
-      val result = animeRepository.getAdultFeeds()
+      // 1.0.88: rows appear as each side lands instead of all
+      // waiting for the slowest (the animation fan-out). A
+      // pending side is empty + not failed, so its current row
+      // is kept until the final result replaces everything.
+      val result =
+        animeRepository.getAdultFeeds(
+          forceRefresh = forceRefresh,
+          onPartial = { partial ->
+            _uiState.update { s ->
+              s.copy(
+                adultsTrending =
+                  if (partial.trending.isNotEmpty() ||
+                    partial.hanimeFailed
+                  ) {
+                    partial.trending.distinctBy { anime -> anime.id }
+                  } else {
+                    s.adultsTrending
+                  },
+                adultsNewest =
+                  if (partial.newest.isNotEmpty() ||
+                    partial.hanimeFailed
+                  ) {
+                    partial.newest.distinctBy { anime -> anime.id }
+                  } else {
+                    s.adultsNewest
+                  },
+                sexVideoTrending =
+                  if (partial.sexVideoTrending.isNotEmpty() ||
+                    partial.sexVideoFailed
+                  ) {
+                    partial.sexVideoTrending
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.sexVideoTrending
+                  },
+                sexVideoNewest =
+                  if (partial.sexVideoNewest.isNotEmpty() ||
+                    partial.sexVideoFailed
+                  ) {
+                    partial.sexVideoNewest
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.sexVideoNewest
+                  },
+                sexVideoFullVideo =
+                  if (partial.sexVideoFullVideo.isNotEmpty() ||
+                    partial.sexVideoFailed
+                  ) {
+                    partial.sexVideoFullVideo
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.sexVideoFullVideo
+                  },
+                sexVideoBrazzers =
+                  if (partial.sexVideoBrazzers.isNotEmpty() ||
+                    partial.sexVideoFailed
+                  ) {
+                    partial.sexVideoBrazzers
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.sexVideoBrazzers
+                  },
+                adultsHanimeFailed =
+                  if (partial.trending.isNotEmpty() ||
+                    partial.hanimeFailed
+                  ) {
+                    partial.hanimeFailed
+                  } else {
+                    s.adultsHanimeFailed
+                  },
+                adultsSexVideoFailed =
+                  if (partial.sexVideoTrending.isNotEmpty() ||
+                    partial.sexVideoFailed
+                  ) {
+                    partial.sexVideoFailed
+                  } else {
+                    s.adultsSexVideoFailed
+                  },
+                adultsAnimation =
+                  if (partial.animation.isNotEmpty() ||
+                    partial.animationFailed
+                  ) {
+                    partial.animation.distinctBy { anime -> anime.id }
+                  } else {
+                    s.adultsAnimation
+                  },
+                adultsAnimationFailed =
+                  if (partial.animation.isNotEmpty() ||
+                    partial.animationFailed
+                  ) {
+                    partial.animationFailed
+                  } else {
+                    s.adultsAnimationFailed
+                  },
+                adultsStatus = AdultsStatus.UNLOCKED,
+              )
+            }
+          },
+        )
       val comicsResult = comicsDeferred.await()
       val comics =
         (comicsResult as? NetworkResult.Success)?.data.orEmpty()
