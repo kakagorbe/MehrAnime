@@ -1,22 +1,20 @@
 package com.example.ui.search.components
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +26,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -43,36 +42,43 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ui.home.components.toPersianNumber
 
 /**
- * 1.0.79: the shared filter sheet — one filter UI for anime,
- * hentai, sex-video, comic search and Browse, closing ONLY via
- * the «اعمال فیلتر» (Apply) button, exactly as Amin asked after
- * the old popup kept eating his selections:
+ * 1.0.80: the shared filter popup — back to the exact pre-1.0.79
+ * shell Amin asked for («می‌خوام مثل قبل باشه دقیقاً»): the anchored
+ * [DropdownMenu] popup hanging from the funnel [FilterButton],
+ * 320dp wide, 28dp corners, scrollable middle capped at 420dp,
+ * fixed header and footer. One shell for anime, hentai, sex-video
+ * and comic search plus Browse, so every filter looks and sits
+ * exactly where it did before.
  *
- * - The 1.0.35b shell was an anchored DropdownMenu. Tapping
- *   outside, pressing back to close the keyboard, or the IME
- *   resizing the popup window all dismissed it, and dismissal
- *   discarded the draft — so multi-select looked broken: pick a
- *   genre, search for the next one, close the keyboard, and the
- *   sheet (and every pick in it) was gone.
- * - Now it is a bottom-anchored sheet in a [Dialog] with
- *   back-press and outside-tap dismissal disabled. There is no
- *   X/cancel and no swipe-to-close: «پاکسازی فیلتر» (Reset)
- *   clears the draft and the sheet stays open; Apply copies the
- *   draft to the applied filters and is the only way out, so a
- *   selection can never be silently discarded.
- * - [Modifier.imePadding] keeps the footer above the keyboard
- *   and the trigger-group middle scrolls inside its cap, so the
- *   options stay visible and reachable while typing in a
- *   group's search field.
+ * Why the 1.0.79 bottom-sheet shell went half off-screen on
+ * Amin's phone: a Compose [androidx.compose.ui.window.Dialog]
+ * window is wrap-content height and platform-centered — nothing
+ * anchors it to the screen bottom. The sheet column capped at
+ * 680dp, taller than the visible viewport on his phone, so the
+ * centered window overflowed past the bottom edge and the footer
+ * buttons were barely visible. [Modifier.fillMaxSize] plus
+ * Alignment.BottomCenter only aligned inside that oversized
+ * window, not inside the screen.
+ *
+ * The 1.0.79 behaviour stays, only the shell returns:
+ * - [DropdownMenu]'s onDismissRequest is deliberately ignored, so
+ *   an outside tap, back press, or the back press that closes the
+ *   keyboard can no longer dismiss the popup or discard the
+ *   draft. There is no X/cancel: «پاکسازی فیلتر» (Reset) clears
+ *   the draft and the popup stays open; «اعمال فیلتر» (Apply)
+ *   copies the draft to the applied filters and is the only exit.
+ * - While the keyboard is open the scrollable middle shrinks
+ *   below its 420dp cap so the footer stays above the keyboard;
+ *   with the keyboard closed the geometry is exactly the old one.
  *
  * The group/chip helpers below ([FilterSheetGroup],
  * [FilterChipFlow], [ActiveFilterChips]) are unchanged and
@@ -95,27 +101,39 @@ data class FilterSheetItem(
 )
 
 /**
- * 1.0.79: max height of the sheet. The groups are collapsed
- * triggers (about 48dp each with spacing), so 680dp shows every
- * trigger of even the six-group comic sheet plus an opened
- * group's search field and chips; longer option lists scroll
- * inside the cap and the sheet shrinks above the keyboard
- * instead of being dismissed by it. [Modifier.heightIn] only
- * caps: shorter filter sets keep the sheet small.
+ * Max height of the popup's scrollable middle — the pre-1.0.79
+ * 420dp cap. The groups are collapsed triggers (about 48dp each
+ * with spacing), so 420dp keeps even the six comic triggers in
+ * view at once and still leaves room for an opened group's search
+ * field + chips; longer option lists scroll inside the cap.
+ * [Modifier.heightIn] only caps: shorter filter sets keep the
+ * popup small.
  */
-private val FILTER_SHEET_MAX_HEIGHT = 680.dp
-
-/** Corner radius of the sheet's top corners — 28dp (Material3
- * extraLarge), the same roundness the old popup used. */
-private val FILTER_SHEET_CORNER_RADIUS = 28.dp
+private val FILTER_POPUP_CONTENT_MAX_HEIGHT = 420.dp
 
 /**
- * The sheet shell. [content] is the scrollable middle (trigger
- * groups). The caller composes this only while the sheet is
- * open; the sheet itself never asks to close — [onApply] is the
- * single exit and the caller removes the sheet there. Header
- * (title), the current-result count and footer (Reset / Apply)
- * stay fixed outside the scroll area.
+ * While the keyboard is open, this much vertical room (anchor
+ * offset from the top of the screen + header + result count +
+ * footer) is reserved outside the scrollable middle, so the
+ * middle shrinks and the Reset / Apply footer stays above the
+ * keyboard instead of hiding behind it.
+ */
+private const val FILTER_POPUP_KEYBOARD_RESERVE_DP = 300
+
+/** Corner radius of the popup surface — 28dp (Material3
+ * extraLarge), the same roundness the popup always used. */
+private val FILTER_POPUP_CORNER_RADIUS = 28.dp
+
+/**
+ * The popup shell. [content] is the scrollable middle (trigger
+ * groups). The caller composes this only while the popup is
+ * open, inside the Box that anchors it to the filter button —
+ * [DropdownMenu] positions it against that anchor exactly as
+ * before 1.0.79. The popup itself never asks to close: dismiss
+ * requests are ignored and [onApply] is the single exit, where
+ * the caller removes the popup. Header (title), the
+ * current-result count and footer (Reset / Apply) stay fixed
+ * outside the scroll area.
  */
 @Composable
 fun FilterPopup(
@@ -129,86 +147,86 @@ fun FilterPopup(
   resultCountText: String? = null,
   content: @Composable ColumnScope.() -> Unit,
 ) {
-  Dialog(
-    // 1.0.79: back press (including the one that closes the
-    // keyboard) and outside taps must NOT close the sheet or
-    // discard the draft — Apply is the only exit.
+  // Read the IME inset here, in the caller's (activity) composition,
+  // so the middle can shrink while the keyboard is open and the
+  // footer stays above it. Keyboard closed = the exact old 420dp cap.
+  val density = LocalDensity.current
+  val imeBottomPx = WindowInsets.ime.getBottom(density)
+  val screenHeightDp = LocalConfiguration.current.screenHeightDp
+  val contentMaxHeight =
+    if (imeBottomPx == 0) {
+      FILTER_POPUP_CONTENT_MAX_HEIGHT
+    } else {
+      val imeHeightDp = with(density) { imeBottomPx.toDp().value }.toInt()
+      (screenHeightDp - imeHeightDp - FILTER_POPUP_KEYBOARD_RESERVE_DP)
+        .coerceIn(120, 420)
+        .dp
+    }
+  DropdownMenu(
+    expanded = true,
+    // 1.0.80: deliberately ignored — an outside tap, back press, or
+    // closing the keyboard must NOT dismiss the popup or discard
+    // the draft. Apply is the only exit.
     onDismissRequest = {},
-    properties =
-      DialogProperties(
-        dismissOnBackPress = false,
-        dismissOnClickOutside = false,
-        usePlatformDefaultWidth = false,
-        decorFitsSystemWindows = false,
-      ),
+    modifier = Modifier.width(320.dp).testTag(testTag),
+    shape = RoundedCornerShape(FILTER_POPUP_CORNER_RADIUS),
   ) {
-    Box(
-      modifier = Modifier.fillMaxSize(),
-      contentAlignment = Alignment.BottomCenter,
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .heightIn(min = 48.dp)
+          .padding(start = 20.dp, end = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
     ) {
-      Surface(
-        shape =
-          RoundedCornerShape(
-            topStart = FILTER_SHEET_CORNER_RADIUS,
-            topEnd = FILTER_SHEET_CORNER_RADIUS,
-          ),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp).testTag(testTag),
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleLarge,
+        modifier = Modifier.weight(1f),
+      )
+      // No X: Apply is the only exit (1.0.79 behaviour). The spacer
+      // keeps the header height and title position exactly as the
+      // pre-1.0.79 popup had them with its close button.
+      Spacer(modifier = Modifier.width(48.dp))
+    }
+    if (resultCountText != null) {
+      Text(
+        text = resultCountText,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 4.dp),
+      )
+    }
+    Column(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .heightIn(max = contentMaxHeight)
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp),
+    ) {
+      content()
+      Spacer(modifier = Modifier.height(8.dp))
+    }
+    HorizontalDivider()
+    Row(
+      modifier =
+        Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 12.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      OutlinedButton(
+        onClick = onReset,
+        modifier = Modifier.weight(1f),
       ) {
-        Column(
-          modifier =
-            Modifier
-              .fillMaxWidth()
-              .heightIn(max = FILTER_SHEET_MAX_HEIGHT)
-              .imePadding()
-              .navigationBarsPadding(),
-        ) {
-          Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp),
-          )
-          if (resultCountText != null) {
-            Text(
-              text = resultCountText,
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp),
-            )
-          }
-          Column(
-            modifier =
-              Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-          ) {
-            content()
-            Spacer(modifier = Modifier.height(8.dp))
-          }
-          HorizontalDivider()
-          Row(
-            modifier =
-              Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-          ) {
-            OutlinedButton(
-              onClick = onReset,
-              modifier = Modifier.weight(1f),
-            ) {
-              Text(text = stringResource(R.string.search_filter_reset))
-            }
-            Button(
-              onClick = onApply,
-              modifier = Modifier.weight(1f),
-            ) {
-              Text(text = stringResource(R.string.filter_apply))
-            }
-          }
-        }
+        Text(text = stringResource(R.string.search_filter_reset))
+      }
+      Button(
+        onClick = onApply,
+        modifier = Modifier.weight(1f),
+      ) {
+        Text(text = stringResource(R.string.filter_apply))
       }
     }
   }
