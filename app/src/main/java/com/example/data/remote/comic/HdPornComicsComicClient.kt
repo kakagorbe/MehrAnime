@@ -71,6 +71,10 @@ class HdPornComicsComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     // No working text search on the site; never fake one.
     if (filters.query.isNotBlank()) return false
     if (filters.type != null && filters.type != ComicType.COMIC) {
@@ -89,20 +93,16 @@ class HdPornComicsComicClient(
     if (filters.status != null && filters.status != ComicStatus.ONGOING) {
       return false
     }
-    if (filters.genre != null &&
-      filters.genre.hdPornComicsSlug.isNullOrBlank()
-    ) {
+    if (filters.genres.any { it.hdPornComicsSlug.isNullOrBlank() }) {
       return false
     }
-    if (filters.genre != null &&
-      comicTagBlacklisted(filters.genre.hdPornComicsSlug.orEmpty())
-    ) {
+    if (filters.genres.any { comicTagBlacklisted(it.hdPornComicsSlug.orEmpty()) }) {
       return false
     }
     // One archive route at a time: genre, popular and ongoing
     // cannot be combined on the site.
     val routes = listOf(
-      filters.genre != null,
+      filters.genres.isNotEmpty(),
       filters.sort == ComicSort.POPULAR,
       filters.status == ComicStatus.ONGOING,
     ).count { it }
@@ -136,7 +136,7 @@ class HdPornComicsComicClient(
 
   private fun listUrl(filters: ComicFilters, page: Int): String {
     val genreSlug =
-      filters.genre?.hdPornComicsSlug?.takeIf { it.isNotBlank() }
+      filters.genres.firstOrNull()?.hdPornComicsSlug?.takeIf { it.isNotBlank() }
     val archive =
       when {
         genreSlug != null -> "$BASE/tag/${comicEncode(genreSlug)}/"
