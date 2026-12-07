@@ -78,6 +78,7 @@ fun GlassSearchTopBar(
   onFilterPopupReset: () -> Unit = {},
   onFilterPopupApply: () -> Unit = {},
   filterPopupTitle: String = "",
+  filterPopupResultCountText: String? = null,
   filterPopupContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
   val mehrColors = LocalMehrColors.current
@@ -220,6 +221,7 @@ fun GlassSearchTopBar(
             onReset = onFilterPopupReset,
             onApply = onFilterPopupApply,
             testTag = "search_filter_popup",
+            resultCountText = filterPopupResultCountText,
           ) {
             filterPopupContent()
           }
