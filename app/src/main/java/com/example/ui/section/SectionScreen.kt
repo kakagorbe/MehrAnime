@@ -52,6 +52,7 @@ import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.AdultsPasswordError
 import com.example.ui.home.components.AdultsPasswordDialog
+import com.example.ui.home.components.AnimationWideCard
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.ParallaxOffset
 import com.example.ui.home.components.PosterGridShimmerSkeleton
@@ -257,6 +258,22 @@ fun SectionScreen(
             contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
           ) {
+            if (viewModel.kind == SectionKind.ANIMATION) {
+              itemsIndexed(
+                items = uiState.items,
+                key = { _, anime -> "section_animation_${anime.id}" },
+              ) { _, anime ->
+                val sharedKey = "section_poster_${anime.id}"
+                AnimationWideCard(
+                  anime = anime,
+                  sharedKey = sharedKey,
+                  sharedTransitionScope = sharedTransitionScope,
+                  animatedVisibilityScope = animatedVisibilityScope,
+                  onClick = { onOpenAnimeDetails(anime, sharedKey) },
+                  modifier = Modifier.padding(horizontal = 16.dp),
+                )
+              }
+            } else {
             val rows = uiState.items.chunked(3)
             itemsIndexed(
               items = rows,
@@ -283,6 +300,7 @@ fun SectionScreen(
                   Spacer(modifier = Modifier.weight(1f))
                 }
               }
+            }
             }
             if (uiState.isLoadingMore) {
               item(key = "section_loading_more") { MehrLottieLoadingBadge() }
