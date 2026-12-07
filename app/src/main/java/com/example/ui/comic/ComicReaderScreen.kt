@@ -70,6 +70,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -83,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicPageImage
@@ -416,6 +418,7 @@ private fun ReaderPages(
       HorizontalPager(
         state = pagerState,
         reverseLayout = settings.direction == ReaderDirection.RTL,
+        pageSpacing = settings.spacingDp.dp,
         modifier = Modifier.fillMaxSize().testTag("comic_reader_pager"),
       ) { pageIndex ->
         if (pageIndex >= content.pages.size) {
@@ -429,6 +432,7 @@ private fun ReaderPages(
           ReaderPageImage(
             page = content.pages[pageIndex],
             settings = settings,
+            pager = true,
             onTap = { offset, width ->
               val fraction = if (width > 0) offset.x / width else 0.5f
               val forwardZone =
@@ -472,27 +476,59 @@ private fun ReaderPageImage(
   page: ComicPageImage,
   settings: ReaderSettings,
   onTap: (Offset, Int) -> Unit,
+  pager: Boolean = false,
 ) {
   var scale by remember(page.index) { mutableFloatStateOf(1f) }
   var offset by remember(page.index) { mutableStateOf(Offset.Zero) }
   val placeholder = rememberPosterPlaceholderPainter()
+  val context = LocalContext.current
+  // 1.0.77: most sources do not report page dimensions, so the
+  // old fixed 2:3 box made tall webtoon strips overflow onto the
+  // next page (and hid the page spacing under the overlap). The
+  // real aspect is learned from the loaded image; until then the
+  // reported dimensions or 2:3 reserve space, and the box clips
+  // its content so a page can never paint over its neighbour.
+  var loadedAspect by remember(page.imageUrl) { mutableStateOf<Float?>(null) }
   val aspect =
-    if (page.width != null && page.height != null && page.width > 0) {
-      page.width.toFloat() / page.height.toFloat()
-    } else {
-      2f / 3f
+    loadedAspect
+      ?: if (page.width != null && page.height != null && page.width > 0) {
+        page.width.toFloat() / page.height.toFloat()
+      } else {
+        2f / 3f
+      }
+  // Bound the decode size so a very tall strip cannot allocate a
+  // screen-width bitmap thousands of pixels high; Coil keeps the
+  // aspect inside these bounds and the draw scales it back up.
+  val request =
+    remember(page.imageUrl) {
+      ImageRequest.Builder(context)
+        .data(page.imageUrl)
+        .size(1440, 8192)
+        .build()
     }
+  val onLoaded: (coil.compose.AsyncImagePainter.State.Success) -> Unit = { state ->
+    val drawable = state.result.drawable
+    if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+      loadedAspect =
+        drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight.toFloat()
+    }
+  }
   Box(
     modifier =
       Modifier.fillMaxWidth()
         .then(
-          when (settings.display) {
-            ReaderDisplay.FIT_WIDTH -> Modifier.aspectRatio(aspect)
-            ReaderDisplay.FIT_SCREEN ->
+          when {
+            // A tall strip cannot keep its true aspect inside one
+            // pager page; fit the whole page on screen instead.
+            pager -> Modifier.fillMaxHeight()
+            settings.display == ReaderDisplay.FIT_WIDTH ->
+              Modifier.aspectRatio(aspect)
+            settings.display == ReaderDisplay.FIT_SCREEN ->
               Modifier.heightIn(max = 760.dp).aspectRatio(aspect)
-            ReaderDisplay.ORIGINAL -> Modifier.aspectRatio(aspect)
+            else -> Modifier.aspectRatio(aspect)
           }
         )
+        .clipToBounds()
         .pointerInput(page.index) {
           detectTapGestures(
             onTap = { tapOffset -> onTap(tapOffset, size.width) },
@@ -509,15 +545,16 @@ private fun ReaderPageImage(
         .testTag("reader_page_${page.index}"),
     contentAlignment = Alignment.Center,
   ) {
-    if (settings.display == ReaderDisplay.ORIGINAL) {
+    if (!pager && settings.display == ReaderDisplay.ORIGINAL) {
       Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
         AsyncImage(
-          model = page.imageUrl,
+          model = request,
           contentDescription = null,
           contentScale = ContentScale.None,
           placeholder = placeholder,
           error = placeholder,
           fallback = placeholder,
+          onSuccess = onLoaded,
           modifier =
             Modifier.width(900.dp).aspectRatio(aspect)
               .graphicsLayer(
@@ -525,15 +562,16 @@ private fun ReaderPageImage(
                 scaleY = scale,
                 translationX = offset.x,
                 translationY = offset.y,
+                clip = true,
               ),
         )
       }
     } else {
       AsyncImage(
-        model = page.imageUrl,
+        model = request,
         contentDescription = null,
         contentScale =
-          if (settings.display == ReaderDisplay.FIT_SCREEN) {
+          if (pager || settings.display == ReaderDisplay.FIT_SCREEN) {
             ContentScale.Fit
           } else {
             ContentScale.FillWidth
@@ -541,6 +579,7 @@ private fun ReaderPageImage(
         placeholder = placeholder,
         error = placeholder,
         fallback = placeholder,
+        onSuccess = onLoaded,
         modifier =
           Modifier.fillMaxSize()
             .graphicsLayer(
@@ -548,6 +587,7 @@ private fun ReaderPageImage(
               scaleY = scale,
               translationX = offset.x,
               translationY = offset.y,
+              clip = true,
             ),
       )
     }
