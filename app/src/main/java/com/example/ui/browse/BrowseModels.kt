@@ -57,7 +57,17 @@ data class BrowseUiState(
   val selectedCountries: Set<AnimeCountryOption> = emptySet(),
   val countryExclude: Boolean = false,
   val availableCountries: List<AnimeCountryOption> = emptyList(),
-  val isFiltersExpanded: Boolean = false,
+  // 1.0.79: the filter sheet works on a draft, like every search
+  // section — picks apply only on «اعمال فیلتر», «پاکسازی فیلتر»
+  // clears the draft, and the sheet closes only via Apply. The
+  // old inline panel applied every tap immediately and had no
+  // Apply at all.
+  val isFilterSheetOpen: Boolean = false,
+  val draftGenres: Set<AnimeGenreOption> = emptySet(),
+  val draftCountries: Set<AnimeCountryOption> = emptySet(),
+  val draftCountryExclude: Boolean = false,
+  val draftYear: Int? = null,
+  val draftExcludedGenres: Set<AnimeGenreOption> = emptySet(),
   val viewMode: SearchViewMode = SearchViewMode.GRID,
   val isLoading: Boolean = true,
   val isLoadingMore: Boolean = false,
@@ -66,10 +76,14 @@ data class BrowseUiState(
   val hasNextPage: Boolean = false,
   val errorMessage: String? = null,
 ) {
-  // Badge count for the filter toggle: the panel filters only. Genres are
-  // not counted — they are always visible as chips above the list.
+  // Badge count for the filter button: every applied sheet
+  // filter. (The old count skipped genres/countries from when
+  // they were always-visible chips; they live in the sheet since
+  // 1.0.63, so the badge undercounted.)
   val activeBrowseFilterCount: Int
     get() =
-      (if (selectedYear != null) 1 else 0) +
+      selectedGenres.size +
+        selectedCountries.size +
+        (if (selectedYear != null) 1 else 0) +
         excludedGenres.size
 }
