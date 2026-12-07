@@ -274,7 +274,7 @@ private fun ComicFilterPopup(
     FilterSheetGroup(title = stringResource(R.string.comic_filter_type)) {
       FilterChipFlow(
         items =
-          listOf(ComicType.MANGA, ComicType.MANHWA).map { type ->
+          listOf(ComicType.MANGA, ComicType.MANHWA, ComicType.COMIC).map { type ->
             FilterSheetItem(
               key = type.name,
               label = comicTypeLabel(type),
@@ -337,20 +337,21 @@ private fun ComicFilterPopup(
     FilterSheetGroup(title = stringResource(R.string.adult_search_filter_country)) {
       FilterChipFlow(
         items =
-          listOf(ComicCountry.JAPAN, ComicCountry.KOREA).map { country ->
-            FilterSheetItem(
-              key = country.name,
-              label = comicCountryLabel(country),
-              selected = draft.country == country,
-              onToggle = {
-                onDraftChange(
-                  draft.copy(
-                    country = if (draft.country == country) null else country
+          listOf(ComicCountry.JAPAN, ComicCountry.KOREA, ComicCountry.WESTERN)
+            .map { country ->
+              FilterSheetItem(
+                key = country.name,
+                label = comicCountryLabel(country),
+                selected = draft.country == country,
+                onToggle = {
+                  onDraftChange(
+                    draft.copy(
+                      country = if (draft.country == country) null else country
+                    )
                   )
-                )
-              },
-            )
-          },
+                },
+              )
+            },
       )
     }
     FilterSheetGroup(title = stringResource(R.string.comic_filter_status)) {
