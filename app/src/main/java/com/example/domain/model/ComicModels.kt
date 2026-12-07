@@ -107,11 +107,14 @@ data class ComicGenreOption(
   val hdPornComicsSlug: String? = null,
 )
 
-/** The full comics search filter set. Null = no restriction. */
+/** The full comics search filter set. Null/empty = no restriction. */
 data class ComicFilters(
   val query: String = "",
   val type: ComicType? = null,
-  val genre: ComicGenreOption? = null,
+  // 1.0.79: genres are a real multi-select set (AND), like every
+  // other search section — the single nullable genre made picking
+  // a second genre silently replace the first.
+  val genres: Set<ComicGenreOption> = emptySet(),
   val country: ComicCountry? = null,
   val status: ComicStatus? = null,
   val language: ComicLanguage? = null,
@@ -120,7 +123,8 @@ data class ComicFilters(
   /** How many filters are active — the badge on the filter button. */
   val activeCount: Int
     get() =
-      listOf(type, genre, country, status, language).count { it != null } +
+      genres.size +
+        listOf(type, country, status, language).count { it != null } +
         if (sort != ComicSort.NEWEST) 1 else 0
 }
 
