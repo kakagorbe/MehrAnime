@@ -304,6 +304,14 @@ object AdultProxyHosts {
       "nhentai.xxx",
       "nhentaimg.com",
       "hentaiera.com",
+      // Comics (1.0.74) — multporn site/images, hentairead site
+      // + readimg page CDN, and the 3hentai.to mirror + its
+      // image host.
+      "multporn.net",
+      "hentairead.moe",
+      "readimg.site",
+      "3hentai.to",
+      "3-hentai.xyz",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
