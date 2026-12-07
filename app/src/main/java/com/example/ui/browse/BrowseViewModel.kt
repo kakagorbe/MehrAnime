@@ -79,6 +79,9 @@ class BrowseViewModel(
                 availableGenres = options,
                 selectedGenres = keptGenres,
                 excludedGenres = keptExcluded,
+                // 1.0.79: prune the sheet draft the same way.
+                draftGenres = state.draftGenres.filter { it.genreName == null || it.genreName in fetchedSet }.toSet(),
+                draftExcludedGenres = state.draftExcludedGenres.filter { it.genreName == null || it.genreName in fetchedSet }.toSet(),
               )
             }
             if (pruned) loadFirstPage(forceRefresh = false)
@@ -235,8 +238,111 @@ class BrowseViewModel(
     loadFirstPage(forceRefresh = forceRefresh)
   }
 
-  fun toggleFiltersExpanded() {
-    _uiState.update { it.copy(isFiltersExpanded = !it.isFiltersExpanded) }
+  /**
+   * 1.0.79: open the filter sheet, seeding the draft from the
+   * applied filters. The sheet closes only via
+   * [applyFilterSheet]; picks are draft until then.
+   */
+  fun openFilterSheet() {
+    _uiState.update {
+      it.copy(
+        isFilterSheetOpen = true,
+        draftGenres = it.selectedGenres,
+        draftCountries = it.selectedCountries,
+        draftCountryExclude = it.countryExclude,
+        draftYear = it.selectedYear,
+        draftExcludedGenres = it.excludedGenres,
+      )
+    }
+  }
+
+  /** Draft genre toggle — same set semantics as [toggleGenre],
+   * no reload until Apply. */
+  fun toggleDraftGenre(genre: AnimeGenreOption) {
+    _uiState.update { state ->
+      val current = state.draftGenres
+      val newGenres =
+        if (genre.genreName == null) emptySet()
+        else if (genre in current) current - genre
+        else current + genre
+      state.copy(
+        draftGenres = newGenres,
+        draftExcludedGenres =
+          if (genre.genreName != null && genre !in current) {
+            state.draftExcludedGenres - genre
+          } else {
+            state.draftExcludedGenres
+          },
+      )
+    }
+  }
+
+  /** Draft country toggle — "All" (null) clears the set. */
+  fun toggleDraftCountry(country: AnimeCountryOption?) {
+    _uiState.update { state ->
+      val current = state.draftCountries
+      state.copy(
+        draftCountries =
+          if (country == null) emptySet()
+          else if (country in current) current - country
+          else current + country
+      )
+    }
+  }
+
+  fun setDraftCountryExclude(exclude: Boolean) {
+    _uiState.update { it.copy(draftCountryExclude = exclude) }
+  }
+
+  fun selectDraftYear(year: Int?) {
+    _uiState.update { it.copy(draftYear = year) }
+  }
+
+  /** Draft excluded-genre toggle — excluding drops the genre
+   * from the draft included set, and vice versa. */
+  fun toggleDraftExcludedGenre(genre: AnimeGenreOption) {
+    _uiState.update { state ->
+      if (genre.genreName == null) {
+        state.copy(draftExcludedGenres = emptySet())
+      } else {
+        val current = state.draftExcludedGenres
+        val newExcluded =
+          if (genre in current) current - genre else current + genre
+        state.copy(
+          draftExcludedGenres = newExcluded,
+          draftGenres = state.draftGenres - genre,
+        )
+      }
+    }
+  }
+
+  /** «پاکسازی فیلتر» — clear the whole draft; sheet stays open. */
+  fun resetFilterSheet() {
+    _uiState.update {
+      it.copy(
+        draftGenres = emptySet(),
+        draftCountries = emptySet(),
+        draftCountryExclude = false,
+        draftYear = null,
+        draftExcludedGenres = emptySet(),
+      )
+    }
+  }
+
+  /** «اعمال فیلتر» — commit the draft, close, reload page 1.
+   * The only way the sheet closes. */
+  fun applyFilterSheet() {
+    _uiState.update {
+      it.copy(
+        isFilterSheetOpen = false,
+        selectedGenres = it.draftGenres,
+        selectedCountries = it.draftCountries,
+        countryExclude = it.draftCountryExclude,
+        selectedYear = it.draftYear,
+        excludedGenres = it.draftExcludedGenres,
+      )
+    }
+    loadFirstPage(forceRefresh = false)
   }
 
   /**
