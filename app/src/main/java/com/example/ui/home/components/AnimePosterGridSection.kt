@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -70,6 +69,7 @@ import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.LocalMehrThemeStyle
 import com.example.ui.theme.isMangaTheme
 import com.example.ui.theme.isNeonTheme
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.neonBadgeGlow
 
 /**
@@ -185,7 +185,7 @@ fun LazyListScope.animePosterCarouselSection(
   val displayed = items.take(maxItems)
 
   item(key = "${sectionKey}_carousel") {
-    val rowState = rememberLazyListState()
+    val rowState = rememberStableLazyListState("home_row_${sectionKey}_scroll")
     val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = rowState)
 
     Column(
