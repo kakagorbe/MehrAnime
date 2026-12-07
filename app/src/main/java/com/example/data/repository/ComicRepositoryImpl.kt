@@ -17,10 +17,17 @@ import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicListPage
 import com.example.domain.model.ComicSummary
 import com.example.domain.repository.ComicRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 1.0.71: merged comics catalogue + local reading progress.
@@ -40,6 +47,114 @@ class ComicRepositoryImpl(
   private val chapterProgressDao: ComicChapterProgressDao,
 ) : ComicRepository {
 
+  // 1.0.88: speed. Fifteen sources answered in parallel but
+  // with no per-source cap (a hung source held the page up to
+  // the 60 s call timeout), no cache (home row, see-all page 1
+  // and every load-more re-ran the whole fan-out), and the
+  // genre vocabulary refetched on every new ViewModel. Pages
+  // are now capped, stragglers cut once enough sources
+  // answered, merged pages cached briefly, the next page
+  // prefetched, and the vocabulary cached for the process.
+  // Merge, interleave and blacklist behaviour are unchanged —
+  // a cut source reads exactly like a failed one did.
+  private val pageCacheLock = Any()
+  private val pageCache =
+    LinkedHashMap<String, Pair<Long, ComicListPage>>()
+  private val prefetchScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val prefetching = HashSet<String>()
+  private var genreOptionsCache: List<ComicGenreOption>? = null
+
+  private fun pageCacheKey(filters: ComicFilters, page: Int): String =
+    filters.query.trim().lowercase() + "|" +
+      (filters.type?.name ?: "") + "|" +
+      filters.genres.map { it.label }.sorted().joinToString(",") + "|" +
+      (filters.country?.name ?: "") + "|" +
+      (filters.status?.name ?: "") + "|" +
+      (filters.language?.name ?: "") + "|" +
+      filters.sort.name + "|" + page
+
+  private fun cachedPage(key: String): ComicListPage? =
+    synchronized(pageCacheLock) {
+      val entry = pageCache[key] ?: return@synchronized null
+      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+        pageCache.remove(key)
+        null
+      } else {
+        entry.second
+      }
+    }
+
+  private fun storePage(key: String, page: ComicListPage) {
+    if (page.items.isEmpty()) return
+    synchronized(pageCacheLock) {
+      pageCache[key] = System.currentTimeMillis() to page
+      while (pageCache.size > MAX_CACHED_PAGES) {
+        pageCache.remove(pageCache.keys.first())
+      }
+    }
+  }
+
+  private fun prefetchNextPage(filters: ComicFilters, page: Int) {
+    val key = pageCacheKey(filters, page + 1)
+    if (cachedPage(key) != null) return
+    val started = synchronized(pageCacheLock) { prefetching.add(key) }
+    if (!started) return
+    prefetchScope.launch {
+      try {
+        delay(PREFETCH_DELAY_MS)
+        searchInternal(filters, page + 1, prefetchNext = false)
+      } catch (_: Exception) {
+        // Best effort only; the real load-more refetches.
+      } finally {
+        synchronized(pageCacheLock) { prefetching.remove(key) }
+      }
+    }
+  }
+
+  /** One source call with a cap; a timeout reads as its failure. */
+  private suspend fun cappedComicPage(
+    timeoutMs: Long,
+    block: suspend () -> NetworkResult<ComicListPage>,
+  ): NetworkResult<ComicListPage> =
+    withTimeoutOrNull(timeoutMs) { block() }
+      ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
+
+  /**
+   * Await the source jobs without letting stragglers hold the
+   * page: past the soft deadline, enough answered sources with
+   * enough items cut the rest (they read as failed, as a
+   * timeout did). Order is preserved for the interleave.
+   */
+  private suspend fun awaitComicJobs(
+    jobs: List<Deferred<NetworkResult<ComicListPage>>>,
+  ): List<NetworkResult<ComicListPage>> {
+    val startedAtMs = System.currentTimeMillis()
+    val minDone = (jobs.size * 2 + 2) / 3
+    while (true) {
+      val ready = jobs.filter { it.isCompleted }
+      if (ready.size == jobs.size) break
+      val elapsedMs = System.currentTimeMillis() - startedAtMs
+      if (elapsedMs >= HARD_DEADLINE_MS) break
+      if (elapsedMs >= SOFT_DEADLINE_MS && ready.size >= minDone) {
+        val readyItems =
+          ready.sumOf { job ->
+            (job.await() as? NetworkResult.Success)?.data?.items?.size ?: 0
+          }
+        if (readyItems >= MIN_ITEMS_SOFT_DEADLINE) break
+      }
+      delay(DEADLINE_POLL_MS)
+    }
+    jobs.forEach { if (!it.isCompleted) it.cancel() }
+    return jobs.map { job ->
+      if (job.isCompleted && !job.isCancelled) {
+        job.await()
+      } else {
+        NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      }
+    }
+  }
+
   override suspend fun getHomeRow(limit: Int): NetworkResult<List<ComicSummary>> =
     when (val result = search(ComicFilters(), page = 1)) {
       is NetworkResult.Success -> NetworkResult.Success(result.data.items.take(limit))
@@ -49,7 +164,21 @@ class ComicRepositoryImpl(
   override suspend fun search(
     filters: ComicFilters,
     page: Int,
+  ): NetworkResult<ComicListPage> =
+    searchInternal(filters, page, prefetchNext = true)
+
+  private suspend fun searchInternal(
+    filters: ComicFilters,
+    page: Int,
+    prefetchNext: Boolean,
   ): NetworkResult<ComicListPage> {
+    val cacheKey = pageCacheKey(filters, page)
+    cachedPage(cacheKey)?.let { cached ->
+      if (prefetchNext && cached.hasMore) {
+        prefetchNextPage(filters, page)
+      }
+      return NetworkResult.Success(cached)
+    }
     val active = clients.filter { it.supports(filters) }
     // 1.0.81: multi-genre coverage. Only four sources AND genres
     // natively; the other eleven serve one genre archive at a
@@ -80,12 +209,22 @@ class ComicRepositoryImpl(
     val results =
       coroutineScope {
         val nativeJobs =
-          active.map { client -> async { client.search(filters, page) } }
+          active.map { client ->
+            async {
+              cappedComicPage(SOURCE_TIMEOUT_MS) {
+                client.search(filters, page)
+              }
+            }
+          }
         val archiveJobs =
           archiveClients.map { client ->
-            async { archiveIntersection(client, filters, page) }
+            async {
+              cappedComicPage(ARCHIVE_TIMEOUT_MS) {
+                archiveIntersection(client, filters, page)
+              }
+            }
           }
-        (nativeJobs + archiveJobs).map { it.await() }
+        awaitComicJobs(nativeJobs + archiveJobs)
       }
     val successes = results.filterIsInstance<NetworkResult.Success<ComicListPage>>()
     if (successes.isEmpty()) {
@@ -106,12 +245,16 @@ class ComicRepositoryImpl(
         val key = titleDedupeKey(item.title)
         if (key.isBlank()) item.id else "title:$key"
       }
-    return NetworkResult.Success(
+    val resultPage =
       ComicListPage(
         items = merged,
         hasMore = successes.any { it.data.hasMore },
       )
-    )
+    storePage(cacheKey, resultPage)
+    if (prefetchNext && resultPage.hasMore) {
+      prefetchNextPage(filters, page)
+    }
+    return NetworkResult.Success(resultPage)
   }
 
   /**
@@ -144,10 +287,12 @@ class ComicRepositoryImpl(
           genres
             .map { genre ->
               async {
-                client.search(
-                  filters.copy(genres = setOf(genre)),
-                  startPage + round,
-                )
+                cappedComicPage(SOURCE_TIMEOUT_MS) {
+                  client.search(
+                    filters.copy(genres = setOf(genre)),
+                    startPage + round,
+                  )
+                }
               }
             }
             .map { it.await() }
@@ -184,9 +329,19 @@ class ComicRepositoryImpl(
   }
 
   override suspend fun getGenreOptions(): NetworkResult<List<ComicGenreOption>> {
+    // 1.0.88: the merged vocabulary is process-cached after the
+    // first success; each source is capped so one hung client
+    // cannot hold the filter sheet (completeness still wins
+    // over the straggler cut here — no cut, only the cap).
+    genreOptionsCache?.let { return NetworkResult.Success(it) }
     val results =
       coroutineScope {
-        clients.map { client -> async { client.genreOptions() } }
+        clients.map { client ->
+          async {
+            withTimeoutOrNull(SOURCE_TIMEOUT_MS) { client.genreOptions() }
+              ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
+          }
+        }
           .map { it.await() }
       }
     val successes =
@@ -252,7 +407,9 @@ class ComicRepositoryImpl(
         hentaiReadSlug = option.hentaiReadSlug ?: slug,
       )
     }
-    return NetworkResult.Success(completed.sortedBy { it.label.lowercase() })
+    val sorted = completed.sortedBy { it.label.lowercase() }
+    genreOptionsCache = sorted
+    return NetworkResult.Success(sorted)
   }
 
   override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
@@ -405,6 +562,16 @@ class ComicRepositoryImpl(
     // items are in hand.
     const val ARCHIVE_WINDOW_PAGES = 4
     const val ARCHIVE_INTERSECTION_TARGET = 12
+    // 1.0.88: caps, straggler cut, page cache (see class head).
+    const val SOURCE_TIMEOUT_MS = 20_000L
+    const val ARCHIVE_TIMEOUT_MS = 40_000L
+    const val SOFT_DEADLINE_MS = 9_000L
+    const val HARD_DEADLINE_MS = 40_000L
+    const val MIN_ITEMS_SOFT_DEADLINE = 60
+    const val DEADLINE_POLL_MS = 100L
+    const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    const val MAX_CACHED_PAGES = 24
+    const val PREFETCH_DELAY_MS = 1_500L
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
