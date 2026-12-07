@@ -51,8 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.R
-import com.example.data.remote.adult.AnimationGenres
-import com.example.data.remote.adult.AnimationStyle
+import com.example.data.remote.adult.AnimationVocabularyGroup
+import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.SexVideoGenres
 import com.example.data.remote.adult.SexVideoSource
 import com.example.domain.model.Anime
@@ -63,6 +63,7 @@ import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.AdultsPasswordError
 import com.example.ui.home.components.AdultsPasswordDialog
+import com.example.ui.home.components.AnimationWideCard
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.ParallaxOffset
 import com.example.ui.home.components.PosterGridShimmerSkeleton
@@ -263,6 +264,9 @@ fun AdultSearchScreen(
           // tags with counts on hentai, the fixed proven sex-video
           // vocabulary on sex-video — and each tab's draft/applied
           // selections stay separate in the ViewModel as before.
+          if (uiState.tab == AdultSearchTab.ANIMATION) {
+            AnimationFilterGroups(uiState = uiState, viewModel = viewModel)
+          } else {
           FilterTriggerGroup(
             title = stringResource(R.string.search_filter_genre),
             icon = FilterTriggerIcon.GENRE,
@@ -285,59 +289,19 @@ fun AdultSearchScreen(
                   )
                 }
               } else {
-                val animationTitle = stringResource(R.string.animation_title)
-                val animationStyleLabels =
-                  mapOf(
-                    AnimationStyle.THREE_D to
-                      stringResource(R.string.animation_style_3d),
-                    AnimationStyle.MMD to
-                      stringResource(R.string.animation_style_mmd),
-                    AnimationStyle.TWO_D to
-                      stringResource(R.string.animation_style_2d),
-                    AnimationStyle.SFM to
-                      stringResource(R.string.animation_style_sfm),
-                    AnimationStyle.BLENDER to
-                      stringResource(R.string.animation_style_blender),
-                    AnimationStyle.GAME_PARODY to
-                      stringResource(R.string.animation_style_game_parody),
+                uiState.genreCounts.map { genre ->
+                  FilterSheetItem(
+                    key = genre.tag,
+                    label = genre.tag,
+                    count = genre.count,
+                    selected = genre.tag in uiState.draftGenres,
+                    onToggle = { viewModel.toggleDraftGenre(genre.tag) },
+                    searchText = genre.tag,
                   )
-                val animationItems =
-                  listOf(
-                    FilterSheetItem(
-                      key = AnimationGenres.ANIMATION,
-                      label = animationTitle,
-                      count = null,
-                      selected = AnimationGenres.ANIMATION in uiState.draftGenres,
-                      onToggle = {
-                        viewModel.toggleDraftGenre(AnimationGenres.ANIMATION)
-                      },
-                      searchText = "animation انیمیشن",
-                    ),
-                  ) +
-                    AnimationStyle.entries.map { style ->
-                      val label = animationStyleLabels.getValue(style)
-                      FilterSheetItem(
-                        key = style.key,
-                        label = label,
-                        count = null,
-                        selected = style.key in uiState.draftGenres,
-                        onToggle = { viewModel.toggleDraftGenre(style.key) },
-                        searchText = "$label ${style.key}",
-                      )
-                    }
-                animationItems +
-                  uiState.genreCounts.map { genre ->
-                    FilterSheetItem(
-                      key = genre.tag,
-                      label = genre.tag,
-                      count = genre.count,
-                      selected = genre.tag in uiState.draftGenres,
-                      onToggle = { viewModel.toggleDraftGenre(genre.tag) },
-                      searchText = genre.tag,
-                    )
-                  }
+                }
               },
           )
+          }
           // 1.0.35: the country group exists ONLY on the sex-video tab —
           // hentai carries no country data, so it is hidden there rather
           // than faked. The 18 countries are the proven nationality
@@ -403,28 +367,17 @@ fun AdultSearchScreen(
     }
 
     if (uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty() || uiState.isSourceFilterActive) {
-      val animationChipLabels =
-        mapOf(
-          AnimationGenres.ANIMATION to stringResource(R.string.animation_title),
-          AnimationStyle.THREE_D.key to
-            stringResource(R.string.animation_style_3d),
-          AnimationStyle.MMD.key to stringResource(R.string.animation_style_mmd),
-          AnimationStyle.TWO_D.key to stringResource(R.string.animation_style_2d),
-          AnimationStyle.SFM.key to stringResource(R.string.animation_style_sfm),
-          AnimationStyle.BLENDER.key to
-            stringResource(R.string.animation_style_blender),
-          AnimationStyle.GAME_PARODY.key to
-            stringResource(R.string.animation_style_game_parody),
-        )
       val chips =
         uiState.selectedGenres.sorted().map { tag ->
           ActiveFilterChip(
             key = "genre_$tag",
             label =
-              if (uiState.tab == AdultSearchTab.SEX_VIDEO) {
-                SexVideoGenres.GENRE_BY_KEY[tag]?.label ?: tag
-              } else {
-                animationChipLabels[tag] ?: tag
+              when (uiState.tab) {
+                AdultSearchTab.SEX_VIDEO ->
+                  SexVideoGenres.GENRE_BY_KEY[tag]?.label ?: tag
+                AdultSearchTab.ANIMATION ->
+                  uiState.selectedAnimationOptions[tag]?.label ?: tag
+                else -> tag
               },
             onRemove = { viewModel.removeGenre(tag) },
           )
@@ -570,6 +523,22 @@ fun AdultSearchScreen(
             if (uiState.isLoading) {
               item(key = "adult_search_loading") { MehrLottieLoadingBadge() }
             }
+            if (uiState.tab == AdultSearchTab.ANIMATION) {
+              itemsIndexed(
+                items = uiState.results,
+                key = { _, anime -> "adult_animation_${anime.id}" },
+              ) { _, anime ->
+                val sharedKey = "adult_search_poster_${anime.id}"
+                AnimationWideCard(
+                  anime = anime,
+                  sharedKey = sharedKey,
+                  sharedTransitionScope = sharedTransitionScope,
+                  animatedVisibilityScope = animatedVisibilityScope,
+                  onClick = { onOpenAnimeDetails(anime, sharedKey) },
+                  modifier = Modifier.padding(horizontal = 16.dp),
+                )
+              }
+            } else {
             val rows = uiState.results.chunked(3)
             itemsIndexed(
               items = rows,
@@ -597,12 +566,103 @@ fun AdultSearchScreen(
                 }
               }
             }
+            }
           }
         }
       }
     }
   }
 
+}
+
+private fun animationOptionItem(
+  option: AnimationVocabularyOption,
+  selected: Boolean,
+  onToggle: () -> Unit,
+): FilterSheetItem =
+  FilterSheetItem(
+    key = option.key,
+    label = option.label,
+    count =
+      option.count.takeIf { it > 0L }
+        ?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
+    selected = selected,
+    onToggle = onToggle,
+    searchText = option.searchText,
+  )
+
+@Composable
+private fun AnimationFilterGroups(
+  uiState: AdultSearchUiState,
+  viewModel: AdultSearchViewModel,
+) {
+  val groups =
+    listOf(
+      Triple(
+        AnimationVocabularyGroup.STYLE,
+        R.string.animation_filter_style,
+        "animation_style",
+      ),
+      Triple(
+        AnimationVocabularyGroup.CONTENT,
+        R.string.animation_filter_content,
+        "animation_content",
+      ),
+      Triple(
+        AnimationVocabularyGroup.THEME,
+        R.string.animation_filter_theme,
+        "animation_theme",
+      ),
+    )
+  for ((group, titleRes, stateKey) in groups) {
+    val options =
+      uiState.animationPopularOptions.filter { it.group == group }
+    FilterTriggerGroup(
+      title = stringResource(titleRes),
+      icon = FilterTriggerIcon.GENRE,
+      selectedCount =
+        uiState.draftAnimationOptions.values.count { it.group == group },
+      stateKey = stateKey,
+      searchHint =
+        stringResource(R.string.animation_vocabulary_search_hint),
+      emptyText = stringResource(R.string.animation_vocabulary_empty),
+      items =
+        options.map { option ->
+          animationOptionItem(
+            option = option,
+            selected = option.key in uiState.draftGenres,
+            onToggle = { viewModel.toggleDraftAnimationOption(option) },
+          )
+        },
+    )
+  }
+  val suggestionKeys =
+    uiState.animationVocabularySuggestions.map { it.key }.toSet()
+  val pinned =
+    uiState.draftAnimationOptions.values
+      .filter { it.key !in suggestionKeys }
+  val allOptions = pinned + uiState.animationVocabularySuggestions
+  FilterTriggerGroup(
+    title = stringResource(R.string.animation_filter_all_tags),
+    icon = FilterTriggerIcon.GENRE,
+    selectedCount = uiState.draftGenres.size,
+    stateKey = "animation_all_tags",
+    searchHint = stringResource(R.string.animation_vocabulary_search_hint),
+    emptyText = stringResource(R.string.animation_vocabulary_empty),
+    externalQuery = uiState.animationVocabularyQuery,
+    onExternalQueryChange = viewModel::setAnimationVocabularyQuery,
+    maxVisibleItems = 80,
+    isLoading = uiState.isAnimationVocabularyLoading,
+    loadingText = stringResource(R.string.animation_vocabulary_loading),
+    items =
+      allOptions.map { option ->
+        animationOptionItem(
+          option = option,
+          selected = option.key in uiState.draftGenres,
+          onToggle = { viewModel.toggleDraftAnimationOption(option) },
+        )
+      },
+  )
 }
 
 /**
@@ -618,7 +678,7 @@ private fun AdultSearchTabSwitch(
 ) {
   Row(
     modifier = modifier,
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     for (tab in AdultSearchTab.entries) {
       val isSelected = tab == selected
@@ -653,13 +713,14 @@ private fun AdultSearchTabSwitch(
                 AdultSearchTab.HENTAI -> R.string.adult_search_tab_hentai
                 AdultSearchTab.SEX_VIDEO -> R.string.adult_search_tab_sex_video
                 AdultSearchTab.COMIC -> R.string.comics_title
+                AdultSearchTab.ANIMATION -> R.string.animation_title
               },
             ),
           style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
           color = textColor,
           textAlign = TextAlign.Center,
           maxLines = 1,
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+          modifier = Modifier.padding(horizontal = 4.dp, vertical = 9.dp),
         )
       }
     }
