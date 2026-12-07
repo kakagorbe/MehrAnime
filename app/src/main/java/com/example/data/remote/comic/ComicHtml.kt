@@ -1,6 +1,7 @@
 package com.example.data.remote.comic
 
 import com.example.data.remote.adult.CHROME_USER_AGENT
+import com.example.data.remote.common.AdultContentBlacklist
 import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.fetchTextCancellable
@@ -146,14 +147,9 @@ internal fun comicFirstGroup(html: String, regex: Regex): String? =
  * "grape" never match "child"/"rape".
  */
 internal val COMIC_TAG_BLACKLIST: Set<String> =
-  setOf(
-    "losok",
-  )
-
-private val COMIC_TAG_BLACKLIST_STEMS: Set<String> =
-  setOf(
-    "losok",
-  )
+  AdultContentBlacklist.exactPhrases
+    .map { it.replace(' ', '_') }
+    .toSet()
 
 /**
  * Normalised blacklist test for one source tag/slug/label.
@@ -164,38 +160,5 @@ private val COMIC_TAG_BLACKLIST_STEMS: Set<String> =
  * to one) are tested too. Whole-token stems keep
  * "childhood_friend" and "grape" safe under every form.
  */
-internal fun comicTagBlacklisted(tag: String): Boolean {
-  val normalized =
-    tag.trim().lowercase()
-      .replace('-', '_')
-      .replace(' ', '_')
-  if (normalized.isBlank()) return false
-  val candidates =
-    setOf(
-      normalized,
-      collapseLetterRuns(normalized, minRun = 3),
-      collapseLetterRuns(normalized, minRun = 2),
-    )
-  return candidates.any { candidate ->
-    candidate in COMIC_TAG_BLACKLIST ||
-      candidate.split('_').any { it in COMIC_TAG_BLACKLIST_STEMS }
-  }
-}
-
-/** "big_breastss" with minRun 3 -> "big_breastss" (ss kept). */
-private fun collapseLetterRuns(value: String, minRun: Int): String {
-  val out = StringBuilder(value.length)
-  var i = 0
-  while (i < value.length) {
-    var j = i + 1
-    while (j < value.length && value[j] == value[i]) j++
-    val run = j - i
-    if (run >= minRun && value[i].isLetter()) {
-      out.append(value[i])
-    } else {
-      out.append(value.substring(i, j))
-    }
-    i = j
-  }
-  return out.toString()
-}
+internal fun comicTagBlacklisted(tag: String): Boolean =
+  AdultContentBlacklist.isBlockedText(tag)
