@@ -922,6 +922,8 @@ class SexVideoResolver(
       genres = tags.distinct(),
       countryOfOrigin = country,
       coverImageUrl = thumbUrl,
+      durationSeconds = durationSeconds,
+      views = views,
       episodes =
         listOf(
           Episode(
