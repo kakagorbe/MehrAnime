@@ -311,13 +311,11 @@ fun LazyListScope.AdultsHomeSection(
       // 1.0.83: animation — exactly one row for every animation
       // source, newest first, with its own see-all page.
       if (state.adultsAnimation.isNotEmpty()) {
-        animePosterCarouselSection(
+        animationCarouselSection(
           sectionKey = "adults_animation",
           title = animationTitle,
           items = state.adultsAnimation,
           maxItems = 30,
-          showEpisodeBadge = false,
-          parallaxOffset = parallaxOffset,
           sharedTransitionScope = sharedTransitionScope,
           animatedVisibilityScope = animatedVisibilityScope,
           onSeeAllClick =
