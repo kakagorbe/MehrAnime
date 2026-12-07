@@ -177,6 +177,18 @@ data class HentaiFallbackEntry(
   val episodeNumber: Int,
   val pageUrl: String,
   val posterUrl: String?,
+  // 1.0.83: animation entries share this registry/model so their
+  // history, details and player behaviour match hentai exactly.
+  // Defaults keep old registry files and fallback rows compatible.
+  val isAnimation: Boolean = false,
+  val rawId: String = "",
+  val durationSeconds: Int? = null,
+  val views: Long = 0L,
+  val tags: List<String> = emptyList(),
+  val publishedAtUnix: Long? = null,
+  val description: String? = null,
+  val episodePageUrls: List<String> = emptyList(),
+  val episodeTitles: List<String> = emptyList(),
 )
 
 class AdultResolver(
@@ -207,6 +219,9 @@ class AdultResolver(
   // (hentai_fallback_registry.json). Null keeps the registry
   // memory-only (callers without a cache dir).
   private val registryDir: File? = null,
+  // 1.0.83: animation sources. Nullable like the other optional
+  // clients; without it animation functions degrade honestly.
+  private val animation: AnimationApiClient? = null,
 ) {
   /** VPN-gate probe: true only when the Hanime guest dump answers. */
   suspend fun probeReachability(): Boolean {
@@ -282,6 +297,18 @@ class AdultResolver(
             episodeNumber = obj.optInt("episodeNumber", 1).coerceAtLeast(1),
             pageUrl = pageUrl,
             posterUrl = obj.optString("posterUrl").takeIf { it.isNotBlank() },
+            isAnimation = obj.optBoolean("isAnimation", false),
+            rawId = obj.optString("rawId"),
+            durationSeconds =
+              obj.optInt("durationSeconds", 0).takeIf { it > 0 },
+            views = obj.optLong("views", 0L),
+            tags = jsonStringList(obj.optJSONArray("tags")),
+            publishedAtUnix =
+              obj.optLong("publishedAtUnix", 0L).takeIf { it > 0L },
+            description =
+              obj.optString("description").takeIf { it.isNotBlank() },
+            episodePageUrls = jsonStringList(obj.optJSONArray("episodePageUrls")),
+            episodeTitles = jsonStringList(obj.optJSONArray("episodeTitles")),
           )
         if (entry.displayTitle.isBlank() || domainId == 0) continue
         if (fallbackRegistry[domainId] == null) {
@@ -306,6 +333,15 @@ class AdultResolver(
         obj.put("episodeNumber", entry.episodeNumber)
         obj.put("pageUrl", entry.pageUrl)
         obj.put("posterUrl", entry.posterUrl ?: "")
+        obj.put("isAnimation", entry.isAnimation)
+        obj.put("rawId", entry.rawId)
+        obj.put("durationSeconds", entry.durationSeconds ?: 0)
+        obj.put("views", entry.views)
+        obj.put("tags", JSONArray(entry.tags))
+        obj.put("publishedAtUnix", entry.publishedAtUnix ?: 0L)
+        obj.put("description", entry.description ?: "")
+        obj.put("episodePageUrls", JSONArray(entry.episodePageUrls))
+        obj.put("episodeTitles", JSONArray(entry.episodeTitles))
         arr.put(obj)
       }
       File(dir, FALLBACK_REGISTRY_FILE).writeText(arr.toString())
@@ -314,26 +350,177 @@ class AdultResolver(
     }
   }
 
+  private fun jsonStringList(array: JSONArray?): List<String> {
+    if (array == null) return emptyList()
+    val out = ArrayList<String>(array.length())
+    for (i in 0 until array.length()) {
+      array.optString(i).trim().takeIf { it.isNotBlank() }?.let { out.add(it) }
+    }
+    return out
+  }
+
   private fun HentaiFallbackEntry.toAnime(): Anime {
-    return Anime(
-      id = domainId,
-      romajiTitle = displayTitle,
-      displayTitle = displayTitle,
-      synonyms = listOf(displayTitle),
-      description = null,
-      episodesCount = 1,
-      genres = emptyList(),
-      countryOfOrigin = null,
-      coverImageUrl = posterUrl,
-      episodes =
+    val episodeList =
+      if (episodePageUrls.isNotEmpty()) {
+        episodePageUrls.mapIndexed { index, _ ->
+          Episode(
+            animeId = domainId,
+            episodeNumber = index + 1,
+            title = episodeTitles.getOrNull(index).orEmpty(),
+            thumbnailUrl = posterUrl,
+          )
+        }
+      } else {
         listOf(
           Episode(
             animeId = domainId,
             episodeNumber = episodeNumber,
             title = "",
+            thumbnailUrl = posterUrl,
           ),
-        ),
+        )
+      }
+    return Anime(
+      id = domainId,
+      romajiTitle = displayTitle,
+      displayTitle = displayTitle,
+      synonyms = listOf(displayTitle),
+      description = description,
+      episodesCount = episodeList.size,
+      durationMinutes =
+        durationSeconds?.let { ((it + 59) / 60).coerceAtLeast(1) },
+      popularity = views.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+      genres = AnimationBlacklist.cleanTags(tags),
+      countryOfOrigin = null,
+      coverImageUrl = posterUrl,
+      episodes = episodeList,
     )
+  }
+
+  private fun AnimationItem.toFallbackEntry(): HentaiFallbackEntry =
+    HentaiFallbackEntry(
+      domainId =
+        SourceIds.hentaiFallbackDomainId(
+          source,
+          "animation|" + pageUrl,
+        ),
+      source = source,
+      displayTitle = title,
+      episodeNumber = episodeNumber,
+      pageUrl = pageUrl,
+      posterUrl = posterUrl,
+      isAnimation = true,
+      rawId = rawId,
+      durationSeconds = durationSeconds,
+      views = views,
+      tags = tags,
+      publishedAtUnix = publishedAtUnix,
+      description = description,
+    )
+
+  private fun HentaiFallbackEntry.toAnimationItem(): AnimationItem =
+    AnimationItem(
+      source = source,
+      rawId = rawId,
+      title = displayTitle,
+      pageUrl = pageUrl,
+      posterUrl = posterUrl,
+      durationSeconds = durationSeconds,
+      views = views,
+      publishedAtUnix = publishedAtUnix,
+      tags = tags,
+      episodeNumber = episodeNumber,
+      description = description,
+    )
+
+  private fun registerAnimationItems(
+    items: List<AnimationItem>,
+  ): List<Anime> {
+    val out = items.map { registerFallback(it.toFallbackEntry()).toAnime() }
+    if (out.isNotEmpty()) saveFallbackRegistryToDisk()
+    return out
+  }
+
+  /** 1.0.83: one animation feed page for the Adults home row/section. */
+  suspend fun fetchAnimationFeedPage(
+    page: Int,
+  ): NetworkResult<SexVideoFeedPage> {
+    return try {
+      val client = animation
+        ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      when (val result = client.fetchFeed(page)) {
+        is NetworkResult.Success ->
+          NetworkResult.Success(
+            SexVideoFeedPage(
+              items = registerAnimationItems(result.data.items),
+              hasMore = result.data.hasMore,
+            ),
+          )
+        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(NetworkFailure.Unknown(e))
+    }
+  }
+
+  /** 1.0.83: animation search behind the hentai genre filter. */
+  suspend fun searchAnimation(
+    query: String,
+    selectedGenres: Set<String>,
+    page: Int,
+  ): NetworkResult<SexVideoSearchOutcome> {
+    return try {
+      val client = animation
+        ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      when (val result = client.search(query, selectedGenres, page)) {
+        is NetworkResult.Success ->
+          NetworkResult.Success(
+            SexVideoSearchOutcome(
+              results = registerAnimationItems(result.data.items),
+              hasMore = result.data.hasMore,
+            ),
+          )
+        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(NetworkFailure.Unknown(e))
+    }
+  }
+
+  private suspend fun fetchAnimationDetails(
+    entry: HentaiFallbackEntry,
+  ): NetworkResult<Anime> {
+    val client = animation
+      ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+    return when (val result = client.fetchDetails(entry.toAnimationItem())) {
+      is NetworkResult.Success -> {
+        val enriched =
+          entry.copy(
+            displayTitle = result.data.item.title,
+            posterUrl = result.data.item.posterUrl ?: entry.posterUrl,
+            rawId = result.data.item.rawId.ifBlank { entry.rawId },
+            durationSeconds =
+              result.data.item.durationSeconds ?: entry.durationSeconds,
+            views = maxOf(entry.views, result.data.item.views),
+            tags = result.data.item.tags,
+            publishedAtUnix =
+              result.data.item.publishedAtUnix ?: entry.publishedAtUnix,
+            description = result.data.item.description ?: entry.description,
+            episodePageUrls =
+              result.data.episodePageUrls.ifEmpty { entry.episodePageUrls },
+            episodeTitles =
+              result.data.episodeTitles.ifEmpty { entry.episodeTitles },
+          )
+        val effective = registerFallback(enriched)
+        saveFallbackRegistryToDisk()
+        NetworkResult.Success(effective.toAnime())
+      }
+      is NetworkResult.Error -> NetworkResult.Error(result.failure)
+    }
   }
 
   suspend fun fetchFeeds(): NetworkResult<AdultFeeds> {
@@ -600,6 +787,7 @@ class AdultResolver(
         val entry =
           lookupFallback(animeId)
             ?: return NetworkResult.Error(NetworkFailure.NotFound())
+        if (entry.isAnimation) return fetchAnimationDetails(entry)
         return NetworkResult.Success(entry.toAnime())
       }
       val rawId =
@@ -1301,6 +1489,39 @@ class AdultResolver(
         val resolver = sexVideo
           ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
         return resolver.resolveStreams(anime, episodeNumber, excludedSources)
+      }
+      // 1.0.83: animation entries resolve directly from their own
+      // registered page. No Hanime title search and no sex-video
+      // cross-source fallback: animation and real film never mix.
+      if (SourceIds.isHentaiFallbackId(anime.id)) {
+        val entry = lookupFallback(anime.id)
+        if (entry?.isAnimation == true) {
+          if (entry.source in excludedSources) {
+            return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+          }
+          val client = animation
+            ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+          val episodePageUrl =
+            entry.episodePageUrls.getOrNull(episodeNumber - 1)
+          return when (
+            val result =
+              client.resolveStreams(
+                item = entry.toAnimationItem(),
+                episodeNumber = episodeNumber,
+                episodePageUrl = episodePageUrl,
+              )
+          ) {
+            is NetworkResult.Success ->
+              NetworkResult.Success(
+                ResolvedStreamsResult(
+                  links = result.data,
+                  activeSource = entry.source,
+                  attemptedSources = listOf(entry.source),
+                ),
+              )
+            is NetworkResult.Error -> NetworkResult.Error(result.failure)
+          }
+        }
       }
       // Adult entries carry no season data (grouped titles have
       // several episodes, still season-less), so seasonNumber is
