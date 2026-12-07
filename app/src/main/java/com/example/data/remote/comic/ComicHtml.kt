@@ -132,3 +132,64 @@ internal fun comicFirstGroup(html: String, regex: Regex): String? =
   regex.find(html)?.groupValues?.getOrNull(1)
     ?.let { comicDecodeEntities(it).trim() }
     ?.takeIf { it.isNotBlank() }
+
+/**
+ * 1.0.74: hard tag blacklist for the user-upload archives
+ * (multporn, hentairead, 3hentai.to). Anything childlike,
+ * non-consensual, voyeur/leaked, guro/snuff, bestiality or
+ * scat/urine is refused: genre vocabularies drop these tags,
+ * list cards carrying one are dropped, and a details page
+ * carrying one answers NotFound. Matching is on the
+ * normalised tag (lowercase, spaces/hyphens as underscores):
+ * exact set plus whole-token stems, so "childhood_friend" and
+ * "grape" never match "child"/"rape".
+ */
+internal val COMIC_TAG_BLACKLIST: Set<String> =
+  setOf(
+    // Childlike / minors.
+    "loli", "lolicon", "shota", "shotacon", "child", "children",
+    "kid", "kids", "toddler", "baby", "infant", "underage",
+    "minor", "minors", "preteen", "teen", "teenager",
+    "young_girl", "young_boy", "little_girl", "little_boy",
+    "schoolgirl", "school_girl", "schoolboy", "school_boy",
+    "school_uniform", "diaper", "pacifier", "age_regression",
+    "ageplay",
+    // Non-consensual.
+    "rape", "raped", "rapist", "nonconsensual", "non_consensual",
+    "forced", "force", "coercion", "coerced", "blackmail",
+    "kidnapping", "abduction", "mind_control", "mind_break",
+    "mindbreak", "hypnosis", "hypnotic", "compulsion",
+    "brainwashing", "drugged", "unconscious", "sleeping",
+    "sleep", "somnophilia", "intoxicated", "drunk",
+    // Voyeur / leaked.
+    "voyeur", "voyeurism", "peeping", "hidden_camera", "spy_cam",
+    "candid", "upskirt", "downblouse", "revenge_porn", "leaked",
+    // Guro / sexual violence.
+    "guro", "gore", "snuff", "necrophilia", "corpse", "torture",
+    "mutilation", "dismemberment", "choking", "strangulation",
+    "asphyxiation", "blood", "wound", "injury", "death",
+    "killing", "murder",
+    // Bestiality.
+    "bestiality", "zoophilia", "animal", "animals", "dog",
+    "horse", "pig", "cow", "sheep", "goat", "donkey",
+    // Scat / urine.
+    "scat", "feces", "faeces", "shit", "urine", "piss",
+    "watersports", "omorashi",
+  )
+
+private val COMIC_TAG_BLACKLIST_STEMS: Set<String> =
+  setOf(
+    "loli", "shota", "rape", "child", "toddler", "bestiality",
+    "guro", "scat",
+  )
+
+/** Normalised blacklist test for one source tag/slug/label. */
+internal fun comicTagBlacklisted(tag: String): Boolean {
+  val normalized =
+    tag.trim().lowercase()
+      .replace('-', '_')
+      .replace(' ', '_')
+  if (normalized.isBlank()) return false
+  if (normalized in COMIC_TAG_BLACKLIST) return true
+  return normalized.split('_').any { it in COMIC_TAG_BLACKLIST_STEMS }
+}
