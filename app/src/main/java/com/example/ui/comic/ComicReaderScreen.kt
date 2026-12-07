@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -378,7 +379,7 @@ private fun ReaderPages(
           ReaderPageImage(
             page = page,
             settings = settings,
-            onTap = { onToggleChrome() },
+            onTap = { _, _ -> onToggleChrome() },
           )
         }
         item(key = "reader_end_card") {
@@ -823,6 +824,7 @@ private fun ReaderThumbnailStrip(
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderSettingsSheet(
   settings: ReaderSettings,
@@ -998,6 +1000,7 @@ private fun <T> ReaderSettingChips(
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderChaptersSheet(
   chapters: List<com.example.domain.model.ComicChapter>,
