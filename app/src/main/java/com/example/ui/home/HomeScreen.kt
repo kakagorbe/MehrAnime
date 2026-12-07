@@ -70,6 +70,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.remote.common.VpnDetector
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicSummary
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
@@ -104,6 +105,9 @@ fun HomeScreen(
   onOpenAnimeDetails: (Anime, String) -> Unit,
   onPlayAnime: (Anime, String) -> Unit,
   onResumeWatching: (ContinueWatchingProgress) -> Unit = {},
+  // 1.0.71: comics row navigation (see-all list + details).
+  onOpenComicsSection: () -> Unit = {},
+  onOpenComicDetails: (ComicSummary) -> Unit = {},
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
   modifier: Modifier = Modifier,
@@ -129,6 +133,7 @@ fun HomeScreen(
   val sexVideoFullVideoTitle = stringResource(R.string.sex_video_full_video)
   // 1.0.42: "Brazzers" studio row (FreePornVideos only).
   val sexVideoBrazzersTitle = stringResource(R.string.sex_video_brazzers)
+  val comicsTitle = stringResource(R.string.comics_title)
   val genreResultsPrefix = stringResource(R.string.genre_results_prefix)
   val selectedGenreLabel =
     uiState.selectedGenre.customLabel
@@ -511,6 +516,9 @@ fun HomeScreen(
                   sharedTransitionScope = sharedTransitionScope,
                   animatedVisibilityScope = animatedVisibilityScope,
                   onOpenAdultsSection = { kind -> onNavigateToSection(kind, "") },
+                  comicsTitle = comicsTitle,
+                  onOpenComicsSection = onOpenComicsSection,
+                  onOpenComicDetails = onOpenComicDetails,
                 )
               }
             }
