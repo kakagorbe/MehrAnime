@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -77,6 +76,8 @@ import com.example.R
 import com.example.domain.model.Anime
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.ScrollToTopOnCriteriaChange
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.AnimeCountryOption
 import com.example.ui.home.AnimeGenreOption
 import com.example.ui.home.components.AnimePosterGridCard
@@ -283,7 +284,7 @@ fun BrowseScreen(
     )
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-      val listState = rememberLazyListState()
+      val listState = rememberStableLazyListState("browse_results_scroll")
       val parallaxOffset = rememberGyroscopeParallaxOffset()
 
       // The scroll watcher is keyed only on listState: keying it on item
@@ -312,18 +313,21 @@ fun BrowseScreen(
           }
       }
 
-      // Scroll back to the top when the user commits a sort/filter/genre/country change.
-      LaunchedEffect(
-        uiState.selectedSort,
-        uiState.selectedGenres,
-        uiState.selectedFilter,
-        uiState.selectedYear,
-        uiState.selectedCountries,
-        uiState.countryExclude,
-        uiState.excludedGenres,
-      ) {
-        listState.scrollToItem(0)
-      }
+      // A committed sort/filter change starts at the top; returning
+      // from details with the same criteria keeps the position.
+      ScrollToTopOnCriteriaChange(
+        listState = listState,
+        criteria =
+          listOf(
+            uiState.selectedSort,
+            uiState.selectedGenres,
+            uiState.selectedFilter,
+            uiState.selectedYear,
+            uiState.selectedCountries,
+            uiState.countryExclude,
+            uiState.excludedGenres,
+          ),
+      )
 
       PullToRefreshBox(
         isRefreshing = uiState.isLoading && uiState.items.isNotEmpty(),
