@@ -1,0 +1,511 @@
+package com.example.ui.comic
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.domain.model.ComicCountry
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicLanguage
+import com.example.domain.model.ComicSort
+import com.example.domain.model.ComicStatus
+import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicType
+import com.example.ui.components.MehrLottieEmptyState
+import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.home.components.PosterGridShimmerSkeleton
+import com.example.ui.search.components.ActiveFilterChip
+import com.example.ui.search.components.ActiveFilterChips
+import com.example.ui.search.components.FilterButton
+import com.example.ui.search.components.FilterChipFlow
+import com.example.ui.search.components.FilterPopup
+import com.example.ui.search.components.FilterSheetGroup
+import com.example.ui.search.components.FilterSheetItem
+import com.example.ui.theme.LocalMehrColors
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+/**
+ * 1.0.71: the «کمیک هنتای» tab of adults search — name query
+ * (350 ms debounced) + the full filter popup (type / genre /
+ * country / publication status / language / sort, every option
+ * backed by a real source capability) + infinite-scroll grid.
+ * Filter drafts apply on Apply, exactly like the other two tabs.
+ */
+@Composable
+fun ComicSearchSection(
+  viewModel: ComicBrowseViewModel,
+  onOpenComicDetails: (ComicSummary) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  LaunchedEffect(Unit) { viewModel.start() }
+  var filterOpen by remember { mutableStateOf(false) }
+  var draft by remember { mutableStateOf(uiState.filters) }
+  var genreQuery by remember { mutableStateOf("") }
+
+  Column(modifier = modifier.fillMaxSize()) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      OutlinedTextField(
+        value = uiState.filters.query,
+        onValueChange = viewModel::onQueryChange,
+        modifier = Modifier.weight(1f).testTag("comic_search_field"),
+        placeholder = { Text(text = stringResource(R.string.comic_search_hint)) },
+        leadingIcon = {
+          Icon(imageVector = Icons.Default.Search, contentDescription = null)
+        },
+        trailingIcon = {
+          if (uiState.filters.query.isNotEmpty()) {
+            IconButton(onClick = { viewModel.onQueryChange("") }) {
+              Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = stringResource(R.string.action_cancel),
+              )
+            }
+          }
+        },
+        singleLine = true,
+      )
+      Box {
+        FilterButton(
+          count = uiState.filters.activeCount,
+          onClick = {
+            draft = uiState.filters
+            genreQuery = ""
+            filterOpen = true
+            viewModel.loadGenreOptions()
+          },
+          modifier = Modifier.testTag("comic_search_filter_button"),
+        )
+        if (filterOpen) {
+          ComicFilterPopup(
+            draft = draft,
+            onDraftChange = { draft = it },
+            genreOptions = uiState.genreOptions,
+            isGenreLoading = uiState.isGenreLoading,
+            genreQuery = genreQuery,
+            onGenreQueryChange = { genreQuery = it },
+            onDismiss = { filterOpen = false },
+            onReset = { draft = ComicFilters(query = draft.query) },
+            onApply = {
+              filterOpen = false
+              viewModel.applyFilters(draft)
+            },
+          )
+        }
+      }
+    }
+
+    val activeChips = comicActiveFilterChips(uiState.filters) { cleared ->
+      viewModel.applyFilters(cleared)
+    }
+    if (activeChips.isNotEmpty()) {
+      ActiveFilterChips(
+        chips = activeChips,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+      )
+    }
+
+    ComicResultsGrid(
+      uiState = uiState,
+      onLoadMore = viewModel::loadMore,
+      onRetry = viewModel::refresh,
+      onClearFilters = viewModel::clearFilters,
+      onOpenComicDetails = onOpenComicDetails,
+      modifier = Modifier.weight(1f),
+    )
+  }
+}
+
+/** Shared results area: shimmer / unreachable / empty / grid. */
+@Composable
+fun ComicResultsGrid(
+  uiState: ComicBrowseUiState,
+  onLoadMore: () -> Unit,
+  onRetry: () -> Unit,
+  onClearFilters: () -> Unit,
+  onOpenComicDetails: (ComicSummary) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier.fillMaxWidth(),
+    contentAlignment = Alignment.TopCenter,
+  ) {
+    when {
+      uiState.isLoading && uiState.items.isEmpty() -> {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          MehrLottieLoadingBadge()
+          PosterGridShimmerSkeleton(rows = 3)
+        }
+      }
+      uiState.isUnreachable && uiState.items.isEmpty() -> {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+          Surface(
+            shape = RoundedCornerShape(100.dp),
+            color = LocalMehrColors.current.goldAccent.copy(alpha = 0.12f),
+            border =
+              BorderStroke(
+                width = 1.dp,
+                color = LocalMehrColors.current.goldAccent.copy(alpha = 0.5f),
+              ),
+          ) {
+            Text(
+              text = stringResource(R.string.adults_vpn_message),
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onBackground,
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+          }
+          Button(onClick = onRetry) {
+            Text(text = stringResource(R.string.action_retry))
+          }
+        }
+      }
+      uiState.items.isEmpty() -> {
+        val hasFilters = uiState.filters.activeCount > 0
+        MehrLottieEmptyState(
+          title = stringResource(R.string.search_empty_title),
+          subtitle = stringResource(R.string.search_empty_subtitle),
+          ctaLabel =
+            if (hasFilters) stringResource(R.string.search_filter_reset) else null,
+          onCtaClick = if (hasFilters) onClearFilters else null,
+        )
+      }
+      else -> {
+        val listState = rememberLazyListState()
+        LaunchedEffect(listState) {
+          snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisible to totalItems
+          }
+            .distinctUntilChanged()
+            .collect { (lastVisible, totalItems) ->
+              if (totalItems > 0 && lastVisible >= totalItems - 3) {
+                onLoadMore()
+              }
+            }
+        }
+        LaunchedEffect(uiState.filters) {
+          listState.scrollToItem(0)
+        }
+        LazyColumn(
+          state = listState,
+          modifier =
+            Modifier.fillMaxWidth().widthIn(max = 760.dp)
+              .testTag("comic_results_list"),
+          contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+          verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          comicGridRows(
+            items = uiState.items,
+            keyPrefix = "comic_grid",
+            onComicClick = onOpenComicDetails,
+          )
+          if (uiState.isLoadingMore) {
+            item(key = "comic_loading_more") { MehrLottieLoadingBadge() }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ComicFilterPopup(
+  draft: ComicFilters,
+  onDraftChange: (ComicFilters) -> Unit,
+  genreOptions: List<com.example.domain.model.ComicGenreOption>,
+  isGenreLoading: Boolean,
+  genreQuery: String,
+  onGenreQueryChange: (String) -> Unit,
+  onDismiss: () -> Unit,
+  onReset: () -> Unit,
+  onApply: () -> Unit,
+) {
+  FilterPopup(
+    title = stringResource(R.string.adult_search_filter_title),
+    onDismiss = onDismiss,
+    onReset = onReset,
+    onApply = onApply,
+    testTag = "comic_search_filter_popup",
+  ) {
+    FilterSheetGroup(title = stringResource(R.string.comic_filter_type)) {
+      FilterChipFlow(
+        items =
+          listOf(ComicType.MANGA, ComicType.MANHWA).map { type ->
+            FilterSheetItem(
+              key = type.name,
+              label = comicTypeLabel(type),
+              selected = draft.type == type,
+              onToggle = {
+                onDraftChange(
+                  draft.copy(type = if (draft.type == type) null else type)
+                )
+              },
+            )
+          },
+      )
+    }
+    FilterSheetGroup(
+      title = stringResource(R.string.search_filter_genre),
+      searchQuery = genreQuery,
+      onSearchQueryChange = onGenreQueryChange,
+      searchHint = stringResource(R.string.adult_search_filter_search_hint),
+    ) {
+      val visible =
+        genreOptions.filter { option ->
+          genreQuery.isBlank() ||
+            option.label.contains(genreQuery.trim(), ignoreCase = true)
+        }
+      when {
+        isGenreLoading && visible.isEmpty() ->
+          Text(
+            text = stringResource(R.string.comic_filter_genres_loading),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 8.dp),
+          )
+        visible.isEmpty() ->
+          Text(
+            text = stringResource(R.string.adult_search_no_genres),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 8.dp),
+          )
+        else ->
+          FilterChipFlow(
+            items =
+              visible.map { option ->
+                FilterSheetItem(
+                  key = option.key,
+                  label = option.label,
+                  selected = draft.genre?.key == option.key,
+                  onToggle = {
+                    onDraftChange(
+                      draft.copy(
+                        genre = if (draft.genre?.key == option.key) null else option
+                      )
+                    )
+                  },
+                )
+              },
+          )
+      }
+    }
+    FilterSheetGroup(title = stringResource(R.string.adult_search_filter_country)) {
+      FilterChipFlow(
+        items =
+          listOf(ComicCountry.JAPAN, ComicCountry.KOREA).map { country ->
+            FilterSheetItem(
+              key = country.name,
+              label = comicCountryLabel(country),
+              selected = draft.country == country,
+              onToggle = {
+                onDraftChange(
+                  draft.copy(
+                    country = if (draft.country == country) null else country
+                  )
+                )
+              },
+            )
+          },
+      )
+    }
+    FilterSheetGroup(title = stringResource(R.string.comic_filter_status)) {
+      FilterChipFlow(
+        items =
+          listOf(
+            ComicStatus.ONGOING,
+            ComicStatus.COMPLETED,
+            ComicStatus.HIATUS,
+          ).map { status ->
+            FilterSheetItem(
+              key = status.name,
+              label = comicStatusLabel(status),
+              selected = draft.status == status,
+              onToggle = {
+                onDraftChange(
+                  draft.copy(status = if (draft.status == status) null else status)
+                )
+              },
+            )
+          },
+      )
+    }
+    FilterSheetGroup(title = stringResource(R.string.comic_filter_language)) {
+      FilterChipFlow(
+        items =
+          ComicLanguage.entries.map { language ->
+            FilterSheetItem(
+              key = language.name,
+              label = comicLanguageLabel(language),
+              selected = draft.language == language,
+              onToggle = {
+                onDraftChange(
+                  draft.copy(
+                    language = if (draft.language == language) null else language
+                  )
+                )
+              },
+            )
+          },
+      )
+    }
+    FilterSheetGroup(title = stringResource(R.string.comic_filter_sort)) {
+      FilterChipFlow(
+        items =
+          ComicSort.entries.map { sort ->
+            FilterSheetItem(
+              key = sort.name,
+              label = comicSortLabel(sort),
+              selected = draft.sort == sort,
+              onToggle = { onDraftChange(draft.copy(sort = sort)) },
+            )
+          },
+      )
+    }
+  }
+}
+
+@Composable
+private fun comicActiveFilterChips(
+  filters: ComicFilters,
+  onApply: (ComicFilters) -> Unit,
+): List<ActiveFilterChip> {
+  val chips = ArrayList<ActiveFilterChip>()
+  filters.type?.let { type ->
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_type_${type.name}",
+        label = comicTypeLabel(type),
+        onRemove = { onApply(filters.copy(type = null)) },
+      )
+    )
+  }
+  filters.genre?.let { genre ->
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_genre_${genre.key}",
+        label = genre.label,
+        onRemove = { onApply(filters.copy(genre = null)) },
+      )
+    )
+  }
+  filters.country?.let { country ->
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_country_${country.name}",
+        label = comicCountryLabel(country),
+        onRemove = { onApply(filters.copy(country = null)) },
+      )
+    )
+  }
+  filters.status?.let { status ->
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_status_${status.name}",
+        label = comicStatusLabel(status),
+        onRemove = { onApply(filters.copy(status = null)) },
+      )
+    )
+  }
+  filters.language?.let { language ->
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_language_${language.name}",
+        label = comicLanguageLabel(language),
+        onRemove = { onApply(filters.copy(language = null)) },
+      )
+    )
+  }
+  if (filters.sort != ComicSort.NEWEST) {
+    chips.add(
+      ActiveFilterChip(
+        key = "comic_sort_${filters.sort.name}",
+        label = comicSortLabel(filters.sort),
+        onRemove = { onApply(filters.copy(sort = ComicSort.NEWEST)) },
+      )
+    )
+  }
+  return chips
+}
+
+@Composable
+fun comicTypeLabel(type: ComicType): String =
+  stringResource(
+    when (type) {
+      ComicType.MANGA -> R.string.comic_type_manga
+      ComicType.MANHWA -> R.string.comic_type_manhwa
+      ComicType.COMIC -> R.string.comic_type_comic
+    }
+  )
+
+@Composable
+fun comicCountryLabel(country: ComicCountry): String =
+  stringResource(
+    when (country) {
+      ComicCountry.JAPAN -> R.string.comic_country_japan
+      ComicCountry.KOREA -> R.string.comic_country_korea
+      ComicCountry.WESTERN -> R.string.comic_country_western
+    }
+  )
+
+@Composable
+fun comicLanguageLabel(language: ComicLanguage): String =
+  stringResource(
+    when (language) {
+      ComicLanguage.ENGLISH -> R.string.comic_language_english
+      ComicLanguage.JAPANESE -> R.string.comic_language_japanese
+    }
+  )
+
+@Composable
+fun comicSortLabel(sort: ComicSort): String =
+  stringResource(
+    when (sort) {
+      ComicSort.NEWEST -> R.string.comic_sort_newest
+      ComicSort.POPULAR -> R.string.comic_sort_popular
+    }
+  )
