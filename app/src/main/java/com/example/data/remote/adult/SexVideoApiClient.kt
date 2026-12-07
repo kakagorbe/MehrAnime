@@ -368,7 +368,31 @@ class SexVideoApiClient(
                 // slow source drops out instead of holding the
                 // whole search hostage.
                 val result = withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-                  searchOneSource(source, trimmedQuery, genreList, countries, page)
+                  // 1.0.81: several countries mean ANY of them.
+                  // One keyword carrying every country ANDed them
+                  // (tag-spam intersection); instead each country
+                  // is searched on its own and the pages union.
+                  if (countries.size <= 1) {
+                    searchOneSource(source, trimmedQuery, genreList, countries, page)
+                  } else {
+                    coroutineScope {
+                      countries
+                        .map { country ->
+                          async {
+                            searchOneSource(
+                              source,
+                              trimmedQuery,
+                              genreList,
+                              setOf(country),
+                              page,
+                            )
+                          }
+                        }
+                        .awaitAll()
+                    }
+                      .flatten()
+                      .distinctBy { it.pageUrl }
+                  }
                 }
                 if (result == null) {
                   DiagLogger.log("SEARCH", "source=${source.name} result=TIMEOUT ms=$SOURCE_TIMEOUT_MS")
@@ -702,34 +726,65 @@ class SexVideoApiClient(
     countries: Set<String>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    // The keyword every source searches: the typed query + the country
-    // terms (text search matches tags/titles on all thirteen sources).
-    val keyword = (listOf(query) + countries.sorted()).filter { it.isNotBlank() }.joinToString(" ").trim()
+    // 1.0.81: EVERY selected genre reaches the server. Before,
+    // only the first genre was sent (and six sources got none)
+    // while the client re-check demanded all of them, so the
+    // second genre only ever deleted results — blonde+anal
+    // filtered RedTube and Eporner page 1 to zero (verified live
+    // 2026-12-07). Keyword sources take every genre key in the
+    // keyword; Pornhub takes the first mappable genre as its
+    // category (repeated/comma categories do not AND) with the
+    // rest in the search text; RedTube takes a tags[] per genre.
+    val baseParts = (listOf(query) + countries.sorted()).filter { it.isNotBlank() }
+    val keywordWithGenres =
+      (baseParts + genres.map { it.key }).joinToString(" ").trim()
+    val baseKeyword = baseParts.joinToString(" ").trim()
     // 1.0.36: the RAW page — the caller applies the client-side
     // re-check ([filterSearchResults]) and judges hasMore on the raw
     // page, so a filtered-empty page never ends the paging early.
     return when (source) {
-      SexVideoSource.PORNHUB -> pornhubSearch(keyword, genres.firstOrNull()?.pornhubCategory, page)
-      SexVideoSource.REDTUBE -> redTubeSearch(keyword, genres.firstOrNull()?.redTubeTag, page)
-      SexVideoSource.EPORNER -> epornerSearch(keyword, page)
-      SexVideoSource.HQPORNER -> hqpornerSearch(keyword, genres.firstOrNull(), page)
-      SexVideoSource.FREEPORNVIDEOS -> freePornVideosSearch(keyword, genres.firstOrNull(), page)
-      SexVideoSource.XVIDEOS -> xVideosSearch(keyword, genres.firstOrNull(), page)
-      SexVideoSource.XNXX -> xNxxSearch(keyword, genres.firstOrNull(), page)
-      SexVideoSource.XHAMSTER -> xHamsterSearch(keyword, genres.firstOrNull(), page)
-      SexVideoSource.PORNTREX -> pornTrexSearch(keyword, page)
-      SexVideoSource.YOUJIZZ -> youJizzSearch(keyword, page)
-      SexVideoSource.TUBE8 -> tube8Search(keyword, page)
-      SexVideoSource.THUMBZILLA -> thumbzillaSearch(keyword, page)
-      SexVideoSource.TNAFLIX -> tnaFlixSearch(keyword, page)
+      SexVideoSource.PORNHUB -> {
+        val categoryGenre = genres.firstOrNull { it.pornhubCategory != null }
+        val restKeys =
+          genres.filter { it !== categoryGenre }.map { it.key }
+        pornhubSearch(
+          keyword = (baseParts + restKeys).joinToString(" ").trim(),
+          category = categoryGenre?.pornhubCategory,
+          page = page,
+        )
+      }
+      SexVideoSource.REDTUBE -> {
+        val tags = genres.mapNotNull { it.redTubeTag }
+        val restKeys =
+          genres.filter { it.redTubeTag == null }.map { it.key }
+        redTubeSearch(
+          keyword = (baseParts + restKeys).joinToString(" ").trim(),
+          tags = tags,
+          page = page,
+        )
+      }
+      SexVideoSource.EPORNER -> epornerSearch(keywordWithGenres, page)
+      SexVideoSource.HQPORNER -> hqpornerSearch(baseKeyword, genres, page)
+      SexVideoSource.FREEPORNVIDEOS ->
+        freePornVideosSearch(baseKeyword, genres, page)
+      SexVideoSource.XVIDEOS -> xVideosSearch(baseKeyword, genres, page)
+      SexVideoSource.XNXX -> xNxxSearch(baseKeyword, genres, page)
+      SexVideoSource.XHAMSTER -> xHamsterSearch(baseKeyword, genres, page)
+      SexVideoSource.PORNTREX -> pornTrexSearch(keywordWithGenres, page)
+      SexVideoSource.YOUJIZZ -> youJizzSearch(keywordWithGenres, page)
+      SexVideoSource.TUBE8 -> tube8Search(keywordWithGenres, page)
+      SexVideoSource.THUMBZILLA -> thumbzillaSearch(keywordWithGenres, page)
+      SexVideoSource.TNAFLIX -> tnaFlixSearch(keywordWithGenres, page)
     }
   }
 
   /**
    * Client-side re-check where the source returns tags: every
-   * selected genre must be carried, every selected country mentioned.
-   * Scrape sources return no tags, so the keyword search IS their
-   * filter and there is nothing to re-check.
+   * selected genre must be carried (AND); a country mention is
+   * ANY-of (1.0.81 — several countries mean any of them, matching
+   * the per-country fan-out). Scrape sources return no tags, so
+   * the keyword search IS their filter and there is nothing to
+   * re-check.
    */
   private fun filterSearchResults(
     source: SexVideoSource,
@@ -749,7 +804,7 @@ class SexVideoApiClient(
           }
         }
       val countriesOk =
-        countries.all { country ->
+        countries.isEmpty() || countries.any { country ->
           when (source) {
             SexVideoSource.HQPORNER, SexVideoSource.FREEPORNVIDEOS, SexVideoSource.XVIDEOS, SexVideoSource.XNXX, SexVideoSource.XHAMSTER, SexVideoSource.PORNTREX, SexVideoSource.YOUJIZZ, SexVideoSource.TUBE8, SexVideoSource.THUMBZILLA, SexVideoSource.TNAFLIX ->
               true // no tags in the list — keyword search already applied
@@ -802,7 +857,15 @@ class SexVideoApiClient(
         append("&page=")
         append(page.coerceAtLeast(1))
       }
-    return parsePornhubVideos(fetchText(url))
+    // 1.0.81: via the proxy roughly half the answers are an
+    // anti-bot HTML page (HTTP 200) instead of JSON (verified
+    // live 2026-12-07: 4 of 8). One retry turns most of those
+    // silent zeroes back into results.
+    var body = fetchText(url)
+    if (!body.trimStart().startsWith("{")) {
+      body = fetchText(url)
+    }
+    return parsePornhubVideos(body)
   }
 
   private suspend fun pornhubFeed(orderingMostViewed: Boolean, page: Int = 1): List<SexVideoItem> {
@@ -905,16 +968,21 @@ class SexVideoApiClient(
 
   private suspend fun redTubeSearch(
     keyword: String,
-    tag: String?,
+    tags: List<String>,
     page: Int = 1,
   ): List<SexVideoItem> {
     val url =
       buildString {
         append("https://api.redtube.com/?data=redtube.Videos.searchVideos&search=")
         append(encode(keyword))
-        if (!tag.isNullOrBlank()) {
-          append("&tags[]=")
-          append(encode(tag))
+        // 1.0.81: one tags[] per selected genre — the API ANDs
+        // them server-side (verified live: blonde+anal 20 -> 19
+        // kept, vs 0 when only the first tag was sent).
+        for (tag in tags) {
+          if (tag.isNotBlank()) {
+            append("&tags[]=")
+            append(encode(tag))
+          }
         }
         // 1.0.36: 1-based page — verified live 2026-12-04 (page 1 vs
         // 2: 20 vs 20 videos, zero overlap).
@@ -1249,10 +1317,10 @@ class SexVideoApiClient(
 
   private suspend fun hqpornerSearch(
     keyword: String,
-    genre: SexVideoGenre?,
+    genres: List<SexVideoGenre>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    val q = (listOf(keyword) + listOfNotNull(genre?.key)).filter { it.isNotBlank() }.joinToString(" ").trim()
+    val q = (listOf(keyword) + genres.map { it.key }).filter { it.isNotBlank() }.joinToString(" ").trim()
     // 1.0.39: 1-based `p` — verified live 2026-12-04 (p=1 vs p=2:
     // 46 vs 46 cards, zero overlap).
     val url = "https://hqporner.com/?q=" + encode(q) + "&p=${page.coerceAtLeast(1)}"
@@ -1444,21 +1512,28 @@ class SexVideoApiClient(
 
   private suspend fun freePornVideosSearch(
     keyword: String,
-    genre: SexVideoGenre?,
+    genres: List<SexVideoGenre>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    // Blank query + a genre that maps onto an FPV category: the
-    // category page is the precise server-side filter (68 of the 218
-    // genres map — see SexVideoGenres.FREE_PORN_VIDEOS_CATEGORY_BY_KEY).
+    // Blank query + exactly one genre that maps onto an FPV
+    // category: the category page is the precise server-side
+    // filter (68 of the 218 genres map — see
+    // SexVideoGenres.FREE_PORN_VIDEOS_CATEGORY_BY_KEY). With
+    // several genres the keyword search carries all of them
+    // (1.0.81 — the category page alone dropped the rest).
     val categorySlug =
-      if (keyword.isBlank()) genre?.let { SexVideoGenres.FREE_PORN_VIDEOS_CATEGORY_BY_KEY[it.key] } else null
+      if (keyword.isBlank() && genres.size == 1) {
+        SexVideoGenres.FREE_PORN_VIDEOS_CATEGORY_BY_KEY[genres.first().key]
+      } else {
+        null
+      }
     if (categorySlug != null) {
       val url =
         if (page <= 1) "https://www.freepornvideos.xxx/categories/$categorySlug/"
         else "https://www.freepornvideos.xxx/categories/$categorySlug/${page.coerceAtLeast(1)}/"
       return parseFreePornVideosCards(fetchText(url))
     }
-    val q = (listOf(keyword) + listOfNotNull(genre?.key)).filter { it.isNotBlank() }.joinToString(" ").trim()
+    val q = (listOf(keyword) + genres.map { it.key }).filter { it.isNotBlank() }.joinToString(" ").trim()
     // Blank query + no genre: browse mode — most-popular (the merged
     // blank-query list is views-sorted, so newest would be noise).
     if (q.isBlank()) return freePornVideosMostPopular(page)
@@ -1650,10 +1725,10 @@ class SexVideoApiClient(
 
   private suspend fun xVideosSearch(
     keyword: String,
-    genre: SexVideoGenre?,
+    genres: List<SexVideoGenre>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    val q = (listOf(keyword) + listOfNotNull(genre?.key)).filter { it.isNotBlank() }.joinToString(" ").trim()
+    val q = (listOf(keyword) + genres.map { it.key }).filter { it.isNotBlank() }.joinToString(" ").trim()
     // 1.0.36: 0-based `p` — verified live 2026-12-04 (p=0 vs p=1:
     // 28 vs 28 cards, 1 shared sticky card, deduped by pageUrl).
     val url = "https://www.xvideos.com/?k=" + encode(q) + "&p=${(page - 1).coerceAtLeast(0)}"
@@ -1668,10 +1743,10 @@ class SexVideoApiClient(
 
   private suspend fun xNxxSearch(
     keyword: String,
-    genre: SexVideoGenre?,
+    genres: List<SexVideoGenre>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    val q = (listOf(keyword) + listOfNotNull(genre?.key)).filter { it.isNotBlank() }.joinToString(" ").trim()
+    val q = (listOf(keyword) + genres.map { it.key }).filter { it.isNotBlank() }.joinToString(" ").trim()
     // 1.0.36: 0-based page segment — verified live 2026-12-04
     // (/0/ vs /1/: 36 vs 36 cards, zero overlap).
     val url = "https://www.xnxx.com/search/" + encode(q) + "/${(page - 1).coerceAtLeast(0)}/"
@@ -1786,10 +1861,10 @@ class SexVideoApiClient(
 
   private suspend fun xHamsterSearch(
     keyword: String,
-    genre: SexVideoGenre?,
+    genres: List<SexVideoGenre>,
     page: Int = 1,
   ): List<SexVideoItem> {
-    val q = (listOf(keyword) + listOfNotNull(genre?.key)).filter { it.isNotBlank() }.joinToString(" ").trim()
+    val q = (listOf(keyword) + genres.map { it.key }).filter { it.isNotBlank() }.joinToString(" ").trim()
     // 1.0.36: `?page=` (1-based) — verified live 2026-12-04
     // (pageLinkTemplate `?page={#}`; page 1 vs 2: 46 vs 46 videos,
     // zero overlap).
