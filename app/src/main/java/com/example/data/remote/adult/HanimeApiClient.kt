@@ -19,6 +19,11 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -51,6 +56,7 @@ private const val HANDSHAKE_URL = "https://auth.hanime.tv/api/v11/handshake"
 private const val CATALOG_CACHE_FILE = "hanime_catalog.json"
 private const val CATALOG_TTL_MS = 30L * 60L * 1000L
 private const val PROBE_TIMEOUT_MS = 8_000L
+private const val REFRESH_THROTTLE_MS = 60_000L
 // 1.0.22: per-attempt cap for one stream-URL probe (HEAD, then a 1-byte
 // Range GET). Links are probed concurrently, so the whole round costs
 // ~two attempts worst case, never one timeout per link in series.
@@ -91,6 +97,34 @@ class HanimeApiClient(
   private var inMemoryCatalog: List<HanimeItem>? = null
   private var inMemoryCatalogAtMs: Long = 0L
 
+  // 1.0.88: stale-while-revalidate. Past the 30-min TTL the
+  // first unlock/search used to block on the 4.5 MB catalog
+  // download (the most timeout-prone adult request, with a
+  // retry). A stale catalog is now served immediately and
+  // refreshed in the background, single-flight and throttled,
+  // so the next load is fresh. No cache at all still blocks —
+  // there is nothing honest to show before the first download.
+  private val refreshScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var refreshJob: Job? = null
+  private var lastRefreshAttemptMs: Long = 0L
+
+  @Synchronized
+  private fun kickCatalogRefresh() {
+    val now = System.currentTimeMillis()
+    if (refreshJob?.isActive == true) return
+    if (now - lastRefreshAttemptMs < REFRESH_THROTTLE_MS) return
+    lastRefreshAttemptMs = now
+    refreshJob =
+      refreshScope.launch {
+        try {
+          fetchCatalog(forceRefresh = true)
+        } catch (_: Exception) {
+          // Stale cache stays; a later load retries.
+        }
+      }
+  }
+
   /** In-memory catalog from the last successful [fetchCatalog], if any. */
   fun cachedCatalog(): List<HanimeItem>? = inMemoryCatalog
 
@@ -116,6 +150,17 @@ class HanimeApiClient(
         inMemoryCatalogAtMs = disk.second
         DiagLogger.log("FEED", "source=HANIME result=CACHE n=${disk.first.size} ms=${System.currentTimeMillis() - startMs}")
         return NetworkResult.Success(disk.first, fromCache = true)
+      }
+      // 1.0.88: stale cache (memory or disk, any age) answers
+      // now; the refresh runs behind it.
+      val stale = memory ?: disk?.first
+      if (stale != null) {
+        inMemoryCatalog = stale
+        inMemoryCatalogAtMs =
+          if (memory != null) inMemoryCatalogAtMs else disk!!.second
+        DiagLogger.log("FEED", "source=HANIME result=STALE-SWR n=${stale.size} ms=${System.currentTimeMillis() - startMs}")
+        kickCatalogRefresh()
+        return NetworkResult.Success(stale, fromCache = true)
       }
     }
     return try {
