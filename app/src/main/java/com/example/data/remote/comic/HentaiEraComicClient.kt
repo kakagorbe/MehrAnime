@@ -39,7 +39,7 @@ class HentaiEraComicClient(
   override val genreVocabUrl: String = "$base/tags/popular/"
 
   override fun genreSlugOf(filters: ComicFilters): String? =
-    filters.genre?.hentaiEraSlug
+    filters.genres.firstOrNull()?.hentaiEraSlug
 
   override fun genreOption(slug: String, label: String): ComicGenreOption =
     ComicGenreOption(key = "hentaiera:$slug", label = label, hentaiEraSlug = slug)
