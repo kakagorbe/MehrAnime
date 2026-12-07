@@ -245,7 +245,6 @@ fun AdultSearchScreen(
         if (uiState.isFilterPopupOpen) {
           FilterPopup(
             title = stringResource(R.string.adult_search_filter_title),
-            onDismiss = viewModel::closeFilterPopup,
             onReset = viewModel::resetFilterPopup,
             onApply = viewModel::applyFilterPopup,
             testTag = "adult_search_filter_popup",
