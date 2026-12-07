@@ -87,13 +87,16 @@ import com.example.data.remote.comic.DoujinsComicClient
 import com.example.data.remote.comic.EhentaiComicClient
 import com.example.data.remote.comic.HentaiEraComicClient
 import com.example.data.remote.comic.HentaiFoxComicClient
+import com.example.data.remote.comic.HentaiReadComicClient
 import com.example.data.remote.comic.ImhentaiComicClient
 import com.example.data.remote.comic.MangaDistrictComicClient
 import com.example.data.remote.comic.Manhwa18ComicClient
+import com.example.data.remote.comic.MultpornComicClient
 import com.example.data.remote.comic.NhentaiComicClient
 import com.example.data.remote.comic.NhentaiToComicClient
 import com.example.data.remote.comic.NhentaiXxxComicClient
 import com.example.data.remote.comic.ThreeHentaiComicClient
+import com.example.data.remote.comic.ThreeHentaiToComicClient
 import com.example.data.repository.AnimeRepositoryImpl
 import com.example.data.repository.ComicRepositoryImpl
 import com.example.data.repository.DownloadRepositoryImpl
@@ -352,7 +355,10 @@ fun MainShell(
   // streaming client (adult-proxy selector routes them), progress
   // in its own Room tables. A later source is one more client in
   // this list (1.0.72 added e-hentai, 3hentai, hentaifox and
-  // mangadistrict; 1.0.73 added doujins and the four mirrors).
+  // mangadistrict; 1.0.73 added doujins and the four mirrors;
+  // 1.0.74 adds multporn, hentairead and 3hentai.to — fourteen
+  // sources; the paheal booru was probed and dropped because
+  // its no-content-tags policy defeats the tag blacklist).
   // List order is merge priority: title-dedupe keeps the first
   // copy, so the originals rank above the mirrors.
   val comicRepository =
@@ -372,6 +378,9 @@ fun MainShell(
             NhentaiToComicClient(comicOkHttp),
             NhentaiXxxComicClient(comicOkHttp),
             HentaiEraComicClient(comicOkHttp),
+            MultpornComicClient(comicOkHttp),
+            HentaiReadComicClient(comicOkHttp),
+            ThreeHentaiToComicClient(comicOkHttp),
           ),
         continueReadingDao = database.comicContinueReadingDao(),
         chapterProgressDao = database.comicChapterProgressDao(),
