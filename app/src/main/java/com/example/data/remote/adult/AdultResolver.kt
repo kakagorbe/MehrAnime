@@ -394,13 +394,15 @@ class AdultResolver(
       countryOfOrigin = null,
       coverImageUrl = posterUrl,
       episodes = episodeList,
+      durationSeconds = durationSeconds,
+      views = views,
     )
   }
 
   private fun AnimationItem.toFallbackEntry(): HentaiFallbackEntry =
     HentaiFallbackEntry(
       domainId =
-        SourceIds.hentaiFallbackDomainId(
+        SourceIds.animationDomainId(
           source,
           "animation|" + pageUrl,
         ),
@@ -468,13 +470,13 @@ class AdultResolver(
   /** 1.0.83: animation search behind the hentai genre filter. */
   suspend fun searchAnimation(
     query: String,
-    selectedGenres: Set<String>,
+    selected: List<AnimationVocabularyOption>,
     page: Int,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val client = animation
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = client.search(query, selectedGenres, page)) {
+      when (val result = client.search(query, selected, page)) {
         is NetworkResult.Success ->
           NetworkResult.Success(
             SexVideoSearchOutcome(
@@ -490,6 +492,23 @@ class AdultResolver(
       NetworkResult.Error(NetworkFailure.Unknown(e))
     }
   }
+
+  fun popularAnimationVocabulary(): List<AnimationVocabularyOption> =
+    animation?.popularVocabulary() ?: AnimationVocabulary.popularOptions
+
+  suspend fun searchAnimationVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    animation?.searchVocabulary(query)
+      ?: AnimationVocabulary.search(
+        AnimationVocabulary.popularOptions,
+        query,
+      )
+
+  suspend fun suggestAnimationVocabulary(
+    query: String,
+  ): List<AnimationVocabularyOption> =
+    animation?.suggestVocabulary(query) ?: emptyList()
 
   private suspend fun fetchAnimationDetails(
     entry: HentaiFallbackEntry,
@@ -783,7 +802,8 @@ class AdultResolver(
       // registry owns it (see searchFallbackRows). Unknown registry
       // ids (evicted, or from before this round) are NotFound, never
       // guessed.
-      if (SourceIds.isHentaiFallbackId(animeId)) {
+      if (SourceIds.isHentaiFallbackId(animeId) ||
+        SourceIds.isAnimationId(animeId)) {
         val entry =
           lookupFallback(animeId)
             ?: return NetworkResult.Error(NetworkFailure.NotFound())
@@ -1493,7 +1513,9 @@ class AdultResolver(
       // 1.0.83: animation entries resolve directly from their own
       // registered page. No Hanime title search and no sex-video
       // cross-source fallback: animation and real film never mix.
-      if (SourceIds.isHentaiFallbackId(anime.id)) {
+      if (SourceIds.isHentaiFallbackId(anime.id) ||
+        SourceIds.isAnimationId(anime.id)
+      ) {
         val entry = lookupFallback(anime.id)
         if (entry?.isAnimation == true) {
           if (entry.source in excludedSources) {
