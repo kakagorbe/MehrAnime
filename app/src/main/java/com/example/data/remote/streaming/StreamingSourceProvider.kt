@@ -581,6 +581,7 @@ class StreamingFallbackResolver(
         StreamingSource.RULE34VIDEO -> ADULT_PROBE_TIMEOUT_MS
         StreamingSource.PORN3DX -> ADULT_PROBE_TIMEOUT_MS
         StreamingSource.RULEVID -> ADULT_PROBE_TIMEOUT_MS
+        StreamingSource.RULE34TUBE -> ADULT_PROBE_TIMEOUT_MS
       }
 
     fun defaultProviders(
