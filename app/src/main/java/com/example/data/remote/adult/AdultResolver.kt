@@ -2318,7 +2318,9 @@ class AdultResolver(
       synonyms = listOf(slug),
       description = description.takeIf { it.isNotBlank() },
       episodesCount = 1,
-      genres = tags.take(6),
+      // 1.0.71: all genres — the details «ژانرها» trigger
+      // expands the full list; the old 6-tag cap is gone.
+      genres = tags.distinct(),
       countryOfOrigin = null,
       // 1.0.38: `cover_url` is the dedicated 268x394 portrait key art;
       // `poster_url` is a 16:9 scene frame — cover first, poster fallback.
