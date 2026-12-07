@@ -382,6 +382,12 @@ class EhentaiComicClient(
       if (!seen.add(gid)) continue
       val category =
         comicFirstGroup(row, CATEGORY_REGEX)?.trim().orEmpty()
+      // Comic categories only (1.0.77): /popular is unfiltered
+      // server-side and mixes Misc/Cosplay/Image Set/Artist CG
+      // (and potentially Non-H) rows into the adults comic row.
+      if (COMIC_CATEGORIES.none { it.equals(category, ignoreCase = true) }) {
+        continue
+      }
       val western = category.equals("Western", ignoreCase = true)
       val title = comicFirstGroup(row, TITLE_REGEX).orEmpty()
       if (title.isBlank()) continue
@@ -539,6 +545,7 @@ class EhentaiComicClient(
   companion object {
     const val GALLERY_CHAPTER_ID = "gallery"
     private const val BASE = "https://e-hentai.org"
+    private val COMIC_CATEGORIES = setOf("Doujinshi", "Manga", "Western")
     private const val CAT_DOUJINSHI = 2
     private const val CAT_MANGA = 4
     private const val CAT_WESTERN = 512
