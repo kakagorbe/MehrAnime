@@ -72,6 +72,8 @@ import com.example.data.remote.streaming.StreamingSource
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import com.example.domain.model.WatchlistStatus
+import com.example.ui.components.EpisodeSortButton
+import com.example.ui.components.GenreTrigger
 import com.example.ui.components.MehrToastHost
 import com.example.ui.components.rememberMehrToastState
 import com.example.ui.details.components.DetailsActionSection
@@ -398,6 +400,20 @@ fun DetailsScreen(
         // season indicator now; there are no per-group headers any
         // more, so the list is one flat list.
         val visibleEpisodes = state.visibleEpisodes
+        // 1.0.71: episode order — oldest first by default for every
+        // kind (anime/hentai/sex-video), sort capsule reverses.
+        // Explicit (season, episode) sort, not source order: the
+        // sources do not all send oldest first.
+        var episodesNewestFirst by remember(anime.id) { mutableStateOf(false) }
+        val sortedEpisodes =
+          visibleEpisodes.sortedWith(
+            compareBy(
+              { episode: Episode -> episode.seasonNumber ?: 0 },
+              { episode: Episode -> episode.episodeNumber },
+            )
+          )
+        val displayedEpisodes =
+          if (episodesNewestFirst) sortedEpisodes.reversed() else sortedEpisodes
         // 1.0.34: Related/Similar tab — pure UI state, resets per anime.
         // No pick yet = follow the default (Related when it has items,
         // otherwise Similar); once the user picks a tab it sticks, even
@@ -519,6 +535,15 @@ fun DetailsScreen(
             DetailsSynopsisCard(description = anime.description)
           }
 
+          // 1.0.71: the small «ژانرها» trigger — tap expands every
+          // genre as chips, tap again hides them. Same component on
+          // anime / hentai / sex-video / comic details.
+          if (anime.genres.isNotEmpty()) {
+            item(key = "details_genres") {
+              GenreTrigger(genres = anime.genres, stateKey = anime.id.toString())
+            }
+          }
+
           // 1.0.5: animation studio (already in the details query +
           // mapper). 1.0.12: the trailer is gone entirely (Amin asked
           // to remove it) — no trailer section any more.
@@ -560,10 +585,24 @@ fun DetailsScreen(
           }
 
           item(key = "details_episodes_header") {
-            HomeSectionHeader(
-              title = episodesHeaderTitle,
-              showSeeAll = false,
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Box(modifier = Modifier.weight(1f)) {
+                HomeSectionHeader(
+                  title = episodesHeaderTitle,
+                  showSeeAll = false,
+                )
+              }
+              if (visibleEpisodes.size > 1) {
+                EpisodeSortButton(
+                  newestFirst = episodesNewestFirst,
+                  onToggle = { episodesNewestFirst = !episodesNewestFirst },
+                  modifier = Modifier.padding(end = 16.dp),
+                )
+              }
+            }
           }
 
           // 1.0.12: the continue banner below is driven by
@@ -602,7 +641,7 @@ fun DetailsScreen(
             // visibleEpisodes above). No per-group season headers:
             // the chips are the season indicator now.
             items(
-              items = visibleEpisodes,
+              items = displayedEpisodes,
               key = { ep ->
                 val season = ep.effectiveSeasonNumber(state.currentSeasonNumber)
                 "${anime.id}_s${season ?: 0}_ep_${ep.episodeNumber}"
