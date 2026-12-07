@@ -71,11 +71,14 @@ class Manhwa18ComicClient(
 
   override fun supports(filters: ComicFilters): Boolean {
     // Typed search with no genre cannot be adult-verified here.
-    if (filters.query.isNotBlank() && filters.genre == null) return false
+    if (filters.query.isNotBlank() && filters.genres.isEmpty()) return false
     if (filters.type != null && filters.type != ComicType.MANHWA) return false
     if (filters.country != null && filters.country != ComicCountry.KOREA) return false
     if (filters.language != null && filters.language != ComicLanguage.ENGLISH) return false
-    if (filters.genre != null && filters.genre.manhwaSlug.isNullOrBlank()) return false
+    // 1.0.79: multi-genre AND — every picked genre must carry
+    // a slug; search() fetches the first genre route and keeps
+    // only items whose embedded genre slugs carry them all.
+    if (filters.genres.any { it.manhwaSlug.isNullOrBlank() }) return false
     return true
   }
 
@@ -87,8 +90,9 @@ class Manhwa18ComicClient(
       // Always the genre route: the picked genre, or the site's
       // adult genre for plain browse. Items embed genre slugs
       // here, so non-adult catalogue items are filtered out.
-      val genreSlug =
-        filters.genre?.manhwaSlug?.takeIf { it.isNotBlank() } ?: "adult"
+      val pickedSlugs =
+        filters.genres.mapNotNull { it.manhwaSlug?.takeIf { s -> s.isNotBlank() } }
+      val genreSlug = pickedSlugs.firstOrNull() ?: "adult"
       val url = "$BASE/genre/${encode(genreSlug)}?page=$page"
       val props = fetchProps(url)
       val paginate = props.optJSONObject("paginate") ?: props.optJSONObject("mangas")
@@ -97,6 +101,8 @@ class Manhwa18ComicClient(
       for (i in 0 until data.length()) {
         val obj = data.optJSONObject(i) ?: continue
         if (!isAdultItem(obj)) continue
+        // 1.0.79: multi-genre AND on the embedded genre slugs.
+        if (!genreSlugsOf(obj).containsAll(pickedSlugs)) continue
         items.add(parseListItem(obj))
       }
       // The genre route takes no q/status — apply them here.
@@ -249,13 +255,18 @@ class Manhwa18ComicClient(
    * cleanly in live samples (ordinary action manhwa carries
    * none of these slugs).
    */
-  private fun isAdultItem(obj: JSONObject): Boolean {
-    val genres = obj.optJSONArray("genres") ?: return false
+  private fun isAdultItem(obj: JSONObject): Boolean =
+    genreSlugsOf(obj).any { it in ADULT_GENRE_SLUGS }
+
+  /** The genre slugs embedded in one genre-route item. */
+  private fun genreSlugsOf(obj: JSONObject): Set<String> {
+    val genres = obj.optJSONArray("genres") ?: return emptySet()
+    val slugs = HashSet<String>()
     for (i in 0 until genres.length()) {
       val slug = genres.optJSONObject(i)?.optString("slug")?.trim().orEmpty()
-      if (slug in ADULT_GENRE_SLUGS) return true
+      if (slug.isNotBlank()) slugs.add(slug)
     }
-    return false
+    return slugs
   }
 
   private fun parseListItem(obj: JSONObject): ComicSummary {
