@@ -2,11 +2,18 @@ package com.example.data.remote.adult
 
 import com.example.data.remote.common.fetchTextCancellable
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,22 +41,64 @@ class AnimationVocabularyClient(
   private var memoryCache: List<AnimationVocabularyOption>? = null
   private var memoryCacheAtMs: Long = 0L
 
+  // 1.0.88: the full-vocabulary refresh (about 55 + 48 + 4
+  // requests) runs in this scope, never on the caller's job.
+  // Before, a filter search blocked on ensureVocabulary() and
+  // every keystroke cancelled the caller's job, killing the
+  // refresh mid-flight and restarting it from zero on the next
+  // keystroke. Now searches answer from cache immediately and
+  // the refresh lands behind them, single-flight.
+  private val refreshScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var refreshJob: Job? = null
+
   /** Fixed popular chips, available instantly with no network. */
   fun popularOptions(): List<AnimationVocabularyOption> =
     AnimationVocabulary.popularOptions
 
   /**
-   * Search the merged vocabulary. Popular chips answer
-   * immediately; the full cache loads/refreshes behind the
-   * same call and stale cache stays usable when a refresh
-   * fails. Live suggestions are merged in by the caller.
+   * Search the merged vocabulary. 1.0.88: answers immediately
+   * from memory/disk cache (popular chips when neither exists
+   * yet) and kicks the full refresh in the background when the
+   * cache is stale — the caller never waits on the ~100-request
+   * refresh, and typing cannot cancel it. Live suggestions are
+   * merged in by the caller.
    */
   suspend fun searchVocabulary(
     query: String,
     limit: Int = 80,
   ): List<AnimationVocabularyOption> {
-    val vocabulary = ensureVocabulary()
+    val vocabulary = cachedVocabulary()
+    kickVocabularyRefreshIfStale()
     return AnimationVocabulary.search(vocabulary, query, limit)
+  }
+
+  /** Memory cache, else the disk cache loaded once, else popular. */
+  private suspend fun cachedVocabulary(): List<AnimationVocabularyOption> {
+    memoryCache?.let { return it }
+    val disk = withContext(Dispatchers.IO) { loadDiskCache() }
+    if (disk != null) {
+      memoryCache = disk.first
+      memoryCacheAtMs = disk.second
+      return disk.first
+    }
+    return AnimationVocabulary.popularOptions
+  }
+
+  @Synchronized
+  private fun kickVocabularyRefreshIfStale() {
+    val fresh =
+      memoryCache != null &&
+        System.currentTimeMillis() - memoryCacheAtMs < CACHE_TTL_MS
+    if (fresh || refreshJob?.isActive == true) return
+    refreshJob =
+      refreshScope.launch {
+        try {
+          ensureVocabulary()
+        } catch (_: Exception) {
+          // Stale cache stays usable; next search retries.
+        }
+      }
   }
 
   suspend fun ensureVocabulary(): List<AnimationVocabularyOption> {
@@ -559,7 +608,12 @@ class AnimationVocabularyClient(
         .header("User-Agent", CHROME_USER_AGENT)
         .header("Referer", referer)
         .build()
-    return okHttpClient.fetchTextCancellable(request)
+    // 1.0.88: one hung vocabulary request used to stall its
+    // whole chunk (measured 25 s+ through the proxy); cap each
+    // request so partial vocabulary lands fast.
+    return withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+      okHttpClient.fetchTextCancellable(request)
+    } ?: throw IOException("vocabulary request timed out")
   }
 
   private fun encodeQuery(value: String): String =
@@ -575,6 +629,7 @@ class AnimationVocabularyClient(
     const val CACHE_FILE = "animation_vocabulary.json"
     const val CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
     const val REFRESH_TIMEOUT_MS = 180_000L
+    const val REQUEST_TIMEOUT_MS = 12_000L
     const val MIN_USEFUL_VOCABULARY = 1_000
   }
 }
