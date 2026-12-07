@@ -34,6 +34,10 @@ enum class ComicSourceKind {
   MULTPORN,
   HENTAIREAD,
   THREEHENTAI_TO,
+  // 1.0.76: hdporncomics.com — western/parody archive, the
+  // fifteenth source (tag-based search only; the site has no
+  // working text search).
+  HDPORNCOMICS,
 }
 
 enum class ComicType {
@@ -98,6 +102,9 @@ data class ComicGenreOption(
   val multpornSlug: String? = null,
   val hentaiReadSlug: String? = null,
   val threeHentaiToSlug: String? = null,
+  // 1.0.76: hdporncomics tag slug (elongated spellings kept
+  // verbatim — big-breastss is the real archive slug).
+  val hdPornComicsSlug: String? = null,
 )
 
 /** The full comics search filter set. Null = no restriction. */
