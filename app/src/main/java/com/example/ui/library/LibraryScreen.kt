@@ -65,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicContinueReading
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
@@ -91,6 +92,9 @@ fun LibraryScreen(
   // 1.0.50: "رمز رو بلد نیستم" in the adults password dialog — same
   // Telegram link as the home Adults section and the adults search.
   onDontKnowPassword: () -> Unit = {},
+  // 1.0.71: comic history — tap continues reading in the reader.
+  onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit =
+    { _, _, _ -> },
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
   modifier: Modifier = Modifier,
@@ -100,6 +104,11 @@ fun LibraryScreen(
   // 1.0.50: adults halves of both lists + the adults-view gate state.
   val adultWatchlist by viewModel.adultWatchlist.collectAsStateWithLifecycle()
   val adultHistory by viewModel.adultContinueWatching.collectAsStateWithLifecycle()
+  // 1.0.71: adults history split — هنتای | فیلم ۱۸+ | کمیک.
+  val hentaiHistory by viewModel.hentaiHistory.collectAsStateWithLifecycle()
+  val sexVideoHistory by viewModel.sexVideoHistory.collectAsStateWithLifecycle()
+  val comicHistory by viewModel.comicHistory.collectAsStateWithLifecycle()
+  val adultsHistoryKind by viewModel.adultsHistoryKind.collectAsStateWithLifecycle()
   val adultsView by viewModel.adultsView.collectAsStateWithLifecycle()
   val showAdultsPasswordDialog by viewModel.showAdultsPasswordDialog.collectAsStateWithLifecycle()
   val adultsPasswordError by viewModel.adultsPasswordError.collectAsStateWithLifecycle()
@@ -108,7 +117,13 @@ fun LibraryScreen(
   // below (header counts, background poster, grid/list, removal)
   // reads these, never the raw normal lists.
   val activeWatchlist = if (adultsView == LibraryAdultsView.WATCHLIST) adultWatchlist else watchlist
-  val activeHistory = if (adultsView == LibraryAdultsView.HISTORY) adultHistory else historyItems
+  val activeHistory =
+    when {
+      adultsView != LibraryAdultsView.HISTORY -> historyItems
+      adultsHistoryKind == AdultsHistoryKind.HENTAI -> hentaiHistory
+      adultsHistoryKind == AdultsHistoryKind.SEX_VIDEO -> sexVideoHistory
+      else -> adultHistory
+    }
   // 1.0.20: progress rings — completed-episode counts + known totals per
   // anime (real data only; an anime with no rows or no known total gets
   // no ring — see libraryRingFraction).
@@ -156,7 +171,15 @@ fun LibraryScreen(
       LibraryHeaderAndTabs(
         selectedTab = selectedTab,
         watchlistCount = activeWatchlist?.size ?: 0,
-        historyCount = activeHistory?.size ?: 0,
+        historyCount =
+          if (
+            adultsView == LibraryAdultsView.HISTORY &&
+              adultsHistoryKind == AdultsHistoryKind.COMIC
+          ) {
+            comicHistory.size
+          } else {
+            activeHistory?.size ?: 0
+          },
         onSelectTab = {
           selectedTab = it
           viewModel.onAdultsViewClosed()
@@ -210,6 +233,15 @@ fun LibraryScreen(
           onClick =
             if (selectedTab == LibraryTab.WATCHLIST) viewModel::onAdultsWatchlistClicked
             else viewModel::onAdultsHistoryClicked,
+        )
+      }
+
+      // 1.0.71: the three adults-history buttons — each list is
+      // only its own kind, last viewed first, never mixed.
+      if (adultsView == LibraryAdultsView.HISTORY) {
+        AdultsHistoryKindRow(
+          selected = adultsHistoryKind,
+          onSelect = viewModel::setAdultsHistoryKind,
         )
       }
 
@@ -329,6 +361,17 @@ fun LibraryScreen(
         }
 
         LibraryTab.HISTORY -> {
+          if (
+            adultsView == LibraryAdultsView.HISTORY &&
+              adultsHistoryKind == AdultsHistoryKind.COMIC
+          ) {
+            ComicHistoryList(
+              items = comicHistory,
+              onOpenComicReader = onOpenComicReader,
+              onRemove = viewModel::removeComicFromHistory,
+              modifier = Modifier.weight(1f),
+            )
+          } else {
           val history = activeHistory
           if (history == null) {
             // First load: shimmer, not a false empty state.
@@ -413,6 +456,7 @@ fun LibraryScreen(
                 )
               }
             }
+          }
           }
         }
       }
@@ -1002,5 +1046,194 @@ private fun LibraryAdultsViewHeader(
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
     )
+  }
+}
+
+/**
+ * 1.0.71: هنتای | فیلم ۱۸+ | کمیک — the adults-history kind
+ * switch. Same pill family as the adults-search tab switch.
+ */
+@Composable
+private fun AdultsHistoryKindRow(
+  selected: AdultsHistoryKind,
+  onSelect: (AdultsHistoryKind) -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    for (kind in AdultsHistoryKind.entries) {
+      val isSelected = kind == selected
+      val containerColor by
+        animateColorAsState(
+          targetValue =
+            if (isSelected) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.surfaceContainerLow,
+          label = "adults_history_kind_bg",
+        )
+      val textColor by
+        animateColorAsState(
+          targetValue =
+            if (isSelected) MaterialTheme.colorScheme.onPrimary
+            else MaterialTheme.colorScheme.onSurface,
+          label = "adults_history_kind_text",
+        )
+      Surface(
+        onClick = { onSelect(kind) },
+        shape = RoundedCornerShape(100.dp),
+        color = containerColor,
+        modifier =
+          Modifier.weight(1f)
+            .testTag("adults_history_kind_${kind.name.lowercase()}"),
+      ) {
+        Text(
+          text =
+            stringResource(
+              when (kind) {
+                AdultsHistoryKind.HENTAI -> R.string.adult_search_tab_hentai
+                AdultsHistoryKind.SEX_VIDEO -> R.string.adult_search_tab_sex_video
+                AdultsHistoryKind.COMIC -> R.string.library_history_comic
+              }
+            ),
+          style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+          color = textColor,
+          textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+          maxLines = 1,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+        )
+      }
+    }
+  }
+}
+
+/**
+ * 1.0.71: comic continue-reading history — last read first, tap
+ * resumes in the reader at the saved chapter/page. This list
+ * exists only here, behind the adults gate; comics never appear
+ * in the main home Continue Watching row.
+ */
+@Composable
+private fun ComicHistoryList(
+  items: List<ComicContinueReading>,
+  onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit,
+  onRemove: (String) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  if (items.isEmpty()) {
+    Box(
+      modifier = modifier.fillMaxWidth(),
+      contentAlignment = Alignment.Center,
+    ) {
+      MehrLottieEmptyState(
+        title = stringResource(R.string.library_comic_history_empty),
+        subtitle = stringResource(R.string.library_comic_history_empty_subtitle),
+        ctaLabel = null,
+        onCtaClick = null,
+        modifier =
+          Modifier.fillMaxWidth().widthIn(max = 520.dp)
+            .testTag("library_comic_history_empty_state"),
+      )
+    }
+    return
+  }
+  LazyColumn(
+    modifier = modifier.fillMaxWidth().testTag("library_comic_history_list"),
+    contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    items(items = items, key = { item -> "comic_hist_${item.comicId}" }) { item ->
+      ComicHistoryCard(
+        item = item,
+        onClick = { onOpenComicReader(item.comicId, item.chapterId, item.pageIndex) },
+        onRemove = { onRemove(item.comicId) },
+      )
+    }
+  }
+}
+
+@Composable
+private fun ComicHistoryCard(
+  item: ComicContinueReading,
+  onClick: () -> Unit,
+  onRemove: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border =
+      BorderStroke(
+        width = 1.dp,
+        color = LocalMehrColors.current.glassBorder.copy(alpha = 0.3f),
+      ),
+    modifier =
+      Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+        .testTag("comic_history_card_${item.comicId}"),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        modifier = Modifier.width(54.dp).aspectRatio(2f / 3f),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      ) {
+        val placeholder = rememberPosterPlaceholderPainter()
+        AsyncImage(
+          model = item.coverUrl,
+          contentDescription = item.title,
+          contentScale = ContentScale.Crop,
+          placeholder = placeholder,
+          error = placeholder,
+          fallback = placeholder,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = item.title,
+          style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 2,
+          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        )
+        Text(
+          text =
+            listOf(
+              item.chapterTitle,
+              stringResource(
+                R.string.comic_reader_page_of,
+                toPersianNumber(item.pageIndex + 1),
+                toPersianNumber(item.pageCount),
+              ),
+            ).filter { it.isNotBlank() }.joinToString(" • "),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        )
+        androidx.compose.material3.LinearProgressIndicator(
+          progress = { item.progressFraction },
+          modifier =
+            Modifier.fillMaxWidth().height(4.dp)
+              .clip(RoundedCornerShape(100.dp)),
+        )
+      }
+      IconButton(
+        onClick = onRemove,
+        modifier = Modifier.testTag("comic_history_remove_${item.comicId}"),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Delete,
+          contentDescription = stringResource(R.string.library_action_remove),
+          tint = MaterialTheme.colorScheme.error,
+        )
+      }
+    }
   }
 }
