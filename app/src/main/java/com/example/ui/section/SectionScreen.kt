@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -50,6 +49,7 @@ import com.example.R
 import com.example.domain.model.Anime
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
+import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.AdultsPasswordError
 import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AnimationWideCard
@@ -145,7 +145,8 @@ fun SectionScreen(
       SectionKind.GENRE -> viewModel.genre
     }
 
-  val listState = rememberLazyListState()
+  val listState =
+    rememberStableLazyListState("section_${viewModel.kind.name}_${viewModel.genre}_scroll")
 
   // The scroll watcher is keyed only on listState: keying it on result
   // size / paging flags restarted it on every page load. Live state is
