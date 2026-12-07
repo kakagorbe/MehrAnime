@@ -344,8 +344,6 @@ fun DetailsHeroHeader(
             MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
               .withNeonTitleGlow(),
           color = MaterialTheme.colorScheme.onBackground,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
         )
 
         // 1.0.29: the subtitle hides when the romaji equals the title
