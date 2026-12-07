@@ -135,7 +135,8 @@ internal fun comicFirstGroup(html: String, regex: Regex): String? =
 
 /**
  * 1.0.74: hard tag blacklist for the user-upload archives
- * (multporn, hentairead, 3hentai.to). Anything childlike,
+ * (multporn, hentairead, 3hentai.to; 1.0.76 hdporncomics).
+ * Anything childlike,
  * non-consensual, voyeur/leaked, guro/snuff, bestiality or
  * scat/urine is refused: genre vocabularies drop these tags,
  * list cards carrying one are dropped, and a details page
@@ -156,6 +157,7 @@ internal val COMIC_TAG_BLACKLIST: Set<String> =
     "ageplay",
     // Non-consensual.
     "rape", "raped", "rapist", "nonconsensual", "non_consensual",
+    "nonconsent", "mindcontrol",
     "forced", "force", "coercion", "coerced", "blackmail",
     "kidnapping", "abduction", "mind_control", "mind_break",
     "mindbreak", "hypnosis", "hypnotic", "compulsion",
@@ -170,26 +172,61 @@ internal val COMIC_TAG_BLACKLIST: Set<String> =
     "asphyxiation", "blood", "wound", "injury", "death",
     "killing", "murder",
     // Bestiality.
-    "bestiality", "zoophilia", "animal", "animals", "dog",
+    "bestiality", "beastiality", "zoophilia", "animal", "animals",
+    "dog",
     "horse", "pig", "cow", "sheep", "goat", "donkey",
     // Scat / urine.
-    "scat", "feces", "faeces", "shit", "urine", "piss",
+    "scat", "feces", "faeces", "shit", "urine", "urination", "piss",
     "watersports", "omorashi",
   )
 
 private val COMIC_TAG_BLACKLIST_STEMS: Set<String> =
   setOf(
     "loli", "shota", "rape", "child", "toddler", "bestiality",
-    "guro", "scat",
+    "beastiality", "guro", "scat",
   )
 
-/** Normalised blacklist test for one source tag/slug/label. */
+/**
+ * Normalised blacklist test for one source tag/slug/label.
+ * 1.0.76: some taxonomies elongate spellings (hdporncomics
+ * writes big-breastss, full-colorrr), which would also hide a
+ * blacklisted tag behind extra letters, so the collapsed forms
+ * (letter runs of 3+ squeezed to one, and every run squeezed
+ * to one) are tested too. Whole-token stems keep
+ * "childhood_friend" and "grape" safe under every form.
+ */
 internal fun comicTagBlacklisted(tag: String): Boolean {
   val normalized =
     tag.trim().lowercase()
       .replace('-', '_')
       .replace(' ', '_')
   if (normalized.isBlank()) return false
-  if (normalized in COMIC_TAG_BLACKLIST) return true
-  return normalized.split('_').any { it in COMIC_TAG_BLACKLIST_STEMS }
+  val candidates =
+    setOf(
+      normalized,
+      collapseLetterRuns(normalized, minRun = 3),
+      collapseLetterRuns(normalized, minRun = 2),
+    )
+  return candidates.any { candidate ->
+    candidate in COMIC_TAG_BLACKLIST ||
+      candidate.split('_').any { it in COMIC_TAG_BLACKLIST_STEMS }
+  }
+}
+
+/** "big_breastss" with minRun 3 -> "big_breastss" (ss kept). */
+private fun collapseLetterRuns(value: String, minRun: Int): String {
+  val out = StringBuilder(value.length)
+  var i = 0
+  while (i < value.length) {
+    var j = i + 1
+    while (j < value.length && value[j] == value[i]) j++
+    val run = j - i
+    if (run >= minRun && value[i].isLetter()) {
+      out.append(value[i])
+    } else {
+      out.append(value.substring(i, j))
+    }
+    i = j
+  }
+  return out.toString()
 }
