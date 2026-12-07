@@ -51,13 +51,41 @@ class ComicRepositoryImpl(
     page: Int,
   ): NetworkResult<ComicListPage> {
     val active = clients.filter { it.supports(filters) }
-    if (active.isEmpty()) {
+    // 1.0.81: multi-genre coverage. Only four sources AND genres
+    // natively; the other eleven serve one genre archive at a
+    // time and used to drop out entirely, so most genre pairs
+    // (the merged vocabulary is 628 options, mostly
+    // source-specific) had NO serving source and returned empty
+    // even though the intersection exists (Amin's vc81 bug).
+    // Those sources now answer through the archive intersection
+    // below: fetch each genre's archive pages and keep the items
+    // present in every one — a real AND, never a faked match.
+    // A typed query stays native-only: with a query most clients
+    // search text and ignore the genre, so intersecting their
+    // pages would fake the genre filter.
+    val archiveClients =
+      if (filters.genres.size > 1 && filters.query.isBlank()) {
+        clients.filter { client ->
+          client !in active &&
+            filters.genres.all { genre ->
+              client.supports(filters.copy(genres = setOf(genre)))
+            }
+        }
+      } else {
+        emptyList()
+      }
+    if (active.isEmpty() && archiveClients.isEmpty()) {
       return NetworkResult.Success(ComicListPage(items = emptyList(), hasMore = false))
     }
     val results =
       coroutineScope {
-        active.map { client -> async { client.search(filters, page) } }
-          .map { it.await() }
+        val nativeJobs =
+          active.map { client -> async { client.search(filters, page) } }
+        val archiveJobs =
+          archiveClients.map { client ->
+            async { archiveIntersection(client, filters, page) }
+          }
+        (nativeJobs + archiveJobs).map { it.await() }
       }
     val successes = results.filterIsInstance<NetworkResult.Success<ComicListPage>>()
     if (successes.isEmpty()) {
@@ -83,6 +111,75 @@ class ComicRepositoryImpl(
         items = merged,
         hasMore = successes.any { it.data.hasMore },
       )
+    )
+  }
+
+  /**
+   * 1.0.81: one single-archive source's multi-genre AND. Fetches
+   * a window of archive pages per genre (round by round, stopping
+   * once the intersection is usefully full) and keeps the items
+   * whose id appears in EVERY genre's archive. Page N reads the
+   * Nth window, so paging walks deeper into the archives.
+   * Live-verified 2026-12-07: e.g. big-breasts + sole-female
+   * intersects to 34 ids within 4 pages on 3hentai and 36 on
+   * hentaifox, where the old code returned nothing from them.
+   * Blacklist filtering already happened inside each archive
+   * page, so the intersection inherits it unchanged.
+   */
+  private suspend fun archiveIntersection(
+    client: ComicSourceClient,
+    filters: ComicFilters,
+    page: Int,
+  ): NetworkResult<ComicListPage> {
+    val genres = filters.genres.toList()
+    val startPage = (page.coerceAtLeast(1) - 1) * ARCHIVE_WINDOW_PAGES + 1
+    val perGenreItems = genres.map { ArrayList<ComicSummary>() }
+    var anySuccess = false
+    var hasMore = false
+    var firstFailure: NetworkFailure? = null
+    var intersection: List<ComicSummary> = emptyList()
+    for (round in 0 until ARCHIVE_WINDOW_PAGES) {
+      val roundResults =
+        coroutineScope {
+          genres
+            .map { genre ->
+              async {
+                client.search(
+                  filters.copy(genres = setOf(genre)),
+                  startPage + round,
+                )
+              }
+            }
+            .map { it.await() }
+        }
+      var roundHasMore = false
+      roundResults.forEachIndexed { index, result ->
+        when (result) {
+          is NetworkResult.Success -> {
+            anySuccess = true
+            perGenreItems[index].addAll(result.data.items)
+            if (result.data.hasMore) roundHasMore = true
+          }
+          is NetworkResult.Error -> {
+            if (firstFailure == null) firstFailure = result.failure
+          }
+        }
+      }
+      hasMore = roundHasMore
+      val otherIdSets =
+        perGenreItems.drop(1).map { items -> items.map { it.id }.toSet() }
+      intersection =
+        perGenreItems.first()
+          .distinctBy { it.id }
+          .filter { item -> otherIdSets.all { item.id in it } }
+      if (intersection.size >= ARCHIVE_INTERSECTION_TARGET) break
+      if (!roundHasMore) break
+    }
+    if (!anySuccess) {
+      return NetworkResult.Error(firstFailure ?: NetworkFailure.Unknown())
+    }
+    return NetworkResult.Success(
+      ComicListPage(items = intersection, hasMore = hasMore)
     )
   }
 
@@ -300,6 +397,14 @@ class ComicRepositoryImpl(
       .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
       .trim()
       .replace(Regex("\\s+"), " ")
+  }
+
+  private companion object {
+    // 1.0.81: archive-intersection window — up to 4 archive pages
+    // per genre per UI page, stopping early once 12 intersecting
+    // items are in hand.
+    const val ARCHIVE_WINDOW_PAGES = 4
+    const val ARCHIVE_INTERSECTION_TARGET = 12
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
