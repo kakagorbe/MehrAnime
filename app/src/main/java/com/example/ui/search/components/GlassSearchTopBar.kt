@@ -76,6 +76,7 @@ fun GlassSearchTopBar(
   isFilterPopupOpen: Boolean = false,
   onFilterPopupReset: () -> Unit = {},
   onFilterPopupApply: () -> Unit = {},
+  onFilterPopupClose: () -> Unit = {},
   filterPopupTitle: String = "",
   filterPopupResultCountText: String? = null,
   filterPopupContent: (@Composable ColumnScope.() -> Unit)? = null,
@@ -218,6 +219,7 @@ fun GlassSearchTopBar(
             title = filterPopupTitle,
             onReset = onFilterPopupReset,
             onApply = onFilterPopupApply,
+            onClose = onFilterPopupClose,
             testTag = "search_filter_popup",
             resultCountText = filterPopupResultCountText,
           ) {
