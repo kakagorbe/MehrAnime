@@ -73,10 +73,9 @@ class ThreeHentaiToComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
-    // 1.0.79: this source serves one genre archive at a time, so
-    // a multi-genre (AND) pick is honestly not served here — the
-    // sources that can AND genres answer instead.
-    if (filters.genres.size > 1) return false
+    // 1.0.81: multi-genre AND is native via the search route's
+    // tag:"..." terms (verified live: 25/25 cards carry both
+    // tag ids, a nonsense tag empties the result).
     if (filters.type != null && filters.type != ComicType.MANGA) {
       return false
     }
@@ -138,7 +137,24 @@ class ThreeHentaiToComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlug = filters.genres.firstOrNull()?.threeHentaiToSlug?.takeIf { it.isNotBlank() }
+    val genreSlugs =
+      filters.genres.mapNotNull {
+        it.threeHentaiToSlug?.takeIf { slug -> slug.isNotBlank() }
+      }
+    // 1.0.81: several genres go through the tag:"..." AND search;
+    // a single genre keeps its tag archive (slugify 404 = empty).
+    if (genreSlugs.size > 1) {
+      val terms =
+        genreSlugs.map { slug -> "tag:\"${slug.replace('-', ' ')}\"" }
+          .toMutableList()
+      if (filters.query.isNotBlank()) terms.add(filters.query.trim())
+      val params = ArrayList<String>()
+      params.add("q=${comicEncode(terms.joinToString(" "))}")
+      if (filters.sort == ComicSort.POPULAR) params.add("sort=popular")
+      if (page > 1) params.add("page=$page")
+      return "$BASE/search/?" + params.joinToString("&")
+    }
+    val genreSlug = genreSlugs.firstOrNull()
     val popular = filters.sort == ComicSort.POPULAR
     val params = ArrayList<String>()
     if (popular && genreSlug != null) params.add("sort=popular")
