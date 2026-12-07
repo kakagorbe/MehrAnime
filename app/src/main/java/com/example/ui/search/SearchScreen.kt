@@ -77,9 +77,9 @@ import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.components.ActiveFilterChip
 import com.example.ui.search.components.ActiveFilterChips
-import com.example.ui.search.components.FilterChipFlow
-import com.example.ui.search.components.FilterSheetGroup
 import com.example.ui.search.components.FilterSheetItem
+import com.example.ui.search.components.FilterTriggerGroup
+import com.example.ui.search.components.FilterTriggerIcon
 import com.example.ui.search.components.GlassSearchTopBar
 import com.example.ui.search.components.SearchFilterChipsRow
 import com.example.ui.theme.GlassBackground
@@ -139,6 +139,12 @@ fun SearchScreen(
       onFilterPopupReset = viewModel::resetFilterPopup,
       onFilterPopupApply = viewModel::applyFilterPopup,
       filterPopupTitle = stringResource(R.string.search_filter_popup_title),
+      filterPopupResultCountText =
+        stringResource(
+          R.string.filter_current_results_count,
+          toPersianNumber(uiState.results.size) +
+            (if (uiState.hasNextPage) "+" else ""),
+        ),
     ) {
       // Genre + country + status + year. Genre and country are
       // client-side ANDs with the seasonYear pass-through rule (see
@@ -154,98 +160,125 @@ fun SearchScreen(
           modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
         )
       }
-      FilterSheetGroup(title = stringResource(R.string.search_filter_genre)) {
-        FilterChipFlow(
-          items =
-            uiState.availableGenres
-              .filter { it.genreName != null }
-              .map { genre ->
-                FilterSheetItem(
-                  key = genre.genreName ?: "",
-                  label =
-                    genre.customLabel
-                      ?: genre.labelRes?.let { stringResource(it) }.orEmpty(),
-                  selected = genre in uiState.draftGenres,
-                  onToggle = { viewModel.toggleDraftGenre(genre) },
-                )
-              },
-        )
-      }
+      // 1.0.75: every group is a trigger (Amin's approved design);
+      // opening one shows its option search beside the trigger.
+      // Options and draft semantics are exactly the pre-1.0.75 ones.
+      FilterTriggerGroup(
+        title = stringResource(R.string.search_filter_genre),
+        icon = FilterTriggerIcon.GENRE,
+        selectedCount = uiState.draftGenres.size,
+        stateKey = "anime_genre",
+        items =
+          uiState.availableGenres
+            .filter { it.genreName != null }
+            .map { genre ->
+              val label =
+                genre.customLabel
+                  ?: genre.labelRes?.let { stringResource(it) }.orEmpty()
+              FilterSheetItem(
+                key = genre.genreName ?: "",
+                label = label,
+                selected = genre in uiState.draftGenres,
+                onToggle = { viewModel.toggleDraftGenre(genre) },
+                searchText = "$label ${genre.genreName.orEmpty()}",
+              )
+            },
+      )
       if (uiState.availableCountries.isNotEmpty()) {
-        FilterSheetGroup(title = stringResource(R.string.search_filter_country)) {
-          // 1.0.32: country mode — include vs "except these
-          // countries". Only shown once at least one country is
-          // picked: with no selection the mode changes nothing.
-          if (uiState.draftCountries.isNotEmpty()) {
-            FilterChipFlow(
-              items =
-                listOf(
+        FilterTriggerGroup(
+          title = stringResource(R.string.search_filter_country),
+          icon = FilterTriggerIcon.COUNTRY,
+          selectedCount = uiState.draftCountries.size,
+          stateKey = "anime_country",
+          items =
+            buildList {
+              // 1.0.32: country mode — include vs "except these
+              // countries". Only shown once at least one country is
+              // picked: with no selection the mode changes nothing.
+              if (uiState.draftCountries.isNotEmpty()) {
+                add(
                   FilterSheetItem(
                     key = "country_mode_include",
                     label = stringResource(R.string.search_filter_country_only),
                     selected = !uiState.draftCountryExclude,
                     onToggle = { viewModel.setDraftCountryExclude(false) },
-                  ),
+                    searchText =
+                      stringResource(R.string.search_filter_country_only) +
+                        " only include",
+                  )
+                )
+                add(
                   FilterSheetItem(
                     key = "country_mode_except",
                     label = stringResource(R.string.search_filter_country_except),
                     selected = uiState.draftCountryExclude,
                     onToggle = { viewModel.setDraftCountryExclude(true) },
-                  ),
-                ),
-            )
-          }
-          FilterChipFlow(
-            items =
-              uiState.availableCountries.map { country ->
-                FilterSheetItem(
-                  key = country.id.toString(),
-                  label = country.name,
-                  selected = country in uiState.draftCountries,
-                  onToggle = { viewModel.toggleDraftCountry(country) },
+                    searchText =
+                      stringResource(R.string.search_filter_country_except) +
+                        " except exclude",
+                  )
                 )
-              },
-          )
-        }
-      }
-      FilterSheetGroup(title = stringResource(R.string.search_filter_status)) {
-        FilterChipFlow(
-          items =
-            SearchStatusFilter.entries.map { status ->
-              FilterSheetItem(
-                key = status.name,
-                label = stringResource(status.labelRes),
-                selected = status == uiState.draftStatus,
-                onToggle = { viewModel.setDraftStatus(status) },
-              )
-            },
-        )
-      }
-      FilterSheetGroup(title = stringResource(R.string.search_filter_year)) {
-        FilterChipFlow(
-          items =
-            buildList {
-              add(
-                FilterSheetItem(
-                  key = "year_all",
-                  label = stringResource(R.string.filter_all),
-                  selected = uiState.draftYear == null,
-                  onToggle = { viewModel.setDraftYear(null) },
-                ),
-              )
-              SearchUiState.availableYears.forEach { year ->
+              }
+              uiState.availableCountries.forEach { country ->
                 add(
                   FilterSheetItem(
-                    key = "year_$year",
-                    label = toPersianNumber(year),
-                    selected = uiState.draftYear == year,
-                    onToggle = { viewModel.setDraftYear(year) },
-                  ),
+                    key = country.id.toString(),
+                    label = country.name,
+                    selected = country in uiState.draftCountries,
+                    onToggle = { viewModel.toggleDraftCountry(country) },
+                    searchText = "${country.name} ${country.id}",
+                  )
                 )
               }
             },
         )
       }
+      FilterTriggerGroup(
+        title = stringResource(R.string.search_filter_status),
+        icon = FilterTriggerIcon.STATUS,
+        selectedCount = if (uiState.draftStatus != SearchStatusFilter.ALL) 1 else 0,
+        stateKey = "anime_status",
+        items =
+          SearchStatusFilter.entries.map { status ->
+            val label = stringResource(status.labelRes)
+            FilterSheetItem(
+              key = status.name,
+              label = label,
+              selected = status == uiState.draftStatus,
+              onToggle = { viewModel.setDraftStatus(status) },
+              searchText = "$label ${status.name} ${status.statusKey.orEmpty()}",
+            )
+          },
+      )
+      FilterTriggerGroup(
+        title = stringResource(R.string.search_filter_year),
+        icon = FilterTriggerIcon.YEAR,
+        selectedCount = if (uiState.draftYear != null) 1 else 0,
+        stateKey = "anime_year",
+        items =
+          buildList {
+            add(
+              FilterSheetItem(
+                key = "year_all",
+                label = stringResource(R.string.filter_all),
+                selected = uiState.draftYear == null,
+                onToggle = { viewModel.setDraftYear(null) },
+                searchText = stringResource(R.string.filter_all) + " all",
+              )
+            )
+            SearchUiState.availableYears.forEach { year ->
+              add(
+                FilterSheetItem(
+                  key = "year_$year",
+                  label = toPersianNumber(year),
+                  selected = uiState.draftYear == year,
+                  onToggle = { viewModel.setDraftYear(year) },
+                  searchText = "${toPersianNumber(year)} $year",
+                )
+              )
+            }
+          },
+      )
     }
 
     // 1.0.23: the adults search entry — a separate, clearly locked
