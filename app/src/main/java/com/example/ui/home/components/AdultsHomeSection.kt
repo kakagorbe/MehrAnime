@@ -234,14 +234,14 @@ fun LazyListScope.AdultsHomeSection(
       )
       // 1.0.35: sex-video rows — rendered only when the sources
       // actually returned videos (an empty row would look broken).
+      // Wide 16:9 carousel cards, like animation: the full long
+      // title shows instead of 2 cut lines under a poster.
       if (state.sexVideoTrending.isNotEmpty()) {
-        animePosterCarouselSection(
+        animationCarouselSection(
           sectionKey = "sexvideo_trending",
           title = sexVideoTitle,
           items = state.sexVideoTrending,
           maxItems = 30,
-          showEpisodeBadge = false,
-          parallaxOffset = parallaxOffset,
           sharedTransitionScope = sharedTransitionScope,
           animatedVisibilityScope = animatedVisibilityScope,
           onSeeAllClick =
@@ -252,13 +252,11 @@ fun LazyListScope.AdultsHomeSection(
         )
       }
       if (state.sexVideoNewest.isNotEmpty()) {
-        animePosterCarouselSection(
+        animationCarouselSection(
           sectionKey = "sexvideo_newest",
           title = sexVideoNewestTitle,
           items = state.sexVideoNewest,
           maxItems = 30,
-          showEpisodeBadge = false,
-          parallaxOffset = parallaxOffset,
           sharedTransitionScope = sharedTransitionScope,
           animatedVisibilityScope = animatedVisibilityScope,
           onSeeAllClick =
@@ -272,13 +270,11 @@ fun LazyListScope.AdultsHomeSection(
       // latest feed, "Full Video"-marked cards). Rendered only when
       // the feed actually returned full videos.
       if (state.sexVideoFullVideo.isNotEmpty()) {
-        animePosterCarouselSection(
+        animationCarouselSection(
           sectionKey = "sexvideo_full_video",
           title = sexVideoFullVideoTitle,
           items = state.sexVideoFullVideo,
           maxItems = 30,
-          showEpisodeBadge = false,
-          parallaxOffset = parallaxOffset,
           sharedTransitionScope = sharedTransitionScope,
           animatedVisibilityScope = animatedVisibilityScope,
           onSeeAllClick =
@@ -292,13 +288,11 @@ fun LazyListScope.AdultsHomeSection(
       // /networks/brazzers-com/ feed). Rendered only when the feed
       // actually returned videos.
       if (state.sexVideoBrazzers.isNotEmpty()) {
-        animePosterCarouselSection(
+        animationCarouselSection(
           sectionKey = "sexvideo_brazzers",
           title = sexVideoBrazzersTitle,
           items = state.sexVideoBrazzers,
           maxItems = 30,
-          showEpisodeBadge = false,
-          parallaxOffset = parallaxOffset,
           sharedTransitionScope = sharedTransitionScope,
           animatedVisibilityScope = animatedVisibilityScope,
           onSeeAllClick =
