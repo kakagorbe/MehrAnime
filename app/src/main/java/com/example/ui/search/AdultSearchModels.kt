@@ -1,6 +1,7 @@
 package com.example.ui.search
 
 import com.example.data.remote.adult.AdultGenreCount
+import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.SexVideoGenres
 import com.example.data.remote.adult.SexVideoSource
 import com.example.domain.model.Anime
@@ -13,6 +14,9 @@ enum class AdultSearchTab {
   // (ComicBrowseViewModel); the Anime-shaped state below is never
   // used for comics.
   COMIC,
+  // Animation is its own tab with its own sources/vocabulary;
+  // it never mixes into hentai search.
+  ANIMATION,
 }
 
 /**
@@ -75,6 +79,22 @@ data class AdultSearchUiState(
   val selectedSources: Set<SexVideoSource> = emptySet(),
   val draftSources: Set<SexVideoSource> = emptySet(),
   val savedSexVideoSources: Set<SexVideoSource> = emptySet(),
+  // Animation vocabulary state. Keys stay in the shared
+  // selected/draft genre sets for badges and chips; the maps
+  // retain each option's serving metadata.
+  val selectedAnimationOptions: Map<String, AnimationVocabularyOption> =
+    emptyMap(),
+  val draftAnimationOptions: Map<String, AnimationVocabularyOption> =
+    emptyMap(),
+  val savedAnimationGenres: Set<String> = emptySet(),
+  val savedAnimationOptions: Map<String, AnimationVocabularyOption> =
+    emptyMap(),
+  val animationPopularOptions: List<AnimationVocabularyOption> =
+    emptyList(),
+  val animationVocabularySuggestions: List<AnimationVocabularyOption> =
+    emptyList(),
+  val animationVocabularyQuery: String = "",
+  val isAnimationVocabularyLoading: Boolean = false,
 ) {
   /** How many genres are active — the badge on the filter icon. */
   val activeGenreCount: Int
