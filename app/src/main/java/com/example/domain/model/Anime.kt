@@ -144,6 +144,9 @@ data class Anime(
   // (see AnimeCharacter). 1.0.12: the trailer is gone entirely (Amin
   // asked to remove it) — no trailer field any more.
   val characters: List<AnimeCharacter> = emptyList(),
+  /** Exact duration/views when a video source reports them. */
+  val durationSeconds: Int? = null,
+  val views: Long = 0L,
 ) {
   val titleCandidates: List<String>
     get() =
