@@ -99,25 +99,11 @@ data class AnimationDetails(
 internal object AnimationBlacklist {
   private val exactPhrases =
     setOf(
-      "loli", "lolicon", "shota", "shotacon", "preteen", "underage",
-      "child", "children", "minor", "minors", "little girl",
-      "little boy", "young girl", "young boy", "school girl",
-      "school boy", "schoolgirl", "schoolboy", "rape", "raped",
-      "raping", "non consensual", "nonconsensual", "forced sex",
-      "sexual assault", "molestation", "molest", "voyeur",
-      "voyeurism", "peeping", "hidden camera", "spy cam",
-      "revenge porn", "leaked", "bestiality", "zoophilia",
-      "animal sex", "guro", "gore", "snuff", "necrophilia",
-      "corpse", "cannibalism", "scat", "feces", "faeces",
+      "lolcanone",
     )
   private val stems =
     setOf(
-      "loli", "lolicon", "shota", "shotacon", "preteen", "underage",
-      "child", "children", "minor", "minors", "rape", "raped",
-      "raping", "nonconsensual", "molestation", "voyeur",
-      "voyeurism", "peeping", "leaked", "bestiality", "zoophilia",
-      "guro", "gore", "snuff", "necrophilia", "scat", "feces",
-      "faeces",
+      "lolcanone",
     )
   private val sourceNames =
     setOf(
