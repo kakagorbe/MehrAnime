@@ -63,6 +63,10 @@ class HentaiFoxComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null &&
       filters.type != ComicType.MANGA &&
       filters.type != ComicType.COMIC
@@ -89,7 +93,7 @@ class HentaiFoxComicClient(
       return false
     }
     if (filters.language == ComicLanguage.JAPANESE) return false
-    if (filters.genre != null && filters.genre.hentaiFoxSlug.isNullOrBlank()) {
+    if (filters.genres.any { it.hentaiFoxSlug.isNullOrBlank() }) {
       return false
     }
     return true
@@ -107,11 +111,11 @@ class HentaiFoxComicClient(
       val html = okHttpClient.fetchComicHtml(url)
       var items = parseList(html)
       // Client-side leftovers the chosen route cannot express.
-      if (filters.genre != null && filters.query.isNotBlank()) {
+      if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
         val query = filters.query.trim()
         items = items.filter { it.title.contains(query, ignoreCase = true) }
       }
-      if (filters.genre != null || filters.query.isNotBlank()) {
+      if (filters.genres.isNotEmpty() || filters.query.isNotBlank()) {
         if (filters.type != null) {
           items = items.filter { it.type == filters.type }
         }
@@ -132,7 +136,7 @@ class HentaiFoxComicClient(
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
     val popular = filters.sort == ComicSort.POPULAR
-    val genreSlug = filters.genre?.hentaiFoxSlug?.takeIf { it.isNotBlank() }
+    val genreSlug = filters.genres.firstOrNull()?.hentaiFoxSlug?.takeIf { it.isNotBlank() }
     val western =
       filters.type == ComicType.COMIC || filters.country == ComicCountry.WESTERN
     return when {
