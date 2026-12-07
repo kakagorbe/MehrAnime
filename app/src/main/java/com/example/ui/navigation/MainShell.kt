@@ -83,12 +83,25 @@ import com.example.data.remote.streaming.BolbolJanClient
 import com.example.data.remote.streaming.FilmjooApiClient
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.comic.EhentaiComicClient
+import com.example.data.remote.comic.HentaiFoxComicClient
+import com.example.data.remote.comic.MangaDistrictComicClient
+import com.example.data.remote.comic.Manhwa18ComicClient
+import com.example.data.remote.comic.NhentaiComicClient
+import com.example.data.remote.comic.ThreeHentaiComicClient
 import com.example.data.repository.AnimeRepositoryImpl
+import com.example.data.repository.ComicRepositoryImpl
 import com.example.data.repository.DownloadRepositoryImpl
 import com.example.data.repository.LibraryRepositoryImpl
 import com.example.domain.model.AppThemeMode
 import com.example.domain.model.UserSettings
 import com.example.ui.browse.BrowseScreen
+import com.example.ui.comic.ComicBrowseViewModel
+import com.example.ui.comic.ComicDetailsScreen
+import com.example.ui.comic.ComicDetailsViewModel
+import com.example.ui.comic.ComicListScreen
+import com.example.ui.comic.ComicReaderScreen
+import com.example.ui.comic.ComicReaderViewModel
 import com.example.ui.browse.BrowseViewModel
 import com.example.ui.components.MehrAnimeLogo
 import com.example.ui.components.MehrAnimeLogoSize
@@ -330,6 +343,29 @@ fun MainShell(
       )
     }
 
+  // 1.0.71: comics repository — comic clients on the shared
+  // streaming client (adult-proxy selector routes them), progress
+  // in its own Room tables. A later source is one more client in
+  // this list (1.0.72 added e-hentai, 3hentai, hentaifox and
+  // mangadistrict).
+  val comicRepository =
+    remember(appContext, database) {
+      val comicOkHttp = NetworkModule.provideStreamingOkHttpClient()
+      ComicRepositoryImpl(
+        clients =
+          listOf(
+            NhentaiComicClient(comicOkHttp),
+            Manhwa18ComicClient(comicOkHttp),
+            EhentaiComicClient(comicOkHttp),
+            ThreeHentaiComicClient(comicOkHttp),
+            HentaiFoxComicClient(comicOkHttp),
+            MangaDistrictComicClient(comicOkHttp),
+          ),
+        continueReadingDao = database.comicContinueReadingDao(),
+        chapterProgressDao = database.comicChapterProgressDao(),
+      )
+    }
+
   // 1.0.10: the Browse genre chips need the live Animex genre list —
   // a shared client on the streaming client (same family as the
   // repository's clients). Without it Browse keeps the static list.
@@ -357,10 +393,23 @@ fun MainShell(
     }
   }
 
+  fun openComicDetails(comicId: String) {
+    navController.navigate(MehrRoutes.comicDetailsRoute(comicId)) {
+      launchSingleTop = true
+    }
+  }
+
+  fun openComicReader(comicId: String, chapterId: String, page: Int) {
+    navController.navigate(MehrRoutes.comicReaderRoute(comicId, chapterId, page)) {
+      launchSingleTop = true
+    }
+  }
+
   val showBottomBar =
     currentRoute?.startsWith(MehrRoutes.SEARCH_BASE) != true &&
       currentRoute?.startsWith(MehrRoutes.SECTION_BASE) != true &&
-      currentRoute?.startsWith("details/") != true
+      currentRoute?.startsWith("details/") != true &&
+      currentRoute?.startsWith("comic/") != true
 
   val mehrColors = LocalMehrColors.current
   val primaryAmbient = mehrColors.heroAmbientPrimary
@@ -465,6 +514,7 @@ fun MainShell(
                     // online and only the info server is unreachable.
                     isDeviceOnline = { ConnectivityProbe.isDeviceOnline(appContext) },
                     adultPasswordStore = adultPasswordStore,
+                    comicRepository = comicRepository,
                   )
               )
             HomeScreen(
@@ -488,6 +538,12 @@ fun MainShell(
               onResumeWatching = { progress ->
                 openDetails(progress.animeId, "continue_poster_${progress.animeId}")
               },
+              onOpenComicsSection = {
+                navController.navigate(MehrRoutes.COMIC_LIST) {
+                  launchSingleTop = true
+                }
+              },
+              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
               animatedVisibilityScope = this@composable,
             )
           }
@@ -578,11 +634,18 @@ fun MainShell(
                     adultPasswordStore = adultPasswordStore,
                   ),
               )
+            val comicSearchViewModel: ComicBrowseViewModel =
+              viewModel(
+                key = "comic_search_vm",
+                factory = ComicBrowseViewModel.Factory(comicRepository),
+              )
             val context = LocalContext.current
             AdultSearchScreen(
               viewModel = adultSearchViewModel,
               onBackClick = { navController.popBackStack() },
               onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
+              comicViewModel = comicSearchViewModel,
+              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
               onDontKnowPassword = {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
                 context.startActivity(intent)
@@ -677,6 +740,84 @@ fun MainShell(
               },
             )
           }
+          // 1.0.71: comics — see-all list, classic details, reader.
+          // All three are reached only from inside the unlocked
+          // Adults section (home row / search tab / library).
+          composable(MehrRoutes.COMIC_LIST) {
+            val comicListViewModel: ComicBrowseViewModel =
+              viewModel(
+                key = "comic_list_vm",
+                factory = ComicBrowseViewModel.Factory(comicRepository),
+              )
+            ComicListScreen(
+              viewModel = comicListViewModel,
+              onBackClick = { navController.popBackStack() },
+              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
+            )
+          }
+          composable(
+            route = MehrRoutes.COMIC_DETAILS,
+            arguments =
+              listOf(
+                navArgument(MehrRoutes.COMIC_ARG_ID) { type = NavType.StringType }
+              ),
+          ) { backStackEntry ->
+            val comicId =
+              backStackEntry.arguments?.getString(MehrRoutes.COMIC_ARG_ID).orEmpty()
+            val comicDetailsViewModel: ComicDetailsViewModel =
+              viewModel(
+                key = "comic_details_vm_$comicId",
+                factory =
+                  ComicDetailsViewModel.Factory(
+                    comicId = comicId,
+                    comicRepository = comicRepository,
+                  ),
+              )
+            ComicDetailsScreen(
+              viewModel = comicDetailsViewModel,
+              onBackClick = { navController.popBackStack() },
+              onOpenReader = { chapterId, page ->
+                openComicReader(comicId, chapterId, page)
+              },
+            )
+          }
+          composable(
+            route = MehrRoutes.COMIC_READER,
+            arguments =
+              listOf(
+                navArgument(MehrRoutes.COMIC_ARG_ID) { type = NavType.StringType },
+                navArgument(MehrRoutes.COMIC_ARG_CHAPTER_ID) {
+                  type = NavType.StringType
+                },
+                navArgument(MehrRoutes.COMIC_ARG_PAGE) {
+                  type = NavType.IntType
+                  defaultValue = 0
+                },
+              ),
+          ) { backStackEntry ->
+            val comicId =
+              backStackEntry.arguments?.getString(MehrRoutes.COMIC_ARG_ID).orEmpty()
+            val chapterId =
+              backStackEntry.arguments
+                ?.getString(MehrRoutes.COMIC_ARG_CHAPTER_ID).orEmpty()
+            val page =
+              backStackEntry.arguments?.getInt(MehrRoutes.COMIC_ARG_PAGE) ?: 0
+            val comicReaderViewModel: ComicReaderViewModel =
+              viewModel(
+                key = "comic_reader_vm_${comicId}_$chapterId",
+                factory =
+                  ComicReaderViewModel.Factory(
+                    comicId = comicId,
+                    initialChapterId = chapterId,
+                    initialPage = page,
+                    comicRepository = comicRepository,
+                  ),
+              )
+            ComicReaderScreen(
+              viewModel = comicReaderViewModel,
+              onBackClick = { navController.popBackStack() },
+            )
+          }
           composable(MehrRoutes.DOWNLOADS) {
             val downloadsViewModel: DownloadsViewModel =
               viewModel(factory = DownloadsViewModel.Factory(downloadRepository))
@@ -709,6 +850,7 @@ fun MainShell(
                   LibraryViewModel.Factory(
                     libraryRepository = libraryRepository,
                     adultPasswordStore = adultPasswordStore,
+                    comicRepository = comicRepository,
                   )
               )
             val context = LocalContext.current
@@ -716,6 +858,9 @@ fun MainShell(
               viewModel = libraryViewModel,
               initialTab = initialTab,
               onOpenAnimeDetails = { animeId, sharedKey -> openDetails(animeId, sharedKey) },
+              onOpenComicReader = { comicId, chapterId, page ->
+                openComicReader(comicId, chapterId, page)
+              },
               onDiscoverAnimeClick = { navigateToTab(MehrRoutes.ANIME) },
               onDontKnowPassword = {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
