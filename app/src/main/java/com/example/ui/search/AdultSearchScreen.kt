@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -48,6 +49,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.R
@@ -135,6 +139,22 @@ fun AdultSearchScreen(
   // 1.0.53: the unlock is suspend (the subscription check is a
   // network call) — the dialog's confirm launches it here.
   val scope = rememberCoroutineScope()
+
+  // On every return from a details page, pick up the title/poster
+  // the details load enriched in the registry (animation details
+  // fetch the full title/profile; sex-video details may borrow a
+  // poster) — same resume hook as the section page, local only,
+  // no refetch, no scroll reset.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshCardMetadata()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   if (!isUnlocked) {
     AdultsPasswordDialog(
@@ -527,10 +547,15 @@ fun AdultSearchScreen(
             if (uiState.isLoading) {
               item(key = "adult_search_loading") { MehrLottieLoadingBadge() }
             }
-            if (uiState.tab == AdultSearchTab.ANIMATION) {
+            if (
+              uiState.tab == AdultSearchTab.ANIMATION ||
+                uiState.tab == AdultSearchTab.SEX_VIDEO
+            ) {
+              // Long descriptive titles: the wide 16:9 card shows
+              // the full title (the poster grid cut it to 2 lines).
               itemsIndexed(
                 items = uiState.results,
-                key = { _, anime -> "adult_animation_${anime.id}" },
+                key = { _, anime -> "adult_wide_${anime.id}" },
               ) { _, anime ->
                 val sharedKey = "adult_search_poster_${anime.id}"
                 AnimationWideCard(
