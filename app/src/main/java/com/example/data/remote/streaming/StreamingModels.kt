@@ -196,6 +196,23 @@ enum class StreamingSource(
     persianName = "بزرگسالان",
     baseUrl = "https://www.tnaflix.com",
     priority = 24,
+  ),
+  // 1.0.83: dedicated animation sources. Resolve-only like the
+  // other adult sources; neutral label, never a brand name in UI.
+  RULE34VIDEO(
+    persianName = "بزرگسالان",
+    baseUrl = "https://rule34video.com",
+    priority = 25,
+  ),
+  PORN3DX(
+    persianName = "بزرگسالان",
+    baseUrl = "https://porn3dx.com",
+    priority = 26,
+  ),
+  RULEVID(
+    persianName = "بزرگسالان",
+    baseUrl = "https://rulevid.com",
+    priority = 27,
   );
 
   companion object {
