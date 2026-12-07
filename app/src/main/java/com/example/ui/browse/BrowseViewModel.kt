@@ -316,6 +316,15 @@ class BrowseViewModel(
     }
   }
 
+  /**
+   * X — deliberate cancel: close the sheet WITHOUT applying the
+   * draft. The applied filters stay; the draft is reseeded from
+   * them on the next open.
+   */
+  fun closeFilterSheet() {
+    _uiState.update { it.copy(isFilterSheetOpen = false) }
+  }
+
   /** «پاکسازی فیلتر» — clear the whole draft; sheet stays open. */
   fun resetFilterSheet() {
     _uiState.update {
@@ -329,8 +338,7 @@ class BrowseViewModel(
     }
   }
 
-  /** «اعمال فیلتر» — commit the draft, close, reload page 1.
-   * The only way the sheet closes. */
+  /** «اعمال فیلتر» — commit the draft, close, reload page 1. */
   fun applyFilterSheet() {
     _uiState.update {
       it.copy(
@@ -534,8 +542,30 @@ class BrowseViewModel(
     // live against the WP API).
     val countryClient = animexApiClient
     if (countryIds.isNotEmpty() && countryClient != null) {
+      val excludedNames =
+        excludedGenres.mapNotNull { it.genreName }.distinct()
+      // 1.0.81: genre/excluded/status/year picks go through the
+      // filtered taxonomy scan — filtering one 20-item country
+      // page client-side emptied valid combinations, and year
+      // was not applied on this branch at all. A bare country
+      // selection keeps the plain paged union.
       val result =
-        if (countryExclude) {
+        if (
+          genreNames.isNotEmpty() ||
+            excludedNames.isNotEmpty() ||
+            status != null ||
+            seasonYear != null
+        ) {
+          countryClient.fetchAnimeByCountriesFiltered(
+            countryIds = countryIds,
+            countryExclude = countryExclude,
+            includedGenres = genreNames,
+            excludedGenres = excludedNames,
+            status = status,
+            year = seasonYear,
+            page = page,
+          )
+        } else if (countryExclude) {
           countryClient.fetchAnimeExcludingCountries(countryIds = countryIds, page = page)
         } else {
           countryClient.fetchAnimeByCountries(countryIds = countryIds, page = page)
@@ -554,18 +584,17 @@ class BrowseViewModel(
       }
     }
 
-    // 1.0.10: one server call. The source takes a single `genre=`, so
-    // only the first selected genre goes to the server; the rest are
-    // enforced client-side in applyClientFilter (a real AND across the
-    // whole page, like the old behaviour). Format / season / exclusion
-    // have no source equivalent and are not sent at all — format and
-    // season are not offered in the UI any more, and exclusions are
-    // client-side only.
+    // 1.0.81: ALL selected genres and exclusions go to the
+    // repository, which builds the real intersection across the
+    // catalogue (the source itself takes a single genre=).
+    // Before, only the first genre reached the server and the
+    // rest re-filtered one 20-item page, emptying valid pairs.
     return animeRepository.browseAnime(
       sort = listOf(sort.sortKey),
       status = status,
       seasonYear = seasonYear,
-      genre = genreNames.firstOrNull(),
+      genres = genreNames,
+      genreNotIn = excludedGenres.mapNotNull { it.genreName }.distinct(),
       page = page,
       forceRefresh = forceRefresh,
     )
