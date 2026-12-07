@@ -109,6 +109,14 @@ class AnimeRepositoryImpl(
   private var cachedHomeFeeds: SourceHomeFeeds? = null
   private var cachedHomeFeedsAtMs: Long = 0L
 
+  // 1.0.81: multi-genre intersection cache. The source takes ONE
+  // genre= per call (repeated/comma forms are last-wins / OR —
+  // verified live 2026-12-07), so a real AND is built by scanning
+  // every page of the smallest selected genre and keeping the
+  // items that carry all of them. The filtered list is cached per
+  // criteria so paging through it does not rescan.
+  private val genreIntersectionCache = LinkedHashMap<String, List<Anime>>()
+
   // 1.0.17: the adults resolver, built only when all three adult
   // clients are wired. Null-safe by construction: any missing client
   // means the adult functions below return SourceUnavailable/NotFound
@@ -338,16 +346,38 @@ class AnimeRepositoryImpl(
         "FINISHED" -> AnimexAiring.ENDED
         else -> null
       }
-    // Only the FIRST genre reaches the server (`genre=` takes one
-    // Persian genre); extra genres are ignored server-side.
-    val genreFilter =
-      genres?.firstOrNull { it.isNotBlank() } ?: genre?.takeIf { it.isNotBlank() }
+    val includedGenres =
+      ((genres.orEmpty()) + listOfNotNull(genre?.takeIf { it.isNotBlank() }))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    val excludedGenres =
+      genreNotIn.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    // 1.0.81: a real multi-genre AND (or any exclusion) cannot be
+    // served by one server page — the source takes a single
+    // genre= (repeated params are last-wins, comma is OR; both
+    // verified live 2026-12-07). Filtering one 20-item page
+    // client-side emptied valid pairs whose intersection lives
+    // deeper in the catalogue (Amin's vc81 bug), so these go
+    // through the full intersection scan below.
+    if (includedGenres.size > 1 || excludedGenres.isNotEmpty()) {
+      return browseGenreIntersection(
+        client = client,
+        sort = animexSort,
+        airing = airing,
+        year = seasonYear,
+        includedGenres = includedGenres,
+        excludedGenres = excludedGenres,
+        page = page,
+        forceRefresh = forceRefresh,
+      )
+    }
     return when (
       val result =
         client.fetchItemsPage(
           sort = animexSort,
           airing = airing,
-          genre = genreFilter,
+          genre = includedGenres.firstOrNull(),
           year = seasonYear,
           page = page,
         )
@@ -363,6 +393,150 @@ class AnimeRepositoryImpl(
         )
       is NetworkResult.Error -> result
     }
+  }
+
+  /**
+   * 1.0.81: the multi-genre AND. Fetches page 1 (50 items, the
+   * server maximum) of every selected genre, scans the remaining
+   * pages of the SMALLEST genre in parallel batches, and keeps
+   * the items carrying every included genre and none of the
+   * excluded ones. With exclusions only, the base catalogue is
+   * scanned the same way. The filtered list is cached per
+   * criteria; pages of 20 are sliced from it, so a valid pair
+   * returns its real intersection instead of whatever happened
+   * to share page 1. A page that fails mid-scan contributes
+   * nothing (the partial intersection is still real, just
+   * shorter) and is not cached; only when every first page fails
+   * is the result an error.
+   */
+  private suspend fun browseGenreIntersection(
+    client: AnimexApiClient,
+    sort: AnimexItemsSort,
+    airing: AnimexAiring?,
+    year: Int?,
+    includedGenres: List<String>,
+    excludedGenres: List<String>,
+    page: Int,
+    forceRefresh: Boolean,
+  ): NetworkResult<PagedAnimeResult> {
+    val cacheKey =
+      listOf(
+        sort.param,
+        airing?.param.orEmpty(),
+        year?.toString().orEmpty(),
+        includedGenres.sorted().joinToString(","),
+        excludedGenres.sorted().joinToString(","),
+      )
+        .joinToString("|")
+    val cached =
+      if (forceRefresh) null
+      else synchronized(genreIntersectionCache) { genreIntersectionCache[cacheKey] }
+    val filtered: List<Anime>
+    if (cached != null) {
+      filtered = cached
+    } else {
+      // Candidates to scan: each included genre, or the base
+      // catalogue (null) when only exclusions are selected.
+      val candidates: List<String?> =
+        if (includedGenres.isEmpty()) listOf(null) else includedGenres
+      val firstPages =
+        coroutineScope {
+          candidates
+            .map { candidate ->
+              async {
+                candidate to
+                  client.fetchItemsPage(
+                    sort = sort,
+                    airing = airing,
+                    genre = candidate,
+                    year = year,
+                    page = 1,
+                    perPage = GENRE_SCAN_PER_PAGE,
+                  )
+              }
+            }
+            .awaitAll()
+        }
+      val successes =
+        firstPages.mapNotNull { (candidate, result) ->
+          (result as? NetworkResult.Success)?.let { candidate to it.data }
+        }
+      if (successes.isEmpty()) {
+        val firstError =
+          firstPages.firstNotNullOfOrNull { (_, result) ->
+            result as? NetworkResult.Error
+          }
+        return firstError
+          ?: NetworkResult.Error(
+            NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+          )
+      }
+      val (scanGenre, firstPage) =
+        successes.minByOrNull { it.second.totalPages } ?: successes.first()
+      val totalPages = firstPage.totalPages.coerceAtLeast(1)
+      val scannedItems = ArrayList<AnimexHomeItem>(firstPage.items)
+      var complete = true
+      var nextPage = 2
+      while (nextPage <= totalPages) {
+        val batchEnd = minOf(nextPage + GENRE_SCAN_BATCH_PAGES - 1, totalPages)
+        val batch =
+          coroutineScope {
+            (nextPage..batchEnd)
+              .map { pageNumber ->
+                async {
+                  client.fetchItemsPage(
+                    sort = sort,
+                    airing = airing,
+                    genre = scanGenre,
+                    year = year,
+                    page = pageNumber,
+                    perPage = GENRE_SCAN_PER_PAGE,
+                  )
+                }
+              }
+              .awaitAll()
+          }
+        for (result in batch) {
+          when (result) {
+            is NetworkResult.Success -> scannedItems.addAll(result.data.items)
+            is NetworkResult.Error -> complete = false
+          }
+        }
+        nextPage = batchEnd + 1
+      }
+      filtered =
+        scannedItems
+          .distinctBy { it.id }
+          .filter { item ->
+            includedGenres.all { it in item.genres } &&
+              excludedGenres.none { it in item.genres }
+          }
+          .map { it.toDomainAnime() }
+      if (complete) {
+        synchronized(genreIntersectionCache) {
+          if (genreIntersectionCache.size >= MAX_GENRE_INTERSECTION_CACHE) {
+            genreIntersectionCache.clear()
+          }
+          genreIntersectionCache[cacheKey] = filtered
+        }
+      }
+    }
+    val pageSize = GENRE_INTERSECTION_PAGE_SIZE
+    val fromIndex = (page.coerceAtLeast(1) - 1) * pageSize
+    val pageItems =
+      if (fromIndex >= filtered.size) emptyList()
+      else filtered.subList(fromIndex, minOf(fromIndex + pageSize, filtered.size))
+    val lastPage =
+      if (filtered.isEmpty()) page.coerceAtLeast(1)
+      else (filtered.size + pageSize - 1) / pageSize
+    return NetworkResult.Success(
+      PagedAnimeResult(
+        items = pageItems,
+        currentPage = page,
+        lastPage = lastPage,
+        hasNextPage = fromIndex + pageSize < filtered.size,
+      )
+    )
   }
 
   override suspend fun searchAnime(
@@ -1888,6 +2062,13 @@ class AnimeRepositoryImpl(
   }
 
   private companion object {
+    // 1.0.81: genre-intersection scan — 50 is the server maximum
+    // per page (100 is rejected, verified live 2026-12-07);
+    // batches keep the parallel fan-out polite; UI pages stay 20.
+    private const val GENRE_SCAN_PER_PAGE = 50
+    private const val GENRE_SCAN_BATCH_PAGES = 6
+    private const val GENRE_INTERSECTION_PAGE_SIZE = 20
+    private const val MAX_GENRE_INTERSECTION_CACHE = 8
     // 1.0.10: in-memory cache TTL for the home feeds.
     const val HOME_FEEDS_CACHE_TTL_MS = 5 * 60 * 1000L
     // 1.0.6: per-source caps for the multi-source search merge (see
