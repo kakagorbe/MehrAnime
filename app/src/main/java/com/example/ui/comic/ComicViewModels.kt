@@ -1,0 +1,364 @@
+package com.example.ui.comic
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.remote.common.NetworkResult
+import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicChapterProgress
+import com.example.domain.model.ComicContinueReading
+import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicGenreOption
+import com.example.domain.model.ComicSummary
+import com.example.domain.repository.ComicRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * 1.0.71: comics browse/search — one ViewModel for the see-all
+ * list (blank filters, newest first) and the adults-search comics
+ * tab (query + full filters). Infinite scroll: [loadMore] asks
+ * every allowed source for the next page and appends, deduped.
+ */
+data class ComicBrowseUiState(
+  val filters: ComicFilters = ComicFilters(),
+  val items: List<ComicSummary> = emptyList(),
+  val isLoading: Boolean = true,
+  val isLoadingMore: Boolean = false,
+  val hasMore: Boolean = false,
+  val isUnreachable: Boolean = false,
+  val genreOptions: List<ComicGenreOption> = emptyList(),
+  val isGenreLoading: Boolean = false,
+)
+
+class ComicBrowseViewModel(
+  private val comicRepository: ComicRepository,
+) : ViewModel() {
+
+  private val _uiState = MutableStateFlow(ComicBrowseUiState())
+  val uiState: StateFlow<ComicBrowseUiState> = _uiState.asStateFlow()
+
+  private var page = 1
+  private var searchJob: Job? = null
+  private var queryJob: Job? = null
+  private var generation = 0
+  private var started = false
+
+  /**
+   * First load, called by the screen when it actually shows.
+   * Deliberately not init: the adults-search ViewModel is created
+   * before the password gate opens, and no comic traffic may run
+   * while the section is still locked.
+   */
+  fun start() {
+    if (started) return
+    started = true
+    refresh()
+  }
+
+  fun onQueryChange(query: String) {
+    _uiState.update { it.copy(filters = it.filters.copy(query = query)) }
+    queryJob?.cancel()
+    queryJob =
+      viewModelScope.launch {
+        delay(350L)
+        refresh()
+      }
+  }
+
+  fun applyFilters(filters: ComicFilters) {
+    _uiState.update { it.copy(filters = filters) }
+    refresh()
+  }
+
+  fun clearFilters() {
+    val query = _uiState.value.filters.query
+    applyFilters(ComicFilters(query = query))
+  }
+
+  fun loadGenreOptions() {
+    if (_uiState.value.genreOptions.isNotEmpty() || _uiState.value.isGenreLoading) return
+    _uiState.update { it.copy(isGenreLoading = true) }
+    viewModelScope.launch {
+      when (val result = comicRepository.getGenreOptions()) {
+        is NetworkResult.Success ->
+          _uiState.update {
+            it.copy(genreOptions = result.data, isGenreLoading = false)
+          }
+        is NetworkResult.Error ->
+          _uiState.update { it.copy(isGenreLoading = false) }
+      }
+    }
+  }
+
+  fun refresh() {
+    val gen = ++generation
+    page = 1
+    searchJob?.cancel()
+    _uiState.update {
+      it.copy(isLoading = true, isLoadingMore = false, isUnreachable = false)
+    }
+    searchJob =
+      viewModelScope.launch {
+        when (val result = comicRepository.search(_uiState.value.filters, page = 1)) {
+          is NetworkResult.Success -> {
+            if (gen != generation) return@launch
+            _uiState.update {
+              it.copy(
+                items = result.data.items,
+                hasMore = result.data.hasMore,
+                isLoading = false,
+                isUnreachable = false,
+              )
+            }
+          }
+          is NetworkResult.Error -> {
+            if (gen != generation) return@launch
+            _uiState.update {
+              it.copy(
+                items = emptyList(),
+                hasMore = false,
+                isLoading = false,
+                isUnreachable = true,
+              )
+            }
+          }
+        }
+      }
+  }
+
+  fun loadMore() {
+    val state = _uiState.value
+    if (state.isLoading || state.isLoadingMore || !state.hasMore) return
+    val gen = generation
+    val nextPage = page + 1
+    _uiState.update { it.copy(isLoadingMore = true) }
+    viewModelScope.launch {
+      when (val result = comicRepository.search(state.filters, page = nextPage)) {
+        is NetworkResult.Success -> {
+          if (gen != generation) return@launch
+          page = nextPage
+          _uiState.update {
+            val seen = it.items.map { item -> item.id }.toSet()
+            it.copy(
+              items = it.items + result.data.items.filter { item -> item.id !in seen },
+              hasMore = result.data.hasMore,
+              isLoadingMore = false,
+            )
+          }
+        }
+        is NetworkResult.Error -> {
+          if (gen != generation) return@launch
+          // A later page failing stops the paging silently and
+          // keeps the items, like the section pages.
+          _uiState.update { it.copy(hasMore = false, isLoadingMore = false) }
+        }
+      }
+    }
+  }
+
+  class Factory(
+    private val comicRepository: ComicRepository,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      if (modelClass.isAssignableFrom(ComicBrowseViewModel::class.java)) {
+        return ComicBrowseViewModel(comicRepository) as T
+      }
+      throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+  }
+}
+
+/** 1.0.71: classic comic details + chapter read states. */
+data class ComicDetailsUiState(
+  val details: ComicDetails? = null,
+  val isLoading: Boolean = true,
+  val isUnreachable: Boolean = false,
+  val progressByChapter: Map<String, ComicChapterProgress> = emptyMap(),
+  val continueReading: ComicContinueReading? = null,
+)
+
+class ComicDetailsViewModel(
+  private val comicId: String,
+  private val comicRepository: ComicRepository,
+) : ViewModel() {
+
+  private val _uiState = MutableStateFlow(ComicDetailsUiState())
+  val uiState: StateFlow<ComicDetailsUiState> = _uiState.asStateFlow()
+
+  init {
+    load()
+    viewModelScope.launch {
+      comicRepository.observeChapterProgress(comicId).collect { rows ->
+        _uiState.update {
+          it.copy(progressByChapter = rows.associateBy { row -> row.chapterId })
+        }
+      }
+    }
+    viewModelScope.launch {
+      val continueReading = comicRepository.getContinueReading(comicId)
+      _uiState.update { it.copy(continueReading = continueReading) }
+    }
+  }
+
+  fun retry() {
+    load()
+  }
+
+  private fun load() {
+    _uiState.update { it.copy(isLoading = true, isUnreachable = false) }
+    viewModelScope.launch {
+      when (val result = comicRepository.getDetails(comicId)) {
+        is NetworkResult.Success ->
+          _uiState.update {
+            it.copy(details = result.data, isLoading = false, isUnreachable = false)
+          }
+        is NetworkResult.Error ->
+          _uiState.update { it.copy(isLoading = false, isUnreachable = true) }
+      }
+    }
+  }
+
+  class Factory(
+    private val comicId: String,
+    private val comicRepository: ComicRepository,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      if (modelClass.isAssignableFrom(ComicDetailsViewModel::class.java)) {
+        return ComicDetailsViewModel(comicId, comicRepository) as T
+      }
+      throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+  }
+}
+
+/**
+ * 1.0.71: the reader — details (for the chapter list) + the open
+ * chapter's pages. Progress saves are debounced: scrolling fires
+ * a page change per page, Room only needs the resting position.
+ */
+data class ComicReaderUiState(
+  val details: ComicDetails? = null,
+  val content: ComicChapterContent? = null,
+  val initialPage: Int = 0,
+  val isLoading: Boolean = true,
+  val isUnreachable: Boolean = false,
+)
+
+class ComicReaderViewModel(
+  private val comicId: String,
+  private val initialChapterId: String,
+  private val initialPage: Int,
+  private val comicRepository: ComicRepository,
+) : ViewModel() {
+
+  private val _uiState = MutableStateFlow(ComicReaderUiState(initialPage = initialPage))
+  val uiState: StateFlow<ComicReaderUiState> = _uiState.asStateFlow()
+
+  private var saveJob: Job? = null
+  private var loadJob: Job? = null
+
+  init {
+    loadDetails()
+    openChapter(initialChapterId, initialPage)
+  }
+
+  fun retry() {
+    val chapterId = _uiState.value.content?.chapter?.id ?: initialChapterId
+    loadDetails()
+    openChapter(chapterId, _uiState.value.initialPage)
+  }
+
+  fun openChapter(chapterId: String, page: Int = 0) {
+    loadJob?.cancel()
+    _uiState.update {
+      it.copy(isLoading = true, isUnreachable = false, initialPage = page)
+    }
+    loadJob =
+      viewModelScope.launch {
+        when (val result = comicRepository.getChapter(comicId, chapterId)) {
+          is NetworkResult.Success -> {
+            _uiState.update {
+              it.copy(
+                content = result.data,
+                isLoading = false,
+                isUnreachable = false,
+                initialPage =
+                  page.coerceIn(0, (result.data.pages.size - 1).coerceAtLeast(0)),
+              )
+            }
+            saveProgressNow(_uiState.value.initialPage)
+          }
+          is NetworkResult.Error ->
+            _uiState.update { it.copy(isLoading = false, isUnreachable = true) }
+        }
+      }
+  }
+
+  /** Debounced position save (chapter tick + Library history row). */
+  fun onPageChanged(pageIndex: Int) {
+    saveJob?.cancel()
+    saveJob =
+      viewModelScope.launch {
+        delay(400L)
+        saveProgressNow(pageIndex)
+      }
+  }
+
+  private suspend fun saveProgressNow(pageIndex: Int) {
+    val details = _uiState.value.details ?: return
+    val content = _uiState.value.content ?: return
+    if (content.pages.isEmpty()) return
+    comicRepository.saveProgress(
+      details = details,
+      chapterId = content.chapter.id,
+      chapterTitle = content.chapter.title,
+      pageIndex = pageIndex.coerceIn(0, content.pages.size - 1),
+      pageCount = content.pages.size,
+    )
+  }
+
+  private fun loadDetails() {
+    viewModelScope.launch {
+      when (val result = comicRepository.getDetails(comicId)) {
+        is NetworkResult.Success -> {
+          _uiState.update { it.copy(details = result.data) }
+          // The chapter may have loaded first; record the resting
+          // position now that the details (title/cover) exist.
+          if (_uiState.value.content != null) {
+            saveProgressNow(_uiState.value.initialPage)
+          }
+        }
+        is NetworkResult.Error -> Unit
+      }
+    }
+  }
+
+  class Factory(
+    private val comicId: String,
+    private val initialChapterId: String,
+    private val initialPage: Int,
+    private val comicRepository: ComicRepository,
+  ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      if (modelClass.isAssignableFrom(ComicReaderViewModel::class.java)) {
+        return ComicReaderViewModel(
+          comicId,
+          initialChapterId,
+          initialPage,
+          comicRepository,
+        ) as T
+      }
+      throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+  }
+}
