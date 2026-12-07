@@ -4,7 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
-import com.example.data.remote.adult.AnimationGenres
+import com.example.data.remote.adult.AnimationVocabulary
+import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.adult.SexVideoSource
 import com.example.data.remote.common.NetworkResult
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -105,6 +107,8 @@ class AdultSearchViewModel(
   private var animationLoadingMore = false
   private var animationPageJob: Job? = null
   private val animationSeenIds = HashSet<Int>()
+  private var vocabularyJob: Job? = null
+  private var vocabularyGeneration = 0
 
   private fun resetAnimationPaging() {
     animationPageJob?.cancel()
@@ -116,8 +120,12 @@ class AdultSearchViewModel(
   }
 
   private fun isAnimationSearch(state: AdultSearchUiState): Boolean =
-    state.tab == AdultSearchTab.HENTAI &&
-      AnimationGenres.isAnimationSelection(state.selectedGenres)
+    state.tab == AdultSearchTab.ANIMATION
+
+  private fun selectedAnimationOptions(
+    state: AdultSearchUiState,
+  ): List<AnimationVocabularyOption> =
+    state.selectedGenres.mapNotNull { state.selectedAnimationOptions[it] }
 
   /** 1.0.36: forget the sex-video paging state (new search / tab switch). */
   private fun resetSexVideoPaging() {
@@ -182,6 +190,15 @@ class AdultSearchViewModel(
     // tab like the other filters (the hentai tab has no sources).
     val savedSexVideoSources =
       if (current.tab == AdultSearchTab.SEX_VIDEO) current.selectedSources else current.savedSexVideoSources
+    val savedAnimationGenres =
+      if (current.tab == AdultSearchTab.ANIMATION) current.selectedGenres
+      else current.savedAnimationGenres
+    val savedAnimationOptions =
+      if (current.tab == AdultSearchTab.ANIMATION) {
+        current.selectedAnimationOptions
+      } else {
+        current.savedAnimationOptions
+      }
     // 1.0.71: the COMIC tab keeps its own state in its own
     // ViewModel — switching to it only parks the video tabs'
     // selections; switching back restores them untouched.
@@ -190,6 +207,7 @@ class AdultSearchViewModel(
         AdultSearchTab.HENTAI -> savedHentaiGenres
         AdultSearchTab.SEX_VIDEO -> savedSexVideoGenres
         AdultSearchTab.COMIC -> emptySet()
+        AdultSearchTab.ANIMATION -> savedAnimationGenres
       }
     val restoredCountries =
       if (tab == AdultSearchTab.SEX_VIDEO) savedSexVideoCountries else emptySet()
@@ -202,6 +220,12 @@ class AdultSearchViewModel(
         savedSexVideoGenres = savedSexVideoGenres,
         savedSexVideoCountries = savedSexVideoCountries,
         savedSexVideoSources = savedSexVideoSources,
+        savedAnimationGenres = savedAnimationGenres,
+        savedAnimationOptions = savedAnimationOptions,
+        selectedAnimationOptions =
+          if (tab == AdultSearchTab.ANIMATION) savedAnimationOptions
+          else emptyMap(),
+        draftAnimationOptions = emptyMap(),
         selectedGenres = restoredGenres,
         selectedCountries = restoredCountries,
         selectedSources = restoredSources,
@@ -210,6 +234,9 @@ class AdultSearchViewModel(
         draftSources = emptySet(),
         genreSearchQuery = "",
         countrySearchQuery = "",
+        animationVocabularyQuery = "",
+        animationVocabularySuggestions = emptyList(),
+        isAnimationVocabularyLoading = false,
         isFilterPopupOpen = false,
         results = emptyList(),
         hasMoreResults = false,
@@ -220,6 +247,8 @@ class AdultSearchViewModel(
     resetAnimationPaging()
     fallbackJob?.cancel()
     fallbackJob = null
+    vocabularyJob?.cancel()
+    vocabularyJob = null
     // Locked (password dialog still up): switch the tab visually,
     // but do not search — unlock() runs the search.
     if (_isUnlocked.value && tab != AdultSearchTab.COMIC) refresh()
@@ -371,7 +400,7 @@ class AdultSearchViewModel(
         val result =
           animeRepository.searchAnimationCatalog(
             query = state.query,
-            selectedGenres = state.selectedGenres,
+            selected = selectedAnimationOptions(state),
             page = animationNextPage,
           )
       ) {
@@ -401,8 +430,89 @@ class AdultSearchViewModel(
         draftGenres = it.selectedGenres,
         draftCountries = it.selectedCountries,
         draftSources = it.selectedSources,
+        draftAnimationOptions = it.selectedAnimationOptions,
+        animationPopularOptions =
+          if (it.tab == AdultSearchTab.ANIMATION &&
+            it.animationPopularOptions.isEmpty()
+          ) {
+            animeRepository.popularAnimationVocabulary()
+          } else {
+            it.animationPopularOptions
+          },
       )
     }
+    if (_uiState.value.tab == AdultSearchTab.ANIMATION) {
+      loadAnimationVocabulary(_uiState.value.animationVocabularyQuery)
+    }
+  }
+
+  fun toggleDraftAnimationOption(option: AnimationVocabularyOption) {
+    _uiState.update {
+      if (option.key in it.draftGenres) {
+        it.copy(
+          draftGenres = it.draftGenres - option.key,
+          draftAnimationOptions = it.draftAnimationOptions - option.key,
+        )
+      } else {
+        it.copy(
+          draftGenres = it.draftGenres + option.key,
+          draftAnimationOptions =
+            it.draftAnimationOptions + (option.key to option),
+        )
+      }
+    }
+  }
+
+  fun setAnimationVocabularyQuery(query: String) {
+    _uiState.update { it.copy(animationVocabularyQuery = query) }
+    loadAnimationVocabulary(query)
+  }
+
+  private fun loadAnimationVocabulary(query: String) {
+    vocabularyJob?.cancel()
+    val generation = ++vocabularyGeneration
+    _uiState.update { it.copy(isAnimationVocabularyLoading = true) }
+    vocabularyJob =
+      viewModelScope.launch {
+        if (query.isNotBlank()) delay(SEARCH_DEBOUNCE_MS)
+        val cached =
+          try {
+            animeRepository.searchAnimationVocabulary(query)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (generation != vocabularyGeneration) return@launch
+        // Show cached results first; live suggestions merge in
+        // after, without blanking the sheet meanwhile.
+        _uiState.update {
+          it.copy(
+            animationVocabularySuggestions = cached,
+            isAnimationVocabularyLoading = query.isNotBlank(),
+          )
+        }
+        if (query.isBlank()) return@launch
+        val suggested =
+          try {
+            animeRepository.suggestAnimationVocabulary(query)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (generation != vocabularyGeneration) return@launch
+        _uiState.update {
+          it.copy(
+            animationVocabularySuggestions =
+              AnimationVocabulary.merge(emptyList(), cached + suggested)
+                .let { merged ->
+                  AnimationVocabulary.search(merged, query)
+                },
+            isAnimationVocabularyLoading = false,
+          )
+        }
+      }
   }
 
   /** Close the popup without applying (draft is discarded). */
@@ -468,21 +578,43 @@ class AdultSearchViewModel(
           else it.draftSources,
         genreSearchQuery = "",
         countrySearchQuery = "",
+        selectedAnimationOptions =
+          if (it.tab == AdultSearchTab.ANIMATION) {
+            it.draftAnimationOptions
+          } else {
+            it.selectedAnimationOptions
+          },
+        animationVocabularyQuery = "",
+        animationVocabularySuggestions = emptyList(),
+        isAnimationVocabularyLoading = false,
       )
     }
+    vocabularyJob?.cancel()
     refresh()
   }
 
   /** Reset — clear the sheet draft only (Apply still needed). */
   fun resetFilterPopup() {
-    _uiState.update { it.copy(draftGenres = emptySet(), draftCountries = emptySet(), draftSources = emptySet()) }
+    _uiState.update {
+      it.copy(
+        draftGenres = emptySet(),
+        draftCountries = emptySet(),
+        draftSources = emptySet(),
+        draftAnimationOptions = emptyMap(),
+      )
+    }
   }
 
   /** Remove one applied genre chip (tapping its X) and re-search. */
   fun removeGenre(tag: String) {
     if (tag !in _uiState.value.selectedGenres) return
     val remaining = _uiState.value.selectedGenres - tag
-    _uiState.update { it.copy(selectedGenres = remaining) }
+    _uiState.update {
+      it.copy(
+        selectedGenres = remaining,
+        selectedAnimationOptions = it.selectedAnimationOptions - tag,
+      )
+    }
     refresh()
   }
 
@@ -505,7 +637,12 @@ class AdultSearchViewModel(
   /** Clear all applied genres (empty-state CTA) and re-search. */
   fun clearAllGenres() {
     if (_uiState.value.selectedGenres.isEmpty()) return
-    _uiState.update { it.copy(selectedGenres = emptySet()) }
+    _uiState.update {
+      it.copy(
+        selectedGenres = emptySet(),
+        selectedAnimationOptions = emptyMap(),
+      )
+    }
     refresh()
   }
 
@@ -519,7 +656,14 @@ class AdultSearchViewModel(
   /** 1.0.35: clear every applied filter (genres + countries). */
   fun clearAllFilters() {
     if (_uiState.value.selectedGenres.isEmpty() && _uiState.value.selectedCountries.isEmpty() && _uiState.value.selectedSources.isEmpty()) return
-    _uiState.update { it.copy(selectedGenres = emptySet(), selectedCountries = emptySet(), selectedSources = emptySet()) }
+    _uiState.update {
+      it.copy(
+        selectedGenres = emptySet(),
+        selectedCountries = emptySet(),
+        selectedSources = emptySet(),
+        selectedAnimationOptions = emptyMap(),
+      )
+    }
     refresh()
   }
 
@@ -673,21 +817,11 @@ class AdultSearchViewModel(
       return
     }
     if (isAnimationSearch(state)) {
-      // Keep the real Hanime genre vocabulary available beside the
-      // synthetic animation/style keys.
-      if (state.genreCounts.isEmpty()) {
-        val countsResult =
-          animeRepository.searchAdultCatalog(query = "", genres = emptySet())
-        if (generation != searchGeneration) return
-        if (countsResult is NetworkResult.Success) {
-          _uiState.update { it.copy(genreCounts = countsResult.data.genreCounts) }
-        }
-      }
       when (
         val result =
           animeRepository.searchAnimationCatalog(
             query = state.query,
-            selectedGenres = state.selectedGenres,
+            selected = selectedAnimationOptions(state),
             page = 1,
           )
       ) {
