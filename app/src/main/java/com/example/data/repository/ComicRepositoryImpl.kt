@@ -128,6 +128,11 @@ class ComicRepositoryImpl(
             nhentaiToSlug = existing.nhentaiToSlug ?: option.nhentaiToSlug,
             nhentaiXxxSlug = existing.nhentaiXxxSlug ?: option.nhentaiXxxSlug,
             hentaiEraSlug = existing.hentaiEraSlug ?: option.hentaiEraSlug,
+            multpornSlug = existing.multpornSlug ?: option.multpornSlug,
+            hentaiReadSlug =
+              existing.hentaiReadSlug ?: option.hentaiReadSlug,
+            threeHentaiToSlug =
+              existing.threeHentaiToSlug ?: option.threeHentaiToSlug,
           )
         }
     }
@@ -135,13 +140,17 @@ class ComicRepositoryImpl(
     // their clients return no vocabulary of their own; both use
     // the standard nhentai tag slugs, so an option merged from
     // the other sources gets their slug by slugifying the label.
-    // A slug that does not exist there simply returns an empty
-    // page from that source — the merge never fakes a match.
+    // 1.0.74: 3hentai.to and hentairead share that tag-slug
+    // vocabulary. A slug that does not exist there simply
+    // returns an empty page from that source — the merge never
+    // fakes a match.
     val completed = byLabel.values.map { option ->
       val slug = genreSlugOf(option.label)
       option.copy(
         imhentaiSlug = option.imhentaiSlug ?: slug,
         nhentaiToSlug = option.nhentaiToSlug ?: slug,
+        threeHentaiToSlug = option.threeHentaiToSlug ?: slug,
+        hentaiReadSlug = option.hentaiReadSlug ?: slug,
       )
     }
     return NetworkResult.Success(completed.sortedBy { it.label.lowercase() })
