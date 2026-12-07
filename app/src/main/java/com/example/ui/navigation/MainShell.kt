@@ -67,6 +67,7 @@ import com.example.data.remote.common.ZeusProxyList
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.example.data.remote.adult.AdultPasswordStore
+import com.example.data.remote.adult.AnimationApiClient
 import com.example.data.remote.adult.AdultWebViewProxy
 import com.example.data.remote.adult.HanimeApiClient
 import com.example.data.remote.adult.HanimeWebSigner
@@ -281,6 +282,15 @@ fun MainShell(
       // 1.0.35: sex-video sources (same shared client; the cache dir
       // backs the sex-video registry in the resolver, not the client).
       val sexVideoApiClient = SexVideoApiClient(streamingOkHttp)
+      // 1.0.83: animation sources share the adult clients above.
+      val animationApiClient =
+        AnimationApiClient(
+          okHttpClient = streamingOkHttp,
+          sexVideo = sexVideoApiClient,
+          hentaigasm = hentaigasmApiClient,
+          watchHentai = watchHentaiApiClient,
+          hentaiMama = hentaiMamaApiClient,
+        )
       AnimeRepositoryImpl(
         titleMappingDao = database.titleMappingDao(),
         watchlistDao = database.watchlistDao(),
@@ -332,6 +342,7 @@ fun MainShell(
         hentaigasmApiClient = hentaigasmApiClient,
         hentaiPlayApiClient = hentaiPlayApiClient,
         sexVideoApiClient = sexVideoApiClient,
+        animationApiClient = animationApiClient,
         streamingCacheDir = streamingCacheDir,
       )
     }
