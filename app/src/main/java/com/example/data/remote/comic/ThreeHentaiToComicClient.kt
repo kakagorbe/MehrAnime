@@ -73,6 +73,10 @@ class ThreeHentaiToComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null && filters.type != ComicType.MANGA) {
       return false
     }
@@ -80,20 +84,16 @@ class ThreeHentaiToComicClient(
       return false
     }
     if (filters.status != null) return false
-    if (filters.genre != null &&
-      filters.genre.threeHentaiToSlug.isNullOrBlank()
-    ) {
+    if (filters.genres.any { it.threeHentaiToSlug.isNullOrBlank() }) {
       return false
     }
-    if (filters.genre != null &&
-      comicTagBlacklisted(filters.genre.threeHentaiToSlug.orEmpty())
-    ) {
+    if (filters.genres.any { comicTagBlacklisted(it.threeHentaiToSlug.orEmpty()) }) {
       return false
     }
     // No probed route honours a language together with a text
     // query or a genre; the language route stands alone.
     if (filters.language != null &&
-      (filters.genre != null || filters.query.isNotBlank())
+      (filters.genres.isNotEmpty() || filters.query.isNotBlank())
     ) {
       return false
     }
@@ -111,7 +111,7 @@ class ThreeHentaiToComicClient(
       }
       val html = okHttpClient.fetchComicHtml(url)
       var items = parseCards(html)
-      if (filters.genre != null && filters.query.isNotBlank()) {
+      if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
         val query = filters.query.trim()
         items = items.filter { it.title.contains(query, ignoreCase = true) }
       }
@@ -127,7 +127,7 @@ class ThreeHentaiToComicClient(
     } catch (e: Exception) {
       // A slugified genre that does not exist here answers 404;
       // that is an empty contribution, not a merged-page error.
-      if (filters.genre != null &&
+      if (filters.genres.isNotEmpty() &&
         comicMapFailure(e) is NetworkFailure.NotFound
       ) {
         NetworkResult.Success(ComicListPage(items = emptyList(), hasMore = false))
@@ -138,7 +138,7 @@ class ThreeHentaiToComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlug = filters.genre?.threeHentaiToSlug?.takeIf { it.isNotBlank() }
+    val genreSlug = filters.genres.firstOrNull()?.threeHentaiToSlug?.takeIf { it.isNotBlank() }
     val popular = filters.sort == ComicSort.POPULAR
     val params = ArrayList<String>()
     if (popular && genreSlug != null) params.add("sort=popular")
@@ -308,8 +308,7 @@ class ThreeHentaiToComicClient(
     val tagLabels =
       fields.filter { it.first == "tag" }.map { it.third }.distinct()
     if (tagSlugs.any { comicTagBlacklisted(it) } ||
-      tagLabels.any { comicTagBlacklisted(it) }
-    ) {
+      tagLabels.any { comicTagBlacklisted(it) }) {
       throw BlacklistedException()
     }
     val title =
