@@ -21,9 +21,16 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -122,6 +129,22 @@ class AnimationApiClient(
   private val vocabularyClient =
     AnimationVocabularyClient(okHttpClient, vocabularyCacheDir)
 
+  // 1.0.88: speed. One merged page used to cost a fresh nine-source
+  // fan-out on EVERY surface (home row, section page 1, search,
+  // every load-more), and the page waited for the slowest source
+  // up to its 20 s cap. Pages are now cached briefly in memory,
+  // the next unfiltered page prefetches in the background, a
+  // straggler source is cut once enough sources have answered,
+  // and filter proof runs across sources in parallel with an
+  // early stop instead of serially per source.
+  private val pageCacheLock = Any()
+  private val pageCache =
+    LinkedHashMap<String, Pair<Long, AnimationPage>>()
+  private val prefetchScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val prefetching = HashSet<String>()
+  private val verifySemaphore = Semaphore(VERIFY_CONCURRENCY)
+
   private data class SourcePage(
     val items: List<AnimationItem>,
     val rawCount: Int,
@@ -131,8 +154,16 @@ class AnimationApiClient(
     val failed: Boolean = false,
   )
 
-  suspend fun fetchFeed(page: Int): NetworkResult<AnimationPage> =
-    fetchPage(query = "", selected = emptyList(), page = page)
+  suspend fun fetchFeed(
+    page: Int,
+    forceRefresh: Boolean = false,
+  ): NetworkResult<AnimationPage> =
+    fetchPage(
+      query = "",
+      selected = emptyList(),
+      page = page,
+      forceRefresh = forceRefresh,
+    )
 
   suspend fun search(
     query: String,
@@ -154,42 +185,160 @@ class AnimationApiClient(
   ): List<AnimationVocabularyOption> =
     vocabularyClient.suggest(query)
 
+  private fun pageCacheKey(
+    query: String,
+    selected: List<AnimationVocabularyOption>,
+    page: Int,
+  ): String =
+    query.trim().lowercase() + "|" +
+      selected.map { it.key }.sorted().joinToString(",") + "|" + page
+
+  private fun cachedPage(key: String): AnimationPage? =
+    synchronized(pageCacheLock) {
+      val entry = pageCache[key] ?: return@synchronized null
+      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+        pageCache.remove(key)
+        null
+      } else {
+        entry.second
+      }
+    }
+
+  private fun storePage(key: String, page: AnimationPage) {
+    if (page.items.isEmpty()) return
+    synchronized(pageCacheLock) {
+      pageCache[key] = System.currentTimeMillis() to page
+      while (pageCache.size > MAX_CACHED_PAGES) {
+        pageCache.remove(pageCache.keys.first())
+      }
+    }
+  }
+
+  /**
+   * Warm the next unfiltered page in the background so section /
+   * search load-more answers from cache. Filtered pages are not
+   * prefetched: their proof fetches are the expensive part and
+   * the user may never scroll. One prefetch per key at a time,
+   * briefly delayed so posters of the visible page go first.
+   */
+  private fun prefetchNextPage(
+    query: String,
+    selected: List<AnimationVocabularyOption>,
+    page: Int,
+    hasMore: Boolean,
+  ) {
+    if (!hasMore || selected.isNotEmpty()) return
+    val key = pageCacheKey(query, selected, page + 1)
+    if (cachedPage(key) != null) return
+    val started =
+      synchronized(pageCacheLock) { prefetching.add(key) }
+    if (!started) return
+    prefetchScope.launch {
+      try {
+        delay(PREFETCH_DELAY_MS)
+        fetchPage(
+          query = query,
+          selected = selected,
+          page = page + 1,
+          forceRefresh = false,
+          prefetchNext = false,
+        )
+      } catch (_: Exception) {
+        // Best effort only; the real load-more refetches.
+      } finally {
+        synchronized(pageCacheLock) { prefetching.remove(key) }
+      }
+    }
+  }
+
   private suspend fun fetchPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    forceRefresh: Boolean = false,
+    prefetchNext: Boolean = true,
   ): NetworkResult<AnimationPage> {
     return try {
       val safePage = page.coerceAtLeast(1)
       val cleanSelected =
         selected.filter { !AnimationVocabulary.isBlocked(it) }
+      val cacheKey = pageCacheKey(query, cleanSelected, safePage)
+      if (!forceRefresh) {
+        cachedPage(cacheKey)?.let { cached ->
+          if (prefetchNext) {
+            prefetchNextPage(query, cleanSelected, safePage, cached.hasMore)
+          }
+          return NetworkResult.Success(cached)
+        }
+      }
+      val startedAtMs = System.currentTimeMillis()
       val pages =
         coroutineScope {
-          listOf(
-            async { capped { rule34VideoPage(query, cleanSelected, safePage) } },
-            async { capped { porn3dxPage(query, cleanSelected, safePage) } },
-            // rulevid is out of the feed/search merge until it is
-            // proved again; old registered items still open below.
-            async { capped { rule34TubePage(query, cleanSelected, safePage) } },
-            async { capped { xVideosPage(query, cleanSelected, safePage) } },
-            async { capped { xHamsterPage(query, cleanSelected, safePage) } },
-            async { capped { epornerPage(query, cleanSelected, safePage) } },
-            async { capped { hentaigasmPage(query, cleanSelected, safePage) } },
-            async { capped { watchHentaiPage(query, cleanSelected, safePage) } },
-            async { capped { hentaiMamaPage(query, cleanSelected, safePage) } },
-          ).awaitAll()
+          val deferreds =
+            listOf(
+              async { capped { rule34VideoPage(query, cleanSelected, safePage) } },
+              async { capped { porn3dxPage(query, cleanSelected, safePage) } },
+              // rulevid is out of the feed/search merge until it is
+              // proved again; old registered items still open below.
+              async { capped { rule34TubePage(query, cleanSelected, safePage) } },
+              async { capped { xVideosPage(query, cleanSelected, safePage) } },
+              async { capped { xHamsterPage(query, cleanSelected, safePage) } },
+              async { capped { epornerPage(query, cleanSelected, safePage) } },
+              async { capped { hentaigasmPage(query, cleanSelected, safePage) } },
+              async { capped { watchHentaiPage(query, cleanSelected, safePage) } },
+              async { capped { hentaiMamaPage(query, cleanSelected, safePage) } },
+            )
+          // 1.0.88: do not let one hung source hold the whole
+          // page hostage. Once the soft deadline passes with
+          // enough sources and items in hand, stragglers are cut
+          // (they count as failed for this page, exactly like a
+          // timeout before). The hard deadline is the old
+          // per-source cap, so a slow-but-complete page still
+          // arrives whole when few sources answered.
+          while (true) {
+            val ready = deferreds.filter { it.isCompleted }
+            if (ready.size == deferreds.size) break
+            val elapsedMs = System.currentTimeMillis() - startedAtMs
+            if (elapsedMs >= SOURCE_TIMEOUT_MS) break
+            if (elapsedMs >= SOFT_DEADLINE_MS &&
+              ready.size >= MIN_SOURCES_SOFT_DEADLINE
+            ) {
+              val readyItems =
+                ready.sumOf { it.await().items.size }
+              if (readyItems >= MIN_ITEMS_SOFT_DEADLINE) break
+            }
+            delay(DEADLINE_POLL_MS)
+          }
+          deferreds.forEach { if (!it.isCompleted) it.cancel() }
+          deferreds.map { deferred ->
+            if (deferred.isCompleted && !deferred.isCancelled) {
+              deferred.await()
+            } else {
+              SourcePage(emptyList(), 0, false, failed = true)
+            }
+          }
         }
       if (pages.all { it.failed }) {
         return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
+      // 1.0.88: proof for the nine sources runs in parallel now
+      // (it was serial, source after source); the shared
+      // semaphore inside verifyCandidates bounds how many detail
+      // fetches hit the proxy at once.
       val verifiedLists =
-        pages.map { sourcePage ->
-          verifyCandidates(
-            items = sourcePage.items,
-            required =
-              cleanSelected.filter { it.key !in sourcePage.servedOptionKeys },
-            requireAnimationProof = !sourcePage.animationProven,
-          )
+        coroutineScope {
+          pages.map { sourcePage ->
+            async {
+              verifyCandidates(
+                items = sourcePage.items,
+                required =
+                  cleanSelected.filter {
+                    it.key !in sourcePage.servedOptionKeys
+                  },
+                requireAnimationProof = !sourcePage.animationProven,
+              )
+            }
+          }.awaitAll()
         }
       val merged =
         mergePages(
@@ -197,12 +346,16 @@ class AnimationApiClient(
           query = query,
           aiSelected = cleanSelected.any { it.key == "ai-generated" },
         )
-      NetworkResult.Success(
+      val resultPage =
         AnimationPage(
           items = merged.take(MAX_MERGED_PAGE_ITEMS),
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
-        ),
-      )
+        )
+      storePage(cacheKey, resultPage)
+      if (prefetchNext) {
+        prefetchNextPage(query, cleanSelected, safePage, resultPage.hasMore)
+      }
+      NetworkResult.Success(resultPage)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -242,6 +395,11 @@ class AnimationApiClient(
     if (required.isEmpty() && !requireAnimationProof) return clean
     val out = ArrayList<AnimationItem>()
     for (chunk in clean.take(MAX_VERIFY_CANDIDATES).chunked(VERIFY_CHUNK_SIZE)) {
+      // 1.0.88: the merge takes at most MAX_PER_SOURCE per source
+      // (backfill only when the page is thin), so proving far
+      // beyond the target is wasted detail fetches. Stop once
+      // enough candidates are proven; order is preserved.
+      if (out.size >= VERIFY_TARGET) break
       val checked =
         coroutineScope {
           chunk.map { item ->
@@ -249,12 +407,14 @@ class AnimationApiClient(
               if (matchesRequired(item, required, requireAnimationProof)) {
                 item
               } else {
-                when (val details = fetchDetails(item)) {
-                  is NetworkResult.Success ->
-                    details.data.item.takeIf {
-                      matchesRequired(it, required, requireAnimationProof)
-                    }
-                  is NetworkResult.Error -> null
+                verifySemaphore.withPermit {
+                  when (val details = fetchDetails(item)) {
+                    is NetworkResult.Success ->
+                      details.data.item.takeIf {
+                        matchesRequired(it, required, requireAnimationProof)
+                      }
+                    is NetworkResult.Error -> null
+                  }
                 }
               }
             }
@@ -2116,7 +2276,22 @@ class AnimationApiClient(
     const val MAX_PER_SERIES = 3
     const val MAX_AI_DEFAULT = 8
     const val MAX_VERIFY_CANDIDATES = 60
-    const val VERIFY_CHUNK_SIZE = 8
+    const val VERIFY_CHUNK_SIZE = 12
+    // 1.0.88: proven-per-source target (merge cap is 12, the
+    // rest is dedupe/backfill slack) and the global bound on
+    // simultaneous proof detail fetches across all sources.
+    const val VERIFY_TARGET = 24
+    const val VERIFY_CONCURRENCY = 12
+    // 1.0.88: page cache + straggler cut. The soft deadline only
+    // bites when at least 6 of 9 sources already delivered 40+
+    // items; otherwise the page waits up to the old 20 s cap.
+    const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    const val MAX_CACHED_PAGES = 24
+    const val PREFETCH_DELAY_MS = 1_500L
+    const val SOFT_DEADLINE_MS = 9_000L
+    const val MIN_SOURCES_SOFT_DEADLINE = 6
+    const val MIN_ITEMS_SOFT_DEADLINE = 40
+    const val DEADLINE_POLL_MS = 100L
     const val MIN_HTML_BYTES = 2_000
     const val MAX_ADULT_HEIGHT = 720
   }
