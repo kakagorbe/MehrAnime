@@ -18,7 +18,8 @@ import com.example.domain.model.ComicSourceKind
  * hentaiera the same way; 1.0.74 adds multporn, hentairead.moe
  * and 3hentai.to (fourteen sources; the paheal booru was
  * probed and dropped — it forbids content tags, so the
- * mandatory tag blacklist cannot filter it).
+ * mandatory tag blacklist cannot filter it); 1.0.76 adds
+ * hdporncomics.com as the fifteenth.
  *
  * Every call rides the shared streaming OkHttp client, so the
  * adult-proxy selector routes it exactly like the other adult
@@ -69,6 +70,7 @@ fun comicIdOf(kind: ComicSourceKind, sourceKey: String): String =
     ComicSourceKind.MULTPORN -> "multporn:$sourceKey"
     ComicSourceKind.HENTAIREAD -> "hentairead:$sourceKey"
     ComicSourceKind.THREEHENTAI_TO -> "3hentai-to:$sourceKey"
+    ComicSourceKind.HDPORNCOMICS -> "hdporncomics:$sourceKey"
   }
 
 /** Splits a comic id back into (kind, sourceKey); null when foreign. */
@@ -91,6 +93,7 @@ fun parseComicId(comicId: String): Pair<ComicSourceKind, String>? {
       "multporn" -> ComicSourceKind.MULTPORN
       "hentairead" -> ComicSourceKind.HENTAIREAD
       "3hentai-to" -> ComicSourceKind.THREEHENTAI_TO
+      "hdporncomics" -> ComicSourceKind.HDPORNCOMICS
       else -> return null
     }
   return kind to comicId.substring(sep + 1)
