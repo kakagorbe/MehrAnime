@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import com.example.R
 import com.example.data.remote.streaming.SourceIds
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicSummary
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.repository.EpisodeProgress
 
@@ -172,6 +173,12 @@ data class HomeUiState(
   // retry state for the failed side instead of hiding its rows.
   val adultsHanimeFailed: Boolean = false,
   val adultsSexVideoFailed: Boolean = false,
+  // 1.0.71: the single «کمیک هنتای» row (all comic sources merged,
+  // newest first) + its own failure flag for the partial-failed
+  // banner. Comic items are not Anime rows and never enter the
+  // normal home rows or Continue Watching.
+  val adultsComics: List<ComicSummary> = emptyList(),
+  val adultsComicsFailed: Boolean = false,
   val adultsStatus: AdultsStatus = AdultsStatus.IDLE,
   val showAdultsPasswordDialog: Boolean = false,
   val adultsPasswordError: AdultsPasswordError? = null,
