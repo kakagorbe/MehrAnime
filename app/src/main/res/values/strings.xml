@@ -760,4 +760,12 @@
     <string name="library_history_comic">کمیک</string>
     <string name="library_comic_history_empty">هنوز کمیکی نخوانده‌ای</string>
     <string name="library_comic_history_empty_subtitle">کمیک‌هایی که بخوانی اینجا می‌آیند تا ادامه‌شان بدهی</string>
+    <string name="animation_filter_style">سبک</string>
+    <string name="animation_filter_content">محتوا</string>
+    <string name="animation_filter_theme">موضوع</string>
+    <string name="animation_filter_all_tags">همه تگ‌ها و دسته‌ها</string>
+    <string name="animation_vocabulary_search_hint">جستجوی تگ یا دسته</string>
+    <string name="animation_vocabulary_loading">در حال آوردن تگ‌ها…</string>
+    <string name="animation_vocabulary_empty">تگی پیدا نشد</string>
+    <string name="animation_views_format">%1$s بازدید</string>
 </resources>
