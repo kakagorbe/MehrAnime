@@ -218,7 +218,7 @@ class HentaiFoxComicClient(
       val readerHtml =
         okHttpClient.fetchComicHtml("$BASE/g/${comicEncode(sourceKey)}/1/")
       val firstPage =
-        comicFirstGroup(readerHtml, READER_IMG_\\)
+        comicFirstGroup(readerHtml, READER_IMG_REGEX)
           ?: return NetworkResult.Error(NetworkFailure.NotFound())
       val pattern = PAGE_URL_REGEX.find(firstPage)
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
@@ -314,9 +314,9 @@ class HentaiFoxComicClient(
   }
 
   private fun parseDetails(html: String, sourceKey: String): ParsedDetails {
-    val title = comicFirstGroup(html, H1_\\).orEmpty()
+    val title = comicFirstGroup(html, H1_REGEX).orEmpty()
     val cover =
-      comicFirstGroup(html, COVER_\\)?.takeIf { it.isNotBlank() }
+      comicFirstGroup(html, COVER_REGEX)?.takeIf { it.isNotBlank() }
     val pageCount =
       PAGES_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
     val favorites =
