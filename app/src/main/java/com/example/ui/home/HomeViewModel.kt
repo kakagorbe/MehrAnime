@@ -437,6 +437,9 @@ class HomeViewModel(
               sexVideoBrazzers = result.data.sexVideoBrazzers.distinctBy { anime -> anime.id },
               adultsHanimeFailed = result.data.hanimeFailed,
               adultsSexVideoFailed = result.data.sexVideoFailed,
+              adultsAnimation =
+                result.data.animation.distinctBy { anime -> anime.id },
+              adultsAnimationFailed = result.data.animationFailed,
               adultsComics = comics,
               adultsComicsFailed = comicsFailed,
               adultsStatus = AdultsStatus.UNLOCKED,
@@ -451,6 +454,8 @@ class HomeViewModel(
               it.copy(
                 adultsHanimeFailed = true,
                 adultsSexVideoFailed = true,
+                adultsAnimation = emptyList(),
+                adultsAnimationFailed = true,
                 adultsComics = comics,
                 adultsComicsFailed = false,
                 adultsStatus = AdultsStatus.UNLOCKED,
