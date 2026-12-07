@@ -325,6 +325,13 @@ object AdultProxyHosts {
       "userfiles.net",
       "gdvid.info",
       "hentaidoge.org",
+      // Animation (1.0.84) — rule34.tube site, posters and
+      // get_file on the bare domain, final media on
+      // cdn.rule34.tube (subdomain, covered by the suffix).
+      // Eporner animation needs no new suffix: "eporner.com"
+      // above already covers www, static-eu-cdn (posters),
+      // vid-*-cdn (MP4s), dash-*-cdn (HLS) and imggen.
+      "rule34.tube",
     )
 
   private val dynamicHosts = Collections.synchronizedSet(mutableSetOf<String>())
@@ -387,6 +394,7 @@ val ADULT_STREAMING_SOURCES =
     StreamingSource.RULE34VIDEO, // 1.0.83: animation
     StreamingSource.PORN3DX, // 1.0.83: animation
     StreamingSource.RULEVID, // 1.0.83: animation
+    StreamingSource.RULE34TUBE, // 1.0.84: animation
   )
 
 val StreamingSource.isAdultSource: Boolean
