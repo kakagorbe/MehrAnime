@@ -578,6 +578,9 @@ class StreamingFallbackResolver(
         StreamingSource.TUBE8 -> ADULT_PROBE_TIMEOUT_MS
         StreamingSource.THUMBZILLA -> ADULT_PROBE_TIMEOUT_MS
         StreamingSource.TNAFLIX -> ADULT_PROBE_TIMEOUT_MS
+        StreamingSource.RULE34VIDEO -> ADULT_PROBE_TIMEOUT_MS
+        StreamingSource.PORN3DX -> ADULT_PROBE_TIMEOUT_MS
+        StreamingSource.RULEVID -> ADULT_PROBE_TIMEOUT_MS
       }
 
     fun defaultProviders(
