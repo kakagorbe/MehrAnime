@@ -435,6 +435,9 @@
     <string name="search_filter_popup_title">Filters</string>
     <string name="search_filter_button">🎛️ Filter</string>
     <string name="filter_apply">Apply filter</string>
+    <string name="filter_option_search_hint">Search options…</string>
+    <string name="filter_no_options_found">No options found</string>
+    <string name="filter_current_results_count">Current results: %1$s</string>
     <string name="search_filter_query_note">Genre and country do not apply to search results; clear the search to filter.</string>
 
     <string name="details_season_third">Season 3</string>
