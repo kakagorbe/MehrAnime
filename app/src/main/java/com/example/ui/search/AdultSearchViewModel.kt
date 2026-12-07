@@ -265,50 +265,26 @@ class AdultSearchViewModel(
     if (!sexVideoHasMore || sexVideoLoadingMore) return
     sexVideoLoadingMore = true
     val generation = searchGeneration
-    val page = sexVideoNextPage
-    val query = _uiState.value.query
-    val genres = _uiState.value.selectedGenres
-    val countries = _uiState.value.selectedCountries
-    // 1.0.40: the picked sources restrict the next page too.
-    val sources = _uiState.value.selectedSources
+    val targetCount = visible + ADULT_SEARCH_PAGE_SIZE
     sexVideoPageJob?.cancel()
     sexVideoPageJob =
       viewModelScope.launch {
-        when (
-          val result =
-            animeRepository.searchSexVideoCatalogPage(
-              query = query,
-              genres = genres,
-              countries = countries,
-              page = page,
-              sources = sources,
-            )
-        ) {
-          is NetworkResult.Success -> {
-            sexVideoLoadingMore = false
-            if (generation != searchGeneration) return@launch
-            val fresh =
-              result.data.results.filter { item -> sexVideoSeenIds.add(item.id) }
-            allResults = allResults + fresh
-            sexVideoNextPage = page + 1
-            sexVideoHasMore = result.data.hasMore
-            val nextVisible = allResults.take(_uiState.value.results.size + ADULT_SEARCH_PAGE_SIZE)
-            _uiState.update {
-              it.copy(
-                results = nextVisible,
-                hasMoreResults = allResults.size > nextVisible.size || sexVideoHasMore,
-              )
-            }
-          }
-          is NetworkResult.Error -> {
-            sexVideoLoadingMore = false
-            if (generation != searchGeneration) return@launch
-            // Silent stop: keep the items, no more pages.
-            sexVideoHasMore = false
-            _uiState.update {
-              it.copy(hasMoreResults = allResults.size > _uiState.value.results.size)
-            }
-          }
+        // 1.0.81: one raw page can filter down to nothing while
+        // later pages hold matches — keep pulling (capped) until
+        // the visible window can actually grow.
+        fetchSexVideoPagesUntil(
+          minCount = targetCount,
+          maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
+          generation = generation,
+        )
+        sexVideoLoadingMore = false
+        if (generation != searchGeneration) return@launch
+        val nextVisible = allResults.take(targetCount)
+        _uiState.update {
+          it.copy(
+            results = nextVisible,
+            hasMoreResults = allResults.size > nextVisible.size || sexVideoHasMore,
+          )
         }
       }
   }
@@ -462,6 +438,57 @@ class AdultSearchViewModel(
   }
 
   /**
+   * 1.0.81: keep fetching sex-video pages until [allResults]
+   * holds at least [minCount] rows, the sources run out, or
+   * [maxPages] extra pages were fetched. A filtered page can
+   * come back empty while later pages hold the intersection
+   * (hasMore is judged on the raw pages); without this the empty
+   * state dead-ended the search — loadMore is only called from
+   * inside a non-empty list. Returns false on a fetch error
+   * (paging stops, rows stay).
+   */
+  private suspend fun fetchSexVideoPagesUntil(
+    minCount: Int,
+    maxPages: Int,
+    generation: Int,
+  ): Boolean {
+    var fetched = 0
+    while (
+      allResults.size < minCount &&
+        sexVideoHasMore &&
+        fetched < maxPages &&
+        generation == searchGeneration
+    ) {
+      val state = _uiState.value
+      when (
+        val result =
+          animeRepository.searchSexVideoCatalogPage(
+            query = state.query,
+            genres = state.selectedGenres,
+            countries = state.selectedCountries,
+            page = sexVideoNextPage,
+            sources = state.selectedSources,
+          )
+      ) {
+        is NetworkResult.Success -> {
+          if (generation != searchGeneration) return true
+          val fresh =
+            result.data.results.filter { item -> sexVideoSeenIds.add(item.id) }
+          allResults = allResults + fresh
+          sexVideoNextPage += 1
+          sexVideoHasMore = result.data.hasMore
+          fetched += 1
+        }
+        is NetworkResult.Error -> {
+          sexVideoHasMore = false
+          return false
+        }
+      }
+    }
+    return true
+  }
+
+  /**
    * One search run, for the current tab. The first successful run
    * also clears [AdultSearchUiState.isCatalogLoading] (the genre
    * sheet needs the counts); a failure shows the silent
@@ -503,6 +530,18 @@ class AdultSearchViewModel(
           sexVideoLoadingMore = false
           sexVideoSeenIds.clear()
           sexVideoSeenIds.addAll(allResults.map { it.id })
+          // 1.0.81: a short/empty filtered first page with more
+          // raw pages behind it must not dead-end in the empty
+          // state — pull further pages until a full window (or
+          // the cap) is reached.
+          if (allResults.size < ADULT_SEARCH_PAGE_SIZE && sexVideoHasMore) {
+            fetchSexVideoPagesUntil(
+              minCount = ADULT_SEARCH_PAGE_SIZE,
+              maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
+              generation = generation,
+            )
+            if (generation != searchGeneration) return
+          }
           _uiState.update {
             it.copy(
               isLoading = false,
@@ -617,5 +656,8 @@ class AdultSearchViewModel(
     // 1.0.26: search page size — the visible window grows by this
     // many titles per [loadMore] call.
     const val ADULT_SEARCH_PAGE_SIZE = 20
+    // 1.0.81: extra pages auto-fetched when a filtered page comes
+    // back short/empty but the sources still have raw pages.
+    const val SEX_VIDEO_AUTO_PAGE_CAP = 5
   }
 }
