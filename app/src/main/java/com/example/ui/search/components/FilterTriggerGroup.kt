@@ -114,20 +114,36 @@ fun FilterTriggerGroup(
   searchHint: String? = null,
   emptyText: String? = null,
   description: String? = null,
+  externalQuery: String? = null,
+  onExternalQueryChange: ((String) -> Unit)? = null,
+  maxVisibleItems: Int = Int.MAX_VALUE,
+  isLoading: Boolean = false,
+  loadingText: String? = null,
 ) {
   var expanded by rememberSaveable(stateKey) { mutableStateOf(false) }
-  var query by remember(stateKey) { mutableStateOf("") }
+  var localQuery by remember(stateKey) { mutableStateOf("") }
+  val query = externalQuery ?: localQuery
   val visibleItems =
-    remember(items, query) {
-      val tokens = normalizeFilterSearchText(query).split(' ').filter { it.isNotBlank() }
-      if (tokens.isEmpty()) {
-        items
-      } else {
-        items.filter { item ->
-          val haystack = normalizeFilterSearchText(item.searchText)
-          tokens.all { token -> token in haystack }
+    remember(items, query, externalQuery, maxVisibleItems) {
+      val filtered =
+        if (externalQuery != null) {
+          // Caller already searched a much larger vocabulary;
+          // local filtering would hide alias matches.
+          items
+        } else {
+          val tokens =
+            normalizeFilterSearchText(query).split(' ')
+              .filter { it.isNotBlank() }
+          if (tokens.isEmpty()) {
+            items
+          } else {
+            items.filter { item ->
+              val haystack = normalizeFilterSearchText(item.searchText)
+              tokens.all { token -> token in haystack }
+            }
+          }
         }
-      }
+      filtered.take(maxVisibleItems.coerceAtLeast(0))
     }
   val gold = LocalMehrColors.current.goldAccent
 
@@ -258,7 +274,13 @@ fun FilterTriggerGroup(
                   }
                   BasicTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = { value ->
+                      if (onExternalQueryChange != null) {
+                        onExternalQueryChange(value)
+                      } else {
+                        localQuery = value
+                      }
+                    },
                     singleLine = true,
                     textStyle =
                       MaterialTheme.typography.bodyMedium.copy(
@@ -272,7 +294,13 @@ fun FilterTriggerGroup(
                 }
                 if (query.isNotEmpty()) {
                   IconButton(
-                    onClick = { query = "" },
+                    onClick = {
+                      if (onExternalQueryChange != null) {
+                        onExternalQueryChange("")
+                      } else {
+                        localQuery = ""
+                      }
+                    },
                     modifier = Modifier.size(32.dp),
                   ) {
                     Icon(
@@ -303,7 +331,15 @@ fun FilterTriggerGroup(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        if (visibleItems.isEmpty()) {
+        if (isLoading && visibleItems.isEmpty()) {
+          Text(
+            text = loadingText
+              ?: stringResource(R.string.filter_no_options_found),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 4.dp),
+          )
+        } else if (visibleItems.isEmpty()) {
           Text(
             text = emptyText ?: stringResource(R.string.filter_no_options_found),
             style = MaterialTheme.typography.bodyMedium,
