@@ -75,7 +75,8 @@ class SectionViewModel(
   private val isAdultsKind =
     kind == SectionKind.ADULTS_TRENDING || kind == SectionKind.ADULTS_NEWEST ||
       kind == SectionKind.SEXVIDEO_TRENDING || kind == SectionKind.SEXVIDEO_NEWEST ||
-      kind == SectionKind.SEXVIDEO_FULL_VIDEO || kind == SectionKind.SEXVIDEO_BRAZZERS
+      kind == SectionKind.SEXVIDEO_FULL_VIDEO || kind == SectionKind.SEXVIDEO_BRAZZERS ||
+      kind == SectionKind.ANIMATION
 
   private val _uiState =
     MutableStateFlow(
@@ -136,7 +137,7 @@ class SectionViewModel(
    * registry thumbs, so the map comes back empty for them.
    */
   fun refreshThumbs() {
-    if (!isAdultsKind) return
+    if (!isAdultsKind || kind == SectionKind.ANIMATION) return
     val missing =
       _uiState.value.items
         .filter { it.coverImageUrl.isNullOrBlank() }
@@ -160,7 +161,7 @@ class SectionViewModel(
    * are never matched. No network, no scroll reset.
    */
   fun refreshDeadVideos() {
-    if (!isAdultsKind) return
+    if (!isAdultsKind || kind == SectionKind.ANIMATION) return
     val ids = _uiState.value.items.map { it.id }.distinct()
     if (ids.isEmpty()) return
     viewModelScope.launch {
@@ -355,6 +356,18 @@ class SectionViewModel(
         // (FreePornVideos only, /networks/brazzers-com/) is fetched
         // as the user scrolls, like the other sex-video kinds.
         animeRepository.getSexVideoBrazzersFeedPage(page = page).map { feedPage ->
+          PagedAnimeResult(
+            items = feedPage.items,
+            currentPage = page,
+            lastPage = if (feedPage.hasMore) page + 1 else page,
+            hasNextPage = feedPage.hasMore,
+          )
+        }
+      }
+      SectionKind.ANIMATION -> {
+        // 1.0.83: server pages — every animation source merged,
+        // newest first, fetched page by page as the user scrolls.
+        animeRepository.getAnimationFeedPage(page = page).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
