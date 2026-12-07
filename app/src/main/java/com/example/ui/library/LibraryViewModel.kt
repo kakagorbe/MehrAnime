@@ -6,9 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.streaming.SourceIds
+import com.example.domain.model.ComicContinueReading
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
+import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.LibraryRepository
 import com.example.ui.home.AdultsPasswordError
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +36,17 @@ enum class LibraryAdultsView {
   WATCHLIST,
 }
 
+/**
+ * 1.0.71: the three adults-history buttons (هنتای | فیلم ۱۸+ |
+ * کمیک). Each shows only its own history, last viewed first —
+ * the lists are never mixed.
+ */
+enum class AdultsHistoryKind {
+  HENTAI,
+  SEX_VIDEO,
+  COMIC,
+}
+
 class LibraryViewModel(
   private val libraryRepository: LibraryRepository,
   // 1.0.50: the SAME AdultPasswordStore instance as the home Adults
@@ -42,6 +55,9 @@ class LibraryViewModel(
   // the session, closing the app locks them again. Nullable so other
   // call sites keep compiling; without it the gate never unlocks.
   private val adultPasswordStore: AdultPasswordStore? = null,
+  // 1.0.71: comic continue-reading history. Nullable so other
+  // call sites keep compiling; without it the comic tab is empty.
+  private val comicRepository: ComicRepository? = null,
 ) : ViewModel() {
 
   private val _sortMode = MutableStateFlow(LibrarySortMode.RECENTLY_ADDED)
@@ -180,6 +196,64 @@ class LibraryViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = null,
       )
+
+  // 1.0.71: adults history split by kind, always last-viewed
+  // first (the library sort mode does not apply inside the
+  // adults history — Amin's rule for the three buttons).
+  val hentaiHistory: StateFlow<List<ContinueWatchingProgress>?> =
+    adultContinueWatching
+      .map { list ->
+        list
+          ?.filter { progress ->
+            val kind = SourceIds.kindOf(progress.animeId)
+            kind == SourceIds.SourceKind.HANIME ||
+              kind == SourceIds.SourceKind.HENTAI_FALLBACK
+          }
+          ?.sortedByDescending { it.updatedAtEpochMs }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = null,
+      )
+
+  val sexVideoHistory: StateFlow<List<ContinueWatchingProgress>?> =
+    adultContinueWatching
+      .map { list ->
+        list
+          ?.filter { progress ->
+            SourceIds.kindOf(progress.animeId) == SourceIds.SourceKind.SEXVIDEO
+          }
+          ?.sortedByDescending { it.updatedAtEpochMs }
+      }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = null,
+      )
+
+  /** Comic continue-reading — Library only, never any home row. */
+  val comicHistory: StateFlow<List<ComicContinueReading>> =
+    (comicRepository?.observeContinueReading() ?: flowOf(emptyList()))
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList(),
+      )
+
+  private val _adultsHistoryKind = MutableStateFlow(AdultsHistoryKind.HENTAI)
+  val adultsHistoryKind: StateFlow<AdultsHistoryKind> =
+    _adultsHistoryKind.asStateFlow()
+
+  fun setAdultsHistoryKind(kind: AdultsHistoryKind) {
+    _adultsHistoryKind.value = kind
+  }
+
+  fun removeComicFromHistory(comicId: String) {
+    viewModelScope.launch {
+      comicRepository?.removeFromHistory(comicId)
+    }
+  }
 
   fun removeFromWatchlist(animeId: Int) {
     viewModelScope.launch {
@@ -362,11 +436,12 @@ class LibraryViewModel(
   class Factory(
     private val libraryRepository: LibraryRepository,
     private val adultPasswordStore: AdultPasswordStore? = null,
+    private val comicRepository: ComicRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
-        return LibraryViewModel(libraryRepository, adultPasswordStore) as T
+        return LibraryViewModel(libraryRepository, adultPasswordStore, comicRepository) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
