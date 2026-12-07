@@ -917,7 +917,9 @@ class SexVideoResolver(
       durationMinutes = durationSeconds?.div(60),
       averageScore = ratingPercent,
       popularity = views.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-      genres = tags.take(6),
+      // 1.0.71: all genres — the details «ژانرها» trigger
+      // expands the full list; the old 6-tag cap is gone.
+      genres = tags.distinct(),
       countryOfOrigin = country,
       coverImageUrl = thumbUrl,
       episodes =
