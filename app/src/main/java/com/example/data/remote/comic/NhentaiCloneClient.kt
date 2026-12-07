@@ -95,6 +95,10 @@ abstract class NhentaiCloneClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null &&
       filters.type != ComicType.MANGA &&
       filters.type != ComicType.COMIC
@@ -120,13 +124,13 @@ abstract class NhentaiCloneClient(
     if (filters.status != null && filters.status != ComicStatus.COMPLETED) {
       return false
     }
-    if (filters.genre != null && genreSlugOf(filters).isNullOrBlank()) {
+    if (filters.genres.isNotEmpty() && genreSlugOf(filters).isNullOrBlank()) {
       return false
     }
     if (filters.sort == ComicSort.POPULAR) {
       // Popular exists only as its own route/search order; it
       // cannot combine with a genre browse on these mirrors.
-      if (!popularSupported || filters.genre != null) return false
+      if (!popularSupported || filters.genres.isNotEmpty()) return false
       if (!popularWithQuery && filters.query.isNotBlank()) return false
     }
     return true
@@ -157,7 +161,7 @@ abstract class NhentaiCloneClient(
       // A slugified genre that does not exist on this mirror
       // answers 404; that is an empty contribution, not an error
       // for the whole merged page.
-      if (filters.genre != null &&
+      if (filters.genres.isNotEmpty() &&
         comicMapFailure(e) is NetworkFailure.NotFound
       ) {
         NetworkResult.Success(ComicListPage(items = emptyList(), hasMore = false))
