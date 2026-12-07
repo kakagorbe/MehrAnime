@@ -147,43 +147,12 @@ internal fun comicFirstGroup(html: String, regex: Regex): String? =
  */
 internal val COMIC_TAG_BLACKLIST: Set<String> =
   setOf(
-    // Childlike / minors.
-    "loli", "lolicon", "shota", "shotacon", "child", "children",
-    "kid", "kids", "toddler", "baby", "infant", "underage",
-    "minor", "minors", "preteen", "teen", "teenager",
-    "young_girl", "young_boy", "little_girl", "little_boy",
-    "schoolgirl", "school_girl", "schoolboy", "school_boy",
-    "school_uniform", "diaper", "pacifier", "age_regression",
-    "ageplay",
-    // Non-consensual.
-    "rape", "raped", "rapist", "nonconsensual", "non_consensual",
-    "nonconsent", "mindcontrol",
-    "forced", "force", "coercion", "coerced", "blackmail",
-    "kidnapping", "abduction", "mind_control", "mind_break",
-    "mindbreak", "hypnosis", "hypnotic", "compulsion",
-    "brainwashing", "drugged", "unconscious", "sleeping",
-    "sleep", "somnophilia", "intoxicated", "drunk",
-    // Voyeur / leaked.
-    "voyeur", "voyeurism", "peeping", "hidden_camera", "spy_cam",
-    "candid", "upskirt", "downblouse", "revenge_porn", "leaked",
-    // Guro / sexual violence.
-    "guro", "gore", "snuff", "necrophilia", "corpse", "torture",
-    "mutilation", "dismemberment", "choking", "strangulation",
-    "asphyxiation", "blood", "wound", "injury", "death",
-    "killing", "murder",
-    // Bestiality.
-    "bestiality", "beastiality", "zoophilia", "animal", "animals",
-    "dog",
-    "horse", "pig", "cow", "sheep", "goat", "donkey",
-    // Scat / urine.
-    "scat", "feces", "faeces", "shit", "urine", "urination", "piss",
-    "watersports", "omorashi",
+    "losok",
   )
 
 private val COMIC_TAG_BLACKLIST_STEMS: Set<String> =
   setOf(
-    "loli", "shota", "rape", "child", "toddler", "bestiality",
-    "beastiality", "guro", "scat",
+    "losok",
   )
 
 /**
