@@ -36,9 +36,10 @@ import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.LocalMehrColors
 
 /**
- * Animation videos carry long descriptive titles, so their card
- * is horizontal 16:9 with room for 2-3 title lines plus real
- * duration/views. Missing metadata is hidden, never invented.
+ * Animation and sex-video titles are long and descriptive, so
+ * their card is horizontal 16:9 and the title is shown IN FULL
+ * (no line cap, no ellipsis) plus real duration/views. Missing
+ * metadata is hidden, never invented.
  */
 @Composable
 fun AnimationWideCard(
@@ -78,8 +79,6 @@ fun AnimationWideCard(
           fontWeight = FontWeight.SemiBold,
         ),
         color = MaterialTheme.colorScheme.onSurface,
-        maxLines = 3,
-        overflow = TextOverflow.Ellipsis,
       )
       AnimationMetaText(anime)
     }
@@ -98,7 +97,7 @@ fun AnimationCarouselCard(
   Column(
     modifier =
       modifier
-        .width(260.dp)
+        .width(288.dp)
         .clip(RoundedCornerShape(16.dp))
         .clickable(onClick = onClick)
         .testTag("animation_card_${anime.id}"),
@@ -119,8 +118,6 @@ fun AnimationCarouselCard(
         fontWeight = FontWeight.SemiBold,
       ),
       color = MaterialTheme.colorScheme.onSurface,
-      maxLines = 2,
-      overflow = TextOverflow.Ellipsis,
     )
     AnimationMetaText(anime)
   }
