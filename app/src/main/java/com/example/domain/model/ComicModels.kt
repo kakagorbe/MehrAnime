@@ -13,6 +13,11 @@ package com.example.domain.model
 enum class ComicSourceKind {
   NHENTAI,
   MANHWA18,
+  // 1.0.72: the next four healthy sources from the research.
+  EHENTAI,
+  THREEHENTAI,
+  HENTAIFOX,
+  MANGADISTRICT,
 }
 
 enum class ComicType {
@@ -46,11 +51,13 @@ enum class ComicLanguage {
 
 /**
  * One genre/tag filter option. The vocabulary is the union of what
- * the live sources really offer: manhwa genres carry a
- * [manhwaSlug], nhentai tags carry a [nhentaiTagId] (and the tag
- * name for text search). An option present on both sides carries
- * both, so picking it searches both sources; a one-sided option
- * searches only the side that has it — never a faked match.
+ * the live sources really offer: each source that knows the genre
+ * fills its own key field (nhentai tag id/name, manhwa18 slug, and
+ * since 1.0.72 the e-hentai namespaced tag, the 3hentai and
+ * hentaifox tag slugs and the mangadistrict genre slug). An option
+ * present on several sides carries every key, so picking it
+ * searches all of them; a one-sided option searches only the side
+ * that has it — never a faked match.
  */
 data class ComicGenreOption(
   val key: String,
@@ -58,6 +65,11 @@ data class ComicGenreOption(
   val nhentaiTagId: Int? = null,
   val nhentaiTagName: String? = null,
   val manhwaSlug: String? = null,
+  /** Namespaced e-hentai tag, e.g. "female:big breasts". */
+  val ehentaiTag: String? = null,
+  val threeHentaiSlug: String? = null,
+  val hentaiFoxSlug: String? = null,
+  val mangaDistrictSlug: String? = null,
 )
 
 /** The full comics search filter set. Null = no restriction. */
@@ -79,7 +91,7 @@ data class ComicFilters(
 
 /** One comic card (home row / search grid / see-all list). */
 data class ComicSummary(
-  /** "nhentai:<galleryId>" or "manhwa18:<slug>" — never an Anime id. */
+  /** "source:sourceKey" (see comicIdOf) — never an Anime id. */
   val id: String,
   val source: ComicSourceKind,
   val sourceKey: String,
