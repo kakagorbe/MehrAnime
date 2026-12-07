@@ -1142,6 +1142,13 @@ class AnimeRepositoryImpl(
     return adultResolver?.sexVideoThumbs(domainIds) ?: emptyMap()
   }
 
+  override suspend fun getAdultRegistryCards(
+    domainIds: Collection<Int>,
+  ): Map<Int, Anime> {
+    if (domainIds.isEmpty()) return emptyMap()
+    return adultResolver?.registryCards(domainIds) ?: emptyMap()
+  }
+
   override suspend fun getDeadSexVideoIds(domainIds: Collection<Int>): Set<Int> {
     if (domainIds.isEmpty()) return emptySet()
     return adultResolver?.deadSexVideoIds(domainIds) ?: emptySet()
