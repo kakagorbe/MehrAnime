@@ -12,6 +12,7 @@ import com.example.domain.model.AnimeFormat
 import com.example.domain.model.AnimeStatus
 import com.example.domain.model.Episode
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -184,6 +185,22 @@ class AnimexApiClient(
   )
 
   private val episodeCache = LinkedHashMap<String, CachedEpisodeEntries>()
+
+  // 1.0.81: WP taxonomy term maps (name -> id) for the filtered
+  // country scan, fetched once and kept for the process.
+  private var taxonomyMaps: WpTaxonomyMaps? = null
+
+  // 1.0.81: filtered country-scan results (post id + country name)
+  // per criteria, so paging does not rescan the taxonomy union.
+  private val countryScanCache =
+    LinkedHashMap<String, List<Pair<Int, String?>>>()
+
+  private data class WpTaxonomyMaps(
+    val genreIdByName: Map<String, Int>,
+    val yearIdByName: Map<String, Int>,
+    val countryNameById: Map<Int, String>,
+    val airingTermId: Int?,
+  )
 
   /**
    * Finds the stream entries for one episode. Tries search results in match
@@ -422,7 +439,7 @@ class AnimexApiClient(
           buildList {
             add("type=anime")
             add("sort=${sort.param}")
-            add("per_page=${perPage.coerceIn(1, 100)}")
+            add("per_page=${perPage.coerceIn(1, 50)}")
             add("page=${page.coerceAtLeast(1)}")
             airing?.let { add("airing=${it.param}") }
             genre?.takeIf { it.isNotBlank() }?.let {
@@ -606,6 +623,269 @@ class AnimexApiClient(
       }
     }
 
+  /**
+   * 1.0.81: country + genre/status/year combinations. The old
+   * branch fetched ONE 20-item country page and filtered it
+   * client-side, so a valid pair (two genres, genre+year,
+   * genre+status) emptied whenever its intersection lived past
+   * page 1 — and status/year were not sent to the server at all.
+   *
+   * Verified live 2026-12-07 against the WP API: comma ids inside
+   * one taxonomy are OR (`country=68,64` totals Japan+Korea,
+   * `genrea=198,222` is the genre union), different taxonomies
+   * AND together, and `genrea_exclude=` / `Anime_status_exclude=`
+   * work. So the server narrows to the union, then this scans
+   * the light `_fields` form (id + taxonomy id arrays, ~10 KB a
+   * page instead of the ~400 KB `_embed` form) and keeps the
+   * posts carrying EVERY included genre, none of the excluded,
+   * and the picked status/year. Only the requested page of 20
+   * is then hydrated through the app API for posters/titles.
+   * The filtered id list is cached per criteria.
+   */
+  suspend fun fetchAnimeByCountriesFiltered(
+    countryIds: List<Int>,
+    countryExclude: Boolean,
+    includedGenres: List<String>,
+    excludedGenres: List<String>,
+    status: String?,
+    year: Int?,
+    page: Int = 1,
+    perPage: Int = ITEMS_PER_PAGE,
+  ): NetworkResult<AnimexItemsPage> =
+    withContext(Dispatchers.IO) {
+      safeNetworkCall {
+        val ids = countryIds.distinct().sorted()
+        if (ids.isEmpty()) {
+          return@safeNetworkCall AnimexItemsPage(emptyList(), false, page)
+        }
+        val cacheKey =
+          listOf(
+            ids.joinToString(","),
+            countryExclude.toString(),
+            includedGenres.sorted().joinToString(","),
+            excludedGenres.sorted().joinToString(","),
+            status.orEmpty(),
+            year?.toString().orEmpty(),
+          )
+            .joinToString("|")
+        val cached =
+          synchronized(countryScanCache) { countryScanCache[cacheKey] }
+        val matches: List<Pair<Int, String?>>
+        if (cached != null) {
+          matches = cached
+        } else {
+          val maps = fetchTaxonomyMaps()
+          val includedGenreIds =
+            includedGenres.mapNotNull { maps.genreIdByName[it] }
+          val excludedGenreIds =
+            excludedGenres.mapNotNull { maps.genreIdByName[it] }.toSet()
+          // A selected genre with no WP term can match no post's
+          // taxonomy, so the honest intersection is empty.
+          if (includedGenreIds.size != includedGenres.distinct().size) {
+            return@safeNetworkCall AnimexItemsPage(emptyList(), false, page)
+          }
+          val query = buildString {
+            append(
+              if (countryExclude) "?country_exclude=${ids.joinToString(",")}"
+              else "?country=${ids.joinToString(",")}"
+            )
+            if (includedGenreIds.isNotEmpty()) {
+              append("&genrea=${includedGenreIds.joinToString(",")}")
+            }
+            if (excludedGenreIds.isNotEmpty()) {
+              append("&genrea_exclude=${excludedGenreIds.joinToString(",")}")
+            }
+            if (year != null) {
+              maps.yearIdByName[year.toString()]?.let { append("&releasea=$it") }
+            }
+            val airingId = maps.airingTermId
+            if (airingId != null) {
+              when (status) {
+                "RELEASING" -> append("&Anime_status=$airingId")
+                "FINISHED" -> append("&Anime_status_exclude=$airingId")
+              }
+            }
+          }
+          val scanned = ArrayList<Pair<Int, String?>>()
+          var complete = true
+          var nextPage = 1
+          var exhausted = false
+          while (!exhausted && nextPage <= COUNTRY_SCAN_MAX_PAGES) {
+            val batchEnd =
+              minOf(nextPage + COUNTRY_SCAN_BATCH_PAGES - 1, COUNTRY_SCAN_MAX_PAGES)
+            val batch =
+              coroutineScope {
+                (nextPage..batchEnd)
+                  .map { pageNumber ->
+                    async {
+                      try {
+                        Result.success(fetchWpAnimeIdPage(query, pageNumber))
+                      } catch (e: CancellationException) {
+                        throw e
+                      } catch (e: Exception) {
+                        Result.failure(e)
+                      }
+                    }
+                  }
+                  .awaitAll()
+              }
+            for (result in batch) {
+              val posts = result.getOrNull()
+              if (posts == null) {
+                // A failed page past the end of the union is how
+                // WP answers out-of-range pages; only count it
+                // against completeness when no short page has
+                // already marked the end.
+                if (!exhausted) complete = false
+                continue
+              }
+              if (posts.size < COUNTRY_SCAN_PER_PAGE) exhausted = true
+              for (post in posts) {
+                val genreIds = post.genreIds.toSet()
+                if (!includedGenreIds.all { it in genreIds }) continue
+                if (excludedGenreIds.any { it in genreIds }) continue
+                if (year != null && post.year != year) continue
+                val isAiring =
+                  maps.airingTermId != null &&
+                    maps.airingTermId in post.statusIds
+                if (status == "RELEASING" && !isAiring) continue
+                if (status == "FINISHED" && isAiring) continue
+                val countryName =
+                  post.countryIds.firstNotNullOfOrNull { maps.countryNameById[it] }
+                scanned.add(post.id to countryName)
+              }
+            }
+            nextPage = batchEnd + 1
+          }
+          matches = scanned.distinctBy { it.first }
+          if (complete) {
+            synchronized(countryScanCache) {
+              if (countryScanCache.size >= MAX_COUNTRY_SCAN_CACHE) {
+                countryScanCache.clear()
+              }
+              countryScanCache[cacheKey] = matches
+            }
+          }
+        }
+        val fromIndex = (page.coerceAtLeast(1) - 1) * perPage
+        val pageMatches =
+          if (fromIndex >= matches.size) emptyList()
+          else matches.subList(fromIndex, minOf(fromIndex + perPage, matches.size))
+        val items =
+          coroutineScope {
+            pageMatches
+              .map { (postId, countryName) ->
+                async {
+                  val detail =
+                    (fetchItemDetails(postId) as? NetworkResult.Success)?.data
+                  detail?.copy(country = detail.country ?: countryName)
+                }
+              }
+              .awaitAll()
+          }
+            .filterNotNull()
+        AnimexItemsPage(
+          items = items,
+          hasNextPage = fromIndex + perPage < matches.size,
+          totalPages =
+            if (matches.isEmpty()) page.coerceAtLeast(1)
+            else (matches.size + perPage - 1) / perPage,
+        )
+      }
+    }
+
+  /** One light WP post row for the filtered country scan. */
+  private data class WpAnimeIdRow(
+    val id: Int,
+    val countryIds: List<Int>,
+    val genreIds: List<Int>,
+    val statusIds: List<Int>,
+    val year: Int?,
+  )
+
+  private suspend fun fetchWpAnimeIdPage(
+    query: String,
+    page: Int,
+  ): List<WpAnimeIdRow> {
+    val url =
+      "$ANIMEX_BASE/wp-json/wp/v2/anime" +
+        query +
+        "&per_page=$COUNTRY_SCAN_PER_PAGE" +
+        "&page=${page.coerceAtLeast(1)}" +
+        "&orderby=date&order=desc" +
+        "&_fields=id,country,genrea,releasea,Anime_status"
+    val array = JSONArray(fetchText(url))
+    val yearNameById =
+      taxonomyMaps?.yearIdByName?.entries?.associate { (name, id) -> id to name }
+        .orEmpty()
+    return buildList {
+      for (i in 0 until array.length()) {
+        val obj = array.optJSONObject(i) ?: continue
+        val id = obj.optInt("id", 0)
+        if (id == 0) continue
+        fun idList(field: String): List<Int> {
+          val values = obj.optJSONArray(field) ?: return emptyList()
+          return buildList {
+            for (j in 0 until values.length()) {
+              val value = values.optInt(j, 0)
+              if (value != 0) add(value)
+            }
+          }
+        }
+        add(
+          WpAnimeIdRow(
+            id = id,
+            countryIds = idList("country"),
+            genreIds = idList("genrea"),
+            statusIds = idList("Anime_status"),
+            year =
+              idList("releasea")
+                .firstNotNullOfOrNull { yearNameById[it]?.toIntOrNull() },
+          )
+        )
+      }
+    }
+  }
+
+  /** Fetches (once) the WP taxonomy term maps the scan needs. */
+  private suspend fun fetchTaxonomyMaps(): WpTaxonomyMaps {
+    taxonomyMaps?.let { return it }
+    suspend fun termList(taxonomy: String): List<Pair<Int, String>> {
+      val array =
+        JSONArray(
+          fetchText(
+            "$ANIMEX_BASE/wp-json/wp/v2/$taxonomy?per_page=100&_fields=id,name"
+          )
+        )
+      return buildList {
+        for (i in 0 until array.length()) {
+          val obj = array.optJSONObject(i) ?: continue
+          val id = obj.optInt("id", 0)
+          val name = obj.optString("name").trim()
+          if (id != 0 && name.isNotBlank()) add(id to name)
+        }
+      }
+    }
+    val (genres, years, countries, statuses) =
+      coroutineScope {
+        val genres = async { termList("genrea") }
+        val years = async { termList("releasea") }
+        val countries = async { termList("country") }
+        val statuses = async { termList("Anime_status") }
+        listOf(genres.await(), years.await(), countries.await(), statuses.await())
+      }
+    val maps =
+      WpTaxonomyMaps(
+        genreIdByName = genres.associate { (id, name) -> name to id },
+        yearIdByName = years.associate { (id, name) -> name to id },
+        countryNameById = countries.associate { (id, name) -> id to name },
+        airingTermId =
+          statuses.firstOrNull { (_, name) -> name.contains("در حال پخش") }?.first,
+      )
+    taxonomyMaps = maps
+    return maps
+  }
+
   /** 1.0.32: one WP `anime` page — shared by the three country calls above. */
   private suspend fun fetchWpAnimePage(
     url: String,
@@ -632,7 +912,7 @@ class AnimexApiClient(
   private fun wpAnimePageUrl(query: String, page: Int, perPage: Int): String =
     "$ANIMEX_BASE/wp-json/wp/v2/anime" +
       query +
-      "&per_page=${perPage.coerceIn(1, 100)}" +
+      "&per_page=${perPage.coerceIn(1, 50)}" +
       "&page=${page.coerceAtLeast(1)}" +
       "&orderby=date&order=desc&_embed"
 
@@ -1017,6 +1297,13 @@ class AnimexApiClient(
     }
 
   companion object {
+    // 1.0.81: filtered country scan — 50 is the WP per-page
+    // maximum; the page cap (80 x 50 = 4000 posts) sits above the
+    // largest country union (Japan 2641, verified live).
+    private const val COUNTRY_SCAN_PER_PAGE = 50
+    private const val COUNTRY_SCAN_BATCH_PAGES = 6
+    private const val COUNTRY_SCAN_MAX_PAGES = 80
+    private const val MAX_COUNTRY_SCAN_CACHE = 8
     const val ANIMEX_BASE = "https://animex.pro"
     private const val MAX_RESULTS_TO_TRY = 3
     private const val MIN_MATCH_SCORE = 0.80
@@ -1129,9 +1416,13 @@ fun AnimexHomeItem.toDomainAnime(): Anime {
       listOf(titleFa).filter { it.isNotBlank() && it != title },
     description = synopsis,
     format = AnimeFormat.UNKNOWN,
+    // airing_status is either «در حال پخش» or empty (verified
+    // live); empty means the title is not airing any more, i.e.
+    // finished. Mapping it to UNKNOWN emptied every COMPLETED
+    // filter, whose client-side check requires FINISHED.
     status =
       if (airingStatus.contains("در حال پخش")) AnimeStatus.RELEASING
-      else AnimeStatus.UNKNOWN,
+      else AnimeStatus.FINISHED,
     episodesCount = episodesTotal ?: episodesAired,
     seasonYear = year,
     averageScore = malRate?.let { (it * 10).toInt().coerceIn(0, 100) },
