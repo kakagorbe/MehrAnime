@@ -74,7 +74,6 @@ fun GlassSearchTopBar(
   // [onOpenFilterPopup] == null).
   onOpenFilterPopup: (() -> Unit)? = null,
   isFilterPopupOpen: Boolean = false,
-  onFilterPopupDismiss: () -> Unit = {},
   onFilterPopupReset: () -> Unit = {},
   onFilterPopupApply: () -> Unit = {},
   filterPopupTitle: String = "",
@@ -217,7 +216,6 @@ fun GlassSearchTopBar(
         if (isFilterPopupOpen && filterPopupContent != null) {
           FilterPopup(
             title = filterPopupTitle,
-            onDismiss = onFilterPopupDismiss,
             onReset = onFilterPopupReset,
             onApply = onFilterPopupApply,
             testTag = "search_filter_popup",
