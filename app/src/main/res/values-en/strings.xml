@@ -692,6 +692,14 @@
     <string name="comics_title">Hentai Comics</string>
     <string name="comic_search_hint">Search comics…</string>
     <string name="adults_comics_load_failed">Comics failed to load</string>
+    <string name="animation_title">Animation</string>
+    <string name="adults_animation_load_failed">Animation failed to load</string>
+    <string name="animation_style_3d">3D</string>
+    <string name="animation_style_mmd">MMD</string>
+    <string name="animation_style_2d">2D</string>
+    <string name="animation_style_sfm">SFM</string>
+    <string name="animation_style_blender">Blender</string>
+    <string name="animation_style_game_parody">Game parody</string>
     <string name="details_genres">Genres</string>
     <string name="sort_oldest_first">Oldest first</string>
     <string name="sort_newest_first">Newest first</string>
