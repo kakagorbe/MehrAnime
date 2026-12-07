@@ -352,6 +352,19 @@ class SexVideoResolver(
   }
 
   /**
+   * Current registry cards for the given domain ids (borrowed
+   * thumbs included) — the title/poster re-map seam for
+   * already-loaded lists on return from details. No network.
+   */
+  fun registryCardsFor(domainIds: Collection<Int>): Map<Int, Anime> {
+    val out = LinkedHashMap<Int, Anime>()
+    for (domainId in domainIds) {
+      lookup(domainId)?.let { out[domainId] = it.toAnime(domainId) }
+    }
+    return out
+  }
+
+  /**
    * 1.0.52: the dead ids among [domainIds] — the re-filter seam for
    * already-loaded lists (HomeViewModel/SectionViewModel refresh on
    * return). Reuses the 1.0.51 dead set ([isDead]); no network, no
