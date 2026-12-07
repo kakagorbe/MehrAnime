@@ -11,8 +11,9 @@ import com.example.domain.model.ComicSourceKind
 /**
  * 1.0.71: one comics source. Adding a later source (the other 13
  * healthy ones from the research) is one new implementation of
- * this interface plus one line of wiring in ComicRepositoryImpl
- * and its hosts in AdultProxyHosts — nothing else changes.
+ * this interface plus one line of wiring in MainShell and its
+ * hosts in AdultProxyHosts — nothing else changes. 1.0.72 added
+ * e-hentai, 3hentai, hentaifox and mangadistrict exactly that way.
  *
  * Every call rides the shared streaming OkHttp client, so the
  * adult-proxy selector routes it exactly like the other adult
@@ -51,6 +52,10 @@ fun comicIdOf(kind: ComicSourceKind, sourceKey: String): String =
   when (kind) {
     ComicSourceKind.NHENTAI -> "nhentai:$sourceKey"
     ComicSourceKind.MANHWA18 -> "manhwa18:$sourceKey"
+    ComicSourceKind.EHENTAI -> "ehentai:$sourceKey"
+    ComicSourceKind.THREEHENTAI -> "3hentai:$sourceKey"
+    ComicSourceKind.HENTAIFOX -> "hentaifox:$sourceKey"
+    ComicSourceKind.MANGADISTRICT -> "mangadistrict:$sourceKey"
   }
 
 /** Splits a comic id back into (kind, sourceKey); null when foreign. */
@@ -61,6 +66,10 @@ fun parseComicId(comicId: String): Pair<ComicSourceKind, String>? {
     when (comicId.substring(0, sep)) {
       "nhentai" -> ComicSourceKind.NHENTAI
       "manhwa18" -> ComicSourceKind.MANHWA18
+      "ehentai" -> ComicSourceKind.EHENTAI
+      "3hentai" -> ComicSourceKind.THREEHENTAI
+      "hentaifox" -> ComicSourceKind.HENTAIFOX
+      "mangadistrict" -> ComicSourceKind.MANGADISTRICT
       else -> return null
     }
   return kind to comicId.substring(sep + 1)
