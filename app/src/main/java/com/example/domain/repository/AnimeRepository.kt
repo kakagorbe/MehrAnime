@@ -182,9 +182,23 @@ interface AnimeRepository {
    */
   suspend fun searchAnimationCatalog(
     query: String,
-    selectedGenres: Set<String>,
+    selected: List<com.example.data.remote.adult.AnimationVocabularyOption>,
     page: Int,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
+
+  /** Fixed popular Animation chips; no network. */
+  fun popularAnimationVocabulary():
+    List<com.example.data.remote.adult.AnimationVocabularyOption>
+
+  /** Merged cached Animation vocabulary search. */
+  suspend fun searchAnimationVocabulary(
+    query: String,
+  ): List<com.example.data.remote.adult.AnimationVocabularyOption>
+
+  /** Live free-form Animation tag suggestions. */
+  suspend fun suggestAnimationVocabulary(
+    query: String,
+  ): List<com.example.data.remote.adult.AnimationVocabularyOption>
 
   /** 1.0.17: true when the adult sources answer from this network. */
   suspend fun probeAdultReachability(): Boolean
