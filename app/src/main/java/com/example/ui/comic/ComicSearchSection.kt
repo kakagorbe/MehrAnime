@@ -124,7 +124,6 @@ fun ComicSearchSection(
                 toPersianNumber(uiState.items.size) +
                   (if (uiState.hasMore) "+" else ""),
               ),
-            onDismiss = { filterOpen = false },
             onReset = { draft = ComicFilters(query = draft.query) },
             onApply = {
               filterOpen = false
@@ -262,13 +261,11 @@ private fun ComicFilterPopup(
   genreOptions: List<com.example.domain.model.ComicGenreOption>,
   isGenreLoading: Boolean,
   resultCountText: String,
-  onDismiss: () -> Unit,
   onReset: () -> Unit,
   onApply: () -> Unit,
 ) {
   FilterPopup(
     title = stringResource(R.string.adult_search_filter_title),
-    onDismiss = onDismiss,
     onReset = onReset,
     onApply = onApply,
     testTag = "comic_search_filter_popup",
@@ -300,7 +297,7 @@ private fun ComicFilterPopup(
     FilterTriggerGroup(
       title = stringResource(R.string.search_filter_genre),
       icon = FilterTriggerIcon.GENRE,
-      selectedCount = if (draft.genre != null) 1 else 0,
+      selectedCount = draft.genres.size,
       stateKey = "comic_genre",
       searchHint = stringResource(R.string.adult_search_filter_search_hint),
       emptyText =
@@ -313,11 +310,18 @@ private fun ComicFilterPopup(
           FilterSheetItem(
             key = option.key,
             label = option.label,
-            selected = draft.genre?.key == option.key,
+            selected = draft.genres.any { it.key == option.key },
             onToggle = {
+              // 1.0.79: real multi-select — toggling one genre
+              // adds/removes only it; the rest stay picked.
               onDraftChange(
                 draft.copy(
-                  genre = if (draft.genre?.key == option.key) null else option
+                  genres =
+                    if (draft.genres.any { it.key == option.key }) {
+                      draft.genres.filterNot { it.key == option.key }.toSet()
+                    } else {
+                      draft.genres + option
+                    }
                 )
               )
             },
@@ -432,12 +436,18 @@ private fun comicActiveFilterChips(
       )
     )
   }
-  filters.genre?.let { genre ->
+  filters.genres.sortedBy { it.label.lowercase() }.forEach { genre ->
     chips.add(
       ActiveFilterChip(
         key = "comic_genre_${genre.key}",
         label = genre.label,
-        onRemove = { onApply(filters.copy(genre = null)) },
+        onRemove = {
+          onApply(
+            filters.copy(
+              genres = filters.genres.filterNot { it.key == genre.key }.toSet()
+            )
+          )
+        },
       )
     )
   }
