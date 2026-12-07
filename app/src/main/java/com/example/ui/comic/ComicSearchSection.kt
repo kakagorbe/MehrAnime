@@ -47,13 +47,14 @@ import com.example.domain.model.ComicType
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.components.PosterGridShimmerSkeleton
+import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.components.ActiveFilterChip
 import com.example.ui.search.components.ActiveFilterChips
 import com.example.ui.search.components.FilterButton
-import com.example.ui.search.components.FilterChipFlow
 import com.example.ui.search.components.FilterPopup
-import com.example.ui.search.components.FilterSheetGroup
 import com.example.ui.search.components.FilterSheetItem
+import com.example.ui.search.components.FilterTriggerGroup
+import com.example.ui.search.components.FilterTriggerIcon
 import com.example.ui.theme.LocalMehrColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -74,7 +75,6 @@ fun ComicSearchSection(
   LaunchedEffect(Unit) { viewModel.start() }
   var filterOpen by remember { mutableStateOf(false) }
   var draft by remember { mutableStateOf(uiState.filters) }
-  var genreQuery by remember { mutableStateOf("") }
 
   Column(modifier = modifier.fillMaxSize()) {
     Row(
@@ -107,7 +107,6 @@ fun ComicSearchSection(
           count = uiState.filters.activeCount,
           onClick = {
             draft = uiState.filters
-            genreQuery = ""
             filterOpen = true
             viewModel.loadGenreOptions()
           },
@@ -119,8 +118,12 @@ fun ComicSearchSection(
             onDraftChange = { draft = it },
             genreOptions = uiState.genreOptions,
             isGenreLoading = uiState.isGenreLoading,
-            genreQuery = genreQuery,
-            onGenreQueryChange = { genreQuery = it },
+            resultCountText =
+              stringResource(
+                R.string.filter_current_results_count,
+                toPersianNumber(uiState.items.size) +
+                  (if (uiState.hasMore) "+" else ""),
+              ),
             onDismiss = { filterOpen = false },
             onReset = { draft = ComicFilters(query = draft.query) },
             onApply = {
@@ -258,8 +261,7 @@ private fun ComicFilterPopup(
   onDraftChange: (ComicFilters) -> Unit,
   genreOptions: List<com.example.domain.model.ComicGenreOption>,
   isGenreLoading: Boolean,
-  genreQuery: String,
-  onGenreQueryChange: (String) -> Unit,
+  resultCountText: String,
   onDismiss: () -> Unit,
   onReset: () -> Unit,
   onApply: () -> Unit,
@@ -270,143 +272,148 @@ private fun ComicFilterPopup(
     onReset = onReset,
     onApply = onApply,
     testTag = "comic_search_filter_popup",
+    resultCountText = resultCountText,
   ) {
-    FilterSheetGroup(title = stringResource(R.string.comic_filter_type)) {
-      FilterChipFlow(
-        items =
-          listOf(ComicType.MANGA, ComicType.MANHWA, ComicType.COMIC).map { type ->
-            FilterSheetItem(
-              key = type.name,
-              label = comicTypeLabel(type),
-              selected = draft.type == type,
-              onToggle = {
-                onDraftChange(
-                  draft.copy(type = if (draft.type == type) null else type)
-                )
-              },
-            )
-          },
-      )
-    }
-    FilterSheetGroup(
-      title = stringResource(R.string.search_filter_genre),
-      searchQuery = genreQuery,
-      onSearchQueryChange = onGenreQueryChange,
-      searchHint = stringResource(R.string.adult_search_filter_search_hint),
-    ) {
-      val visible =
-        genreOptions.filter { option ->
-          genreQuery.isBlank() ||
-            option.label.contains(genreQuery.trim(), ignoreCase = true)
-        }
-      when {
-        isGenreLoading && visible.isEmpty() ->
-          Text(
-            text = stringResource(R.string.comic_filter_genres_loading),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 8.dp),
-          )
-        visible.isEmpty() ->
-          Text(
-            text = stringResource(R.string.adult_search_no_genres),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 8.dp),
-          )
-        else ->
-          FilterChipFlow(
-            items =
-              visible.map { option ->
-                FilterSheetItem(
-                  key = option.key,
-                  label = option.label,
-                  selected = draft.genre?.key == option.key,
-                  onToggle = {
-                    onDraftChange(
-                      draft.copy(
-                        genre = if (draft.genre?.key == option.key) null else option
-                      )
-                    )
-                  },
-                )
-              },
-          )
-      }
-    }
-    FilterSheetGroup(title = stringResource(R.string.adult_search_filter_country)) {
-      FilterChipFlow(
-        items =
-          listOf(ComicCountry.JAPAN, ComicCountry.KOREA, ComicCountry.WESTERN)
-            .map { country ->
-              FilterSheetItem(
-                key = country.name,
-                label = comicCountryLabel(country),
-                selected = draft.country == country,
-                onToggle = {
-                  onDraftChange(
-                    draft.copy(
-                      country = if (draft.country == country) null else country
-                    )
-                  )
-                },
+    // 1.0.75: trigger groups (Amin's approved design); the six
+    // groups, options and draft semantics are exactly as before.
+    FilterTriggerGroup(
+      title = stringResource(R.string.comic_filter_type),
+      icon = FilterTriggerIcon.TYPE,
+      selectedCount = if (draft.type != null) 1 else 0,
+      stateKey = "comic_type",
+      items =
+        listOf(ComicType.MANGA, ComicType.MANHWA, ComicType.COMIC).map { type ->
+          val label = comicTypeLabel(type)
+          FilterSheetItem(
+            key = type.name,
+            label = label,
+            selected = draft.type == type,
+            onToggle = {
+              onDraftChange(
+                draft.copy(type = if (draft.type == type) null else type)
               )
             },
-      )
-    }
-    FilterSheetGroup(title = stringResource(R.string.comic_filter_status)) {
-      FilterChipFlow(
-        items =
-          listOf(
-            ComicStatus.ONGOING,
-            ComicStatus.COMPLETED,
-            ComicStatus.HIATUS,
-          ).map { status ->
-            FilterSheetItem(
-              key = status.name,
-              label = comicStatusLabel(status),
-              selected = draft.status == status,
-              onToggle = {
-                onDraftChange(
-                  draft.copy(status = if (draft.status == status) null else status)
+            searchText = "$label ${type.name}",
+          )
+        },
+    )
+    FilterTriggerGroup(
+      title = stringResource(R.string.search_filter_genre),
+      icon = FilterTriggerIcon.GENRE,
+      selectedCount = if (draft.genre != null) 1 else 0,
+      stateKey = "comic_genre",
+      searchHint = stringResource(R.string.adult_search_filter_search_hint),
+      emptyText =
+        stringResource(
+          if (isGenreLoading) R.string.comic_filter_genres_loading
+          else R.string.adult_search_no_genres
+        ),
+      items =
+        genreOptions.map { option ->
+          FilterSheetItem(
+            key = option.key,
+            label = option.label,
+            selected = draft.genre?.key == option.key,
+            onToggle = {
+              onDraftChange(
+                draft.copy(
+                  genre = if (draft.genre?.key == option.key) null else option
                 )
-              },
-            )
-          },
-      )
-    }
-    FilterSheetGroup(title = stringResource(R.string.comic_filter_language)) {
-      FilterChipFlow(
-        items =
-          ComicLanguage.entries.map { language ->
+              )
+            },
+            searchText = "${option.label} ${option.key}",
+          )
+        },
+    )
+    FilterTriggerGroup(
+      title = stringResource(R.string.adult_search_filter_country),
+      icon = FilterTriggerIcon.COUNTRY,
+      selectedCount = if (draft.country != null) 1 else 0,
+      stateKey = "comic_country",
+      items =
+        listOf(ComicCountry.JAPAN, ComicCountry.KOREA, ComicCountry.WESTERN)
+          .map { country ->
+            val label = comicCountryLabel(country)
             FilterSheetItem(
-              key = language.name,
-              label = comicLanguageLabel(language),
-              selected = draft.language == language,
+              key = country.name,
+              label = label,
+              selected = draft.country == country,
               onToggle = {
                 onDraftChange(
                   draft.copy(
-                    language = if (draft.language == language) null else language
+                    country = if (draft.country == country) null else country
                   )
                 )
               },
+              searchText = "$label ${country.name}",
             )
           },
-      )
-    }
-    FilterSheetGroup(title = stringResource(R.string.comic_filter_sort)) {
-      FilterChipFlow(
-        items =
-          ComicSort.entries.map { sort ->
-            FilterSheetItem(
-              key = sort.name,
-              label = comicSortLabel(sort),
-              selected = draft.sort == sort,
-              onToggle = { onDraftChange(draft.copy(sort = sort)) },
-            )
-          },
-      )
-    }
+    )
+    FilterTriggerGroup(
+      title = stringResource(R.string.comic_filter_status),
+      icon = FilterTriggerIcon.STATUS,
+      selectedCount = if (draft.status != null) 1 else 0,
+      stateKey = "comic_status",
+      items =
+        listOf(
+          ComicStatus.ONGOING,
+          ComicStatus.COMPLETED,
+          ComicStatus.HIATUS,
+        ).map { status ->
+          val label = comicStatusLabel(status)
+          FilterSheetItem(
+            key = status.name,
+            label = label,
+            selected = draft.status == status,
+            onToggle = {
+              onDraftChange(
+                draft.copy(status = if (draft.status == status) null else status)
+              )
+            },
+            searchText = "$label ${status.name}",
+          )
+        },
+    )
+    FilterTriggerGroup(
+      title = stringResource(R.string.comic_filter_language),
+      icon = FilterTriggerIcon.LANGUAGE,
+      selectedCount = if (draft.language != null) 1 else 0,
+      stateKey = "comic_language",
+      items =
+        ComicLanguage.entries.map { language ->
+          val label = comicLanguageLabel(language)
+          FilterSheetItem(
+            key = language.name,
+            label = label,
+            selected = draft.language == language,
+            onToggle = {
+              onDraftChange(
+                draft.copy(
+                  language = if (draft.language == language) null else language
+                )
+              )
+            },
+            searchText = "$label ${language.name}",
+          )
+        },
+    )
+    FilterTriggerGroup(
+      title = stringResource(R.string.comic_filter_sort),
+      icon = FilterTriggerIcon.SORT,
+      selectedCount = if (draft.sort != ComicSort.NEWEST) 1 else 0,
+      stateKey = "comic_sort",
+      items =
+        ComicSort.entries.map { sort ->
+          val label = comicSortLabel(sort)
+          FilterSheetItem(
+            key = sort.name,
+            label = label,
+            selected = draft.sort == sort,
+            onToggle = { onDraftChange(draft.copy(sort = sort)) },
+            searchText = "$label ${sort.name}",
+          )
+        },
+    )
   }
 }
 
