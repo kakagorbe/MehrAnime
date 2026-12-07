@@ -1,0 +1,180 @@
+package com.example.domain.model
+
+/**
+ * 1.0.71: the adults comics section («کمیک هنتای»).
+ *
+ * Comics are deliberately NOT [Anime] rows: they have their own id
+ * space (a String, "source:sourceKey"), their own details/reader
+ * screens and their own progress tables, so a comic can never leak
+ * into the main home Continue Watching row, the watchlist or the
+ * episode-progress machinery. The source kind is internal routing
+ * only — source names never appear in the UI.
+ */
+enum class ComicSourceKind {
+  NHENTAI,
+  MANHWA18,
+}
+
+enum class ComicType {
+  MANGA,
+  MANHWA,
+  COMIC,
+}
+
+enum class ComicCountry {
+  JAPAN,
+  KOREA,
+  WESTERN,
+}
+
+enum class ComicStatus {
+  ONGOING,
+  COMPLETED,
+  HIATUS,
+  UNKNOWN,
+}
+
+enum class ComicSort {
+  NEWEST,
+  POPULAR,
+}
+
+enum class ComicLanguage {
+  ENGLISH,
+  JAPANESE,
+}
+
+/**
+ * One genre/tag filter option. The vocabulary is the union of what
+ * the live sources really offer: manhwa genres carry a
+ * [manhwaSlug], nhentai tags carry a [nhentaiTagId] (and the tag
+ * name for text search). An option present on both sides carries
+ * both, so picking it searches both sources; a one-sided option
+ * searches only the side that has it — never a faked match.
+ */
+data class ComicGenreOption(
+  val key: String,
+  val label: String,
+  val nhentaiTagId: Int? = null,
+  val nhentaiTagName: String? = null,
+  val manhwaSlug: String? = null,
+)
+
+/** The full comics search filter set. Null = no restriction. */
+data class ComicFilters(
+  val query: String = "",
+  val type: ComicType? = null,
+  val genre: ComicGenreOption? = null,
+  val country: ComicCountry? = null,
+  val status: ComicStatus? = null,
+  val language: ComicLanguage? = null,
+  val sort: ComicSort = ComicSort.NEWEST,
+) {
+  /** How many filters are active — the badge on the filter button. */
+  val activeCount: Int
+    get() =
+      listOf(type, genre, country, status, language).count { it != null } +
+        if (sort != ComicSort.NEWEST) 1 else 0
+}
+
+/** One comic card (home row / search grid / see-all list). */
+data class ComicSummary(
+  /** "nhentai:<galleryId>" or "manhwa18:<slug>" — never an Anime id. */
+  val id: String,
+  val source: ComicSourceKind,
+  val sourceKey: String,
+  val title: String,
+  val coverUrl: String?,
+  val type: ComicType,
+  val country: ComicCountry,
+  val status: ComicStatus,
+  val genres: List<String> = emptyList(),
+  val chapterCount: Int? = null,
+  val pageCount: Int? = null,
+  val rating: Double? = null,
+  val views: Long? = null,
+  val favorites: Long? = null,
+  val updatedAtEpochSec: Long? = null,
+)
+
+data class ComicChapter(
+  /** Source chapter key: a manhwa chapter slug, or "gallery". */
+  val id: String,
+  val number: Double,
+  val title: String,
+  val publishedAtEpochSec: Long? = null,
+  val pageCount: Int? = null,
+)
+
+/** Classic details payload: summary + synopsis + chapter list. */
+data class ComicDetails(
+  val summary: ComicSummary,
+  val alternateTitle: String? = null,
+  val synopsis: String? = null,
+  val authors: List<String> = emptyList(),
+  val artists: List<String> = emptyList(),
+  val language: String? = null,
+  /** Oldest first, always — the UI sort button reverses a copy. */
+  val chapters: List<ComicChapter> = emptyList(),
+)
+
+/** One readable page image. */
+data class ComicPageImage(
+  val index: Int,
+  val imageUrl: String,
+  val thumbnailUrl: String? = null,
+  val width: Int? = null,
+  val height: Int? = null,
+)
+
+/** A chapter opened for reading, with its neighbours for the end card. */
+data class ComicChapterContent(
+  val comicId: String,
+  val chapter: ComicChapter,
+  val pages: List<ComicPageImage>,
+  val previousChapterId: String? = null,
+  val nextChapterId: String? = null,
+)
+
+/** One merged page of search/browse results. */
+data class ComicListPage(
+  val items: List<ComicSummary>,
+  val hasMore: Boolean,
+)
+
+/**
+ * The Library «ادامه خواندن» row — one per comic, last read first.
+ * Lives only in the gated Library history; never on any home row.
+ */
+data class ComicContinueReading(
+  val comicId: String,
+  val title: String,
+  val coverUrl: String?,
+  val chapterId: String,
+  val chapterTitle: String,
+  val pageIndex: Int,
+  val pageCount: Int,
+  val updatedAtEpochMs: Long,
+) {
+  val progressFraction: Float
+    get() =
+      if (pageCount <= 0) 0f
+      else ((pageIndex + 1).toFloat() / pageCount.toFloat()).coerceIn(0f, 1f)
+}
+
+/** Per-chapter reading progress, for the details chapter ticks. */
+data class ComicChapterProgress(
+  val comicId: String,
+  val chapterId: String,
+  val pageIndex: Int,
+  val pageCount: Int,
+  val updatedAtEpochMs: Long,
+) {
+  val isFinished: Boolean
+    get() = pageCount > 0 && pageIndex >= pageCount - 1
+
+  val progressFraction: Float
+    get() =
+      if (pageCount <= 0) 0f
+      else ((pageIndex + 1).toFloat() / pageCount.toFloat()).coerceIn(0f, 1f)
+}
