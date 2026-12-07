@@ -29,13 +29,15 @@ import okhttp3.OkHttpClient
  * on the theme's stable classes and nothing else.
  *
  * Routes used:
- * - browse: `/series/?m_orderby=modified|views` (newest /
- *   most-viewed), paginated `/series/page/<N>/`
- * - filtered: the advanced search
+ * - browse + filtered: the advanced search
  *   `/?s=<text>&post_type=wp-manga&genre[]=<slug>&op=1
- *    &status[]=<on-going|end|on-hold>&m_orderby=<latest|views>`
+ *    &status[]=<on-going|end|on-hold>&m_orderby=<latest|views>
+ *    &adult=1`
  *   combines text, genre, status and sort server-side;
- *   paginated `/page/<N>/?s=…`
+ *   paginated `/page/<N>/?s=…`. The `adult=1` parameter is the
+ *   site's own "Only adult content" filter (1.0.77): the
+ *   catalogue is mixed and the old `/series/` browse ignored
+ *   it, leaking ordinary manhwa into the adults row.
  * - details: `/series/<slug>/` — every chapter is in the HTML
  *   (the Madara ajax action is disabled on this site and is not
  *   needed), newest first; details re-sort oldest first.
@@ -50,6 +52,14 @@ import okhttp3.OkHttpClient
  * hide behind a placeholder `src`); details covers sit on the
  * main host. Both hosts registered in AdultProxyHosts (the CDN
  * is a subdomain of the site suffix). Coil private cache only.
+ *
+ * 1.0.77: the catalogue is mixed — ordinary manhwa sits beside
+ * adult titles in browse, search and genre feeds (a normal
+ * action manhwa reached the adults home row). Adult cards carry
+ * the site's own `manga-title-badges custom adult` 18+ badge and
+ * ordinary cards do not (live-verified), so list parsing keeps
+ * only badged cards; this source never serves non-adult items
+ * into the adults section.
  */
 class MangaDistrictComicClient(
   private val okHttpClient: OkHttpClient,
@@ -100,17 +110,6 @@ class MangaDistrictComicClient(
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
     val genreSlug = filters.genre?.mangaDistrictSlug?.takeIf { it.isNotBlank() }
-    val filtered =
-      filters.query.isNotBlank() || genreSlug != null || filters.status != null
-    if (!filtered) {
-      val order =
-        if (filters.sort == ComicSort.POPULAR) "views" else "modified"
-      return if (page <= 1) {
-        "$BASE/series/?m_orderby=$order"
-      } else {
-        "$BASE/series/page/$page/?m_orderby=$order"
-      }
-    }
     val params = ArrayList<String>()
     params.add("s=" + comicEncode(filters.query.trim()))
     params.add("post_type=wp-manga")
@@ -122,6 +121,8 @@ class MangaDistrictComicClient(
     params.add(
       "m_orderby=" + if (filters.sort == ComicSort.POPULAR) "views" else "latest"
     )
+    // Adults section only: the site's own adult filter, always.
+    params.add("adult=1")
     val query = params.joinToString("&")
     return if (page <= 1) "$BASE/?$query" else "$BASE/page/$page/?$query"
   }
@@ -214,6 +215,14 @@ class MangaDistrictComicClient(
     val items = ArrayList<ComicSummary>()
     val seen = HashSet<String>()
     for (block in html.split("page-item-detail manga").drop(1)) {
+      // Adults section only: keep cards with the site's own 18+
+      // adult badge; ordinary catalogue items have no badge. The
+      // badge sits on the cover, before the title — requiring it
+      // there keeps page furniture after the last card from
+      // marking a non-adult card as adult.
+      val badgeAt = block.indexOf(ADULT_BADGE)
+      val titleAt = block.indexOf("class=\"post-title")
+      if (badgeAt < 0 || (titleAt >= 0 && badgeAt > titleAt)) continue
       val slug =
         SLUG_REGEX.find(block)?.groupValues?.getOrNull(1) ?: continue
       if (!seen.add(slug)) continue
@@ -407,6 +416,7 @@ class MangaDistrictComicClient(
 
   companion object {
     private const val BASE = "https://mangadistrict.com"
+    private const val ADULT_BADGE = "manga-title-badges custom adult"
     private const val CACHE_TTL_MS = 5L * 60L * 1000L
     private const val CACHE_MAX_ENTRIES = 24
 
