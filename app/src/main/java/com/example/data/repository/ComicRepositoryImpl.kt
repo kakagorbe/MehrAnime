@@ -133,6 +133,8 @@ class ComicRepositoryImpl(
               existing.hentaiReadSlug ?: option.hentaiReadSlug,
             threeHentaiToSlug =
               existing.threeHentaiToSlug ?: option.threeHentaiToSlug,
+            hdPornComicsSlug =
+              existing.hdPornComicsSlug ?: option.hdPornComicsSlug,
           )
         }
     }
