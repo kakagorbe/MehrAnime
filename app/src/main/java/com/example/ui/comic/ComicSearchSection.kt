@@ -125,6 +125,9 @@ fun ComicSearchSection(
                   (if (uiState.hasMore) "+" else ""),
               ),
             onReset = { draft = ComicFilters(query = draft.query) },
+            // X = deliberate cancel: close without applying; the
+            // draft is reseeded from the applied filters on reopen.
+            onClose = { filterOpen = false },
             onApply = {
               filterOpen = false
               viewModel.applyFilters(draft)
@@ -263,11 +266,13 @@ private fun ComicFilterPopup(
   resultCountText: String,
   onReset: () -> Unit,
   onApply: () -> Unit,
+  onClose: () -> Unit,
 ) {
   FilterPopup(
     title = stringResource(R.string.adult_search_filter_title),
     onReset = onReset,
     onApply = onApply,
+    onClose = onClose,
     testTag = "comic_search_filter_popup",
     resultCountText = resultCountText,
   ) {
