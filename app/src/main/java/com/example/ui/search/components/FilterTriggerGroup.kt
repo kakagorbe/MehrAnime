@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -137,21 +140,28 @@ fun FilterTriggerGroup(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      // 1.0.81 glass trigger (Amin's sample 2): open = theme
+      // gradient capsule; closed = faint translucent-white
+      // capsule (the count badge still shows picks while closed).
       Surface(
         onClick = { expanded = !expanded },
         shape = RoundedCornerShape(100.dp),
         color =
-          if (expanded || selectedCount > 0) {
-            MaterialTheme.colorScheme.primaryContainer
-          } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-          },
+          if (expanded) Color.Transparent
+          else Color.White.copy(alpha = 0.08f),
         border =
-          BorderStroke(
-            width = 1.dp,
-            color = gold.copy(alpha = if (expanded || selectedCount > 0) 0.85f else 0.45f),
-          ),
-        modifier = Modifier.testTag("filter_trigger_$stateKey"),
+          if (expanded) null
+          else BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        modifier =
+          Modifier.testTag("filter_trigger_$stateKey")
+            .then(
+              if (expanded) {
+                Modifier.clip(RoundedCornerShape(100.dp))
+                  .background(filterGlassAccentBrush())
+              } else {
+                Modifier
+              }
+            ),
       ) {
         Row(
           modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -161,25 +171,31 @@ fun FilterTriggerGroup(
           Icon(
             imageVector = icon.imageVector,
             contentDescription = null,
-            tint = gold,
+            tint = if (expanded) Color.White else gold,
             modifier = Modifier.size(16.dp),
           )
           Text(
             text = title,
             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onSurface,
+            color =
+              if (expanded) Color.White
+              else MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
           if (selectedCount > 0) {
             Surface(
               shape = CircleShape,
-              color = MaterialTheme.colorScheme.primary,
+              color =
+                if (expanded) Color.White.copy(alpha = 0.25f)
+                else MaterialTheme.colorScheme.primary,
             ) {
               Text(
                 text = toPersianNumber(selectedCount),
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onPrimary,
+                color =
+                  if (expanded) Color.White
+                  else MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
               )
             }
@@ -188,7 +204,9 @@ fun FilterTriggerGroup(
             imageVector =
               if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint =
+              if (expanded) Color.White
+              else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(18.dp),
           )
         }
@@ -202,11 +220,11 @@ fun FilterTriggerGroup(
           ) {
             Surface(
               shape = RoundedCornerShape(100.dp),
-              color = MaterialTheme.colorScheme.surfaceContainerHigh,
+              color = Color.White.copy(alpha = 0.08f),
               border =
                 BorderStroke(
                   width = 1.dp,
-                  color = MaterialTheme.colorScheme.outlineVariant,
+                  color = Color.White.copy(alpha = 0.14f),
                 ),
               modifier = Modifier.fillMaxWidth(),
             ) {
