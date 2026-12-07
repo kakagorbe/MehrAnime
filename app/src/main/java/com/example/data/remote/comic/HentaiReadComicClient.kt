@@ -69,6 +69,10 @@ class HentaiReadComicClient(
   private val detailsCache = LinkedHashMap<String, Cached<ParsedDetails>>()
 
   override fun supports(filters: ComicFilters): Boolean {
+    // 1.0.79: this source serves one genre archive at a time, so
+    // a multi-genre (AND) pick is honestly not served here — the
+    // sources that can AND genres answer instead.
+    if (filters.genres.size > 1) return false
     if (filters.type != null && filters.type != ComicType.MANGA) {
       return false
     }
@@ -76,18 +80,14 @@ class HentaiReadComicClient(
       return false
     }
     if (filters.status != null) return false
-    if (filters.genre != null &&
-      filters.genre.hentaiReadSlug.isNullOrBlank()
-    ) {
+    if (filters.genres.any { it.hentaiReadSlug.isNullOrBlank() }) {
       return false
     }
-    if (filters.genre != null &&
-      comicTagBlacklisted(filters.genre.hentaiReadSlug.orEmpty())
-    ) {
+    if (filters.genres.any { comicTagBlacklisted(it.hentaiReadSlug.orEmpty()) }) {
       return false
     }
     // The search form has no language field and no sort.
-    if (filters.query.isNotBlank() && filters.genre == null &&
+    if (filters.query.isNotBlank() && filters.genres.isEmpty() &&
       (filters.language != null || filters.sort == ComicSort.POPULAR)
     ) {
       return false
@@ -106,7 +106,7 @@ class HentaiReadComicClient(
       }
       val html = okHttpClient.fetchComicHtml(url)
       var items = parseCards(html)
-      if (filters.genre != null && filters.query.isNotBlank()) {
+      if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
         val query = filters.query.trim()
         items = items.filter { it.title.contains(query, ignoreCase = true) }
       }
@@ -122,7 +122,7 @@ class HentaiReadComicClient(
     } catch (e: Exception) {
       // A slugified genre that does not exist here answers 404;
       // that is an empty contribution, not a merged-page error.
-      if (filters.genre != null &&
+      if (filters.genres.isNotEmpty() &&
         comicMapFailure(e) is NetworkFailure.NotFound
       ) {
         NetworkResult.Success(ComicListPage(items = emptyList(), hasMore = false))
@@ -133,7 +133,7 @@ class HentaiReadComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlug = filters.genre?.hentaiReadSlug?.takeIf { it.isNotBlank() }
+    val genreSlug = filters.genres.firstOrNull()?.hentaiReadSlug?.takeIf { it.isNotBlank() }
     val popular =
       if (filters.sort == ComicSort.POPULAR) "?sortby=all_top" else ""
     return when {
