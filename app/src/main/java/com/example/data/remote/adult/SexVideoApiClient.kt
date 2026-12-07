@@ -774,6 +774,38 @@ class SexVideoApiClient(
   }
 
   /**
+   * Exact animation + category intersection. The include
+   * filter only works for the fixed category vocabulary;
+   * anything else is proved from detail tags by the caller.
+   */
+  suspend fun fetchAnimationCategoryIntersection(
+    categorySlug: String,
+    page: Int,
+  ): NetworkResult<List<SexVideoItem>> {
+    return try {
+      val slug = categorySlug.trim().trim('/').lowercase()
+      if (slug.isBlank()) {
+        return NetworkResult.Error(NetworkFailure.NotFound())
+      }
+      val safePage = page.coerceAtLeast(1)
+      val base = epornerTagUrl("animation", safePage)
+      val items =
+        try {
+          parseEpornerAnimationCards(
+            fetchText(base + "?include=" + encode(slug)),
+          )
+        } catch (e: HttpStatusException) {
+          if (e.code == 404) emptyList() else throw e
+        }
+      NetworkResult.Success(items)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
    * 1.0.83: raw fuzzy site search for animation mode. The caller
    * applies strict title-token filtering; this wrapper only keeps
    * the query anchored to animation so real-film results are not
