@@ -314,6 +314,19 @@ interface AnimeRepository {
   suspend fun getSexVideoThumbs(domainIds: Collection<Int>): Map<Int, String>
 
   /**
+   * Current registry cards for the given adult domain ids
+   * (animation, sex-video and hentai-fallback ids), read straight
+   * from the registries — no network, no refetch. A details load
+   * enriches the registry entry (full title/profile for
+   * animation, borrowed poster for sex-video); the home, section
+   * and adult-search lists re-map their already-loaded items from
+   * this when the user returns from details, so the card shows
+   * the loaded title/poster instead of the stale list copy.
+   * Unknown ids are simply absent from the map.
+   */
+  suspend fun getAdultRegistryCards(domainIds: Collection<Int>): Map<Int, Anime>
+
+  /**
    * 1.0.52: the proven-dead sex-video ids among [domainIds], read from
    * the 1.0.51 dead set — no network, no refetch. The home/section
    * lists re-filter their already-loaded items against this when the
