@@ -15,11 +15,18 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -359,11 +366,26 @@ class SexVideoApiClient(
 
   // Title strengthening: weak card titles (see AdultTitles)
   // are fixed from a fuller same-page duplicate or the URL
-  // slug for free, and only the still-weak remainder costs a
-  // details-page fetch — bounded per page, parallel, timed
-  // out, and cached (negative results too) for the session.
+  // slug for free, and EVERY still-weak title on the page —
+  // no per-page cap — then gets its own details-page fetch in
+  // the background: display order first (visible cards
+  // first), a shared semaphore bounds the proxy traffic,
+  // each fetch is timed out, and results (negative too) are
+  // cached for the session. The page itself returns at once
+  // with the free fixes; strengthened cards stream back
+  // through onTitlesUpdated in small batches, so loading and
+  // scrolling never wait on titles. Every candidate still
+  // passes the shared blacklist before use.
   private val titleCacheLock = Any()
   private val titleCache = LinkedHashMap<String, String>()
+  private val titleScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val titleSemaphore = Semaphore(TITLE_FETCH_CONCURRENCY)
+
+  private fun cachedTitle(pageUrl: String): String? =
+    synchronized(titleCacheLock) {
+      titleCache[pageUrl]?.takeIf { it.isNotBlank() }
+    }
 
   private fun cheapTitle(
     item: SexVideoItem,
@@ -372,6 +394,7 @@ class SexVideoApiClient(
     if (!AdultTitles.isWeak(item.title)) return item
     val candidate =
       listOfNotNull(
+        cachedTitle(item.pageUrl),
         AdultTitles.prefixBorrow(item.title, candidates),
         AdultTitles.slugTitle(item.pageUrl),
       ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
@@ -385,27 +408,107 @@ class SexVideoApiClient(
     candidates: List<String> = items.map { it.title },
   ): List<SexVideoItem> = items.map { cheapTitle(it, candidates) }
 
-  private suspend fun strengthenTitles(
+  /**
+   * Free fixes now, every remaining weak title fetched in
+   * the background (see the block comment above). Returns
+   * immediately; [onTitlesUpdated] receives batches of the
+   * cards whose title actually improved.
+   */
+  private fun strengthenTitles(
     items: List<SexVideoItem>,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
   ): List<SexVideoItem> {
     val cheap = cheapTitles(items)
+    launchTitleFetches(cheap, onTitlesUpdated)
+    return cheap
+  }
+
+  /**
+   * Same background pass for an already-shown list (a cached
+   * page being re-shown): free fixes are reported through
+   * [onTitlesUpdated] too, then every still-weak title is
+   * fetched. Already-cached results, positive or negative,
+   * never cost another request.
+   */
+  fun strengthenTitlesInBackground(
+    items: List<SexVideoItem>,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
+  ) {
+    val cheap = cheapTitles(items)
+    val cheapChanged =
+      cheap.filterIndexed { index, item ->
+        item.title != items[index].title
+      }
+    if (cheapChanged.isNotEmpty()) {
+      runCatching { onTitlesUpdated?.invoke(cheapChanged) }
+    }
+    launchTitleFetches(cheap, onTitlesUpdated)
+  }
+
+  private fun launchTitleFetches(
+    cheap: List<SexVideoItem>,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
+  ) {
     val weak =
       cheap.filter { AdultTitles.isWeak(it.title) }
         .distinctBy { it.pageUrl }
-        .take(MAX_TITLE_FETCH)
-    if (weak.isEmpty()) return cheap
-    val fetched =
-      coroutineScope {
-        weak.map { item ->
-          async { item.pageUrl to fetchPageTitle(item) }
-        }.awaitAll()
-      }.toMap()
-    return cheap.map { item ->
-      val candidate =
-        fetched[item.pageUrl]
-          ?.takeIf { !AdultTitles.isBlockedCandidate(it) }
-      val better = AdultTitles.better(item.title, candidate)
-      if (better != item.title) item.copy(title = better) else item
+        .filter { item ->
+          synchronized(titleCacheLock) {
+            item.pageUrl !in titleCache
+          }
+        }
+    if (weak.isEmpty()) return
+    titleScope.launch {
+      val pending = ArrayList<SexVideoItem>()
+      val pendingLock = Any()
+      fun flush() {
+        val batch =
+          synchronized(pendingLock) {
+            val copy = pending.toList()
+            pending.clear()
+            copy
+          }
+        if (batch.isNotEmpty()) {
+          runCatching { onTitlesUpdated?.invoke(batch) }
+        }
+      }
+      // Batch the card patches: one UI update per flush
+      // window instead of one per fetched title.
+      val flusher =
+        launch {
+          while (isActive) {
+            delay(TITLE_FLUSH_MS)
+            flush()
+          }
+        }
+      try {
+        coroutineScope {
+          weak.map { item ->
+            async {
+              // Launched in display order; the semaphore
+              // hands permits out in that order, so the
+              // visible top of the page strengthens first
+              // and later pages queue behind earlier ones.
+              val candidate =
+                titleSemaphore.withPermit {
+                  fetchPageTitle(item)
+                }?.takeIf { !AdultTitles.isBlockedCandidate(it) }
+              val better =
+                AdultTitles.better(item.title, candidate)
+              if (better != item.title) {
+                synchronized(pendingLock) {
+                  pending.add(item.copy(title = better))
+                }
+              }
+            }
+          }.awaitAll()
+        }
+      } catch (_: CancellationException) {
+        // Background pass only; cached results stay usable.
+      } finally {
+        flusher.cancel()
+        flush()
+      }
     }
   }
 
@@ -515,8 +618,10 @@ class SexVideoApiClient(
     sources: Set<SexVideoSource> = emptySet(),
     // Staged loading: merged snapshot each time another
     // source lands (see awaitSourceLists). The final result
-    // is the same merge over every source, title-strengthened.
+    // is the same merge over every source; weak titles keep
+    // strengthening in the background afterwards.
     onPartial: ((SexVideoPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
   ): NetworkResult<SexVideoPage> {
     return try {
       val trimmedQuery = query.trim()
@@ -617,7 +722,9 @@ class SexVideoApiClient(
           trimmedQuery,
         )
       NetworkResult.Success(
-        mergedPage.copy(items = strengthenTitles(mergedPage.items)),
+        mergedPage.copy(
+          items = strengthenTitles(mergedPage.items, onTitlesUpdated),
+        ),
       )
     } catch (e: CancellationException) {
       throw e
@@ -767,6 +874,7 @@ class SexVideoApiClient(
   suspend fun fetchFeeds(
     // Staged loading: home rows as each source lands.
     onPartial: ((SexVideoFeeds) -> Unit)? = null,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeeds> {
     return try {
       // One parallel round: each source page is fetched exactly once
@@ -810,14 +918,16 @@ class SexVideoApiClient(
       if (feeds.trending.isEmpty() && feeds.newest.isEmpty()) {
         NetworkResult.Error(NetworkFailure.SourceUnavailable())
       } else {
-        // One bounded title-strengthening pass over every
-        // row together (deduped by page URL).
+        // One title-strengthening pass over every row
+        // together (deduped by page URL): free fixes now,
+        // every weak title fetched in the background.
         val combined =
           (feeds.trending + feeds.newest +
             feeds.fullVideo + feeds.brazzers)
             .distinctBy { it.pageUrl }
         val strengthened =
-          strengthenTitles(combined).associateBy { it.pageUrl }
+          strengthenTitles(combined, onTitlesUpdated)
+            .associateBy { it.pageUrl }
         fun row(items: List<SexVideoItem>): List<SexVideoItem> =
           items.map { strengthened[it.pageUrl] ?: it }
         NetworkResult.Success(
@@ -850,6 +960,7 @@ class SexVideoApiClient(
     page: Int,
     // Staged loading: merged snapshot per landed source.
     onPartial: ((SexVideoPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
   ): NetworkResult<SexVideoPage> {
     return try {
       val rawLists =
@@ -901,7 +1012,9 @@ class SexVideoApiClient(
         }
       val mergedPage = mergeFeedPage(rawLists, trending)
       NetworkResult.Success(
-        mergedPage.copy(items = strengthenTitles(mergedPage.items)),
+        mergedPage.copy(
+          items = strengthenTitles(mergedPage.items, onTitlesUpdated),
+        ),
       )
     } catch (e: CancellationException) {
       throw e
@@ -950,7 +1063,10 @@ class SexVideoApiClient(
    * is judged on the RAW latest page (a filtered-empty page never
    * ends the paging early — later pages can still hold full videos).
    */
-  suspend fun fetchFullVideoFeedPage(page: Int): NetworkResult<SexVideoPage> {
+  suspend fun fetchFullVideoFeedPage(
+    page: Int,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
+  ): NetworkResult<SexVideoPage> {
     return try {
       val raw = freePornVideosLatest(page)
       val items =
@@ -961,7 +1077,7 @@ class SexVideoApiClient(
           )
       NetworkResult.Success(
         SexVideoPage(
-          items = strengthenTitles(items),
+          items = strengthenTitles(items, onTitlesUpdated),
           hasMore = raw.isNotEmpty(),
         ),
       )
@@ -979,7 +1095,10 @@ class SexVideoApiClient(
    * sex-video sections: [SexVideoPage.hasMore] is judged on the RAW
    * networks page.
    */
-  suspend fun fetchBrazzersFeedPage(page: Int): NetworkResult<SexVideoPage> {
+  suspend fun fetchBrazzersFeedPage(
+    page: Int,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
+  ): NetworkResult<SexVideoPage> {
     return try {
       val raw = freePornVideosBrazzers(page)
       val items =
@@ -989,7 +1108,7 @@ class SexVideoApiClient(
         )
       NetworkResult.Success(
         SexVideoPage(
-          items = strengthenTitles(items),
+          items = strengthenTitles(items, onTitlesUpdated),
           hasMore = raw.isNotEmpty(),
         ),
       )
@@ -2710,9 +2829,15 @@ class SexVideoApiClient(
     // Staged loading: first snapshot deadline when the
     // primary source is slower than the rest.
     const val FIRST_SNAPSHOT_MS = 2_500L
-    // Title strengthening bounds (see strengthenTitles).
-    const val MAX_TITLE_FETCH = 6
+    // Title strengthening (see strengthenTitles): no
+    // per-page cap — every weak title is fetched — but at
+    // most this many details pages at once across all
+    // pages, so the proxy is never flooded. The session
+    // cache holds whole pages of results (negative too),
+    // so a re-shown page costs no new requests.
+    const val TITLE_FETCH_CONCURRENCY = 4
     const val TITLE_FETCH_TIMEOUT_MS = 6_000L
-    const val MAX_CACHED_TITLES = 300
+    const val TITLE_FLUSH_MS = 400L
+    const val MAX_CACHED_TITLES = 2000
   }
 }
