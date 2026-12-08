@@ -157,20 +157,29 @@ class AnimationApiClient(
   suspend fun fetchFeed(
     page: Int,
     forceRefresh: Boolean = false,
+    // Staged loading: merged snapshot per landed source.
+    onPartial: ((AnimationPage) -> Unit)? = null,
   ): NetworkResult<AnimationPage> =
     fetchPage(
       query = "",
       selected = emptyList(),
       page = page,
       forceRefresh = forceRefresh,
+      onPartial = onPartial,
     )
 
   suspend fun search(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    onPartial: ((AnimationPage) -> Unit)? = null,
   ): NetworkResult<AnimationPage> =
-    fetchPage(query = query.trim(), selected = selected, page = page)
+    fetchPage(
+      query = query.trim(),
+      selected = selected,
+      page = page,
+      onPartial = onPartial,
+    )
 
   fun popularVocabulary(): List<AnimationVocabularyOption> =
     vocabularyClient.popularOptions()
@@ -257,6 +266,7 @@ class AnimationApiClient(
     page: Int,
     forceRefresh: Boolean = false,
     prefetchNext: Boolean = true,
+    onPartial: ((AnimationPage) -> Unit)? = null,
   ): NetworkResult<AnimationPage> {
     return try {
       val safePage = page.coerceAtLeast(1)
@@ -272,22 +282,55 @@ class AnimationApiClient(
         }
       }
       val startedAtMs = System.currentTimeMillis()
+      // Staged loading: each source is blacklist/filter
+      // verified as soon as IT lands (the shared semaphore
+      // inside verifyCandidates still bounds detail fetches),
+      // so a merged snapshot of the landed sources can show
+      // immediately — nothing unverified ever reaches a
+      // snapshot. The final page is the same merge over all
+      // nine sources.
+      suspend fun verifiedSource(
+        block: suspend () -> SourcePage,
+      ): SourcePage {
+        val sourcePage = capped(block)
+        if (sourcePage.failed) return sourcePage
+        return try {
+          sourcePage.copy(
+            items =
+              verifyCandidates(
+                items = sourcePage.items,
+                required =
+                  cleanSelected.filter {
+                    it.key !in sourcePage.servedOptionKeys
+                  },
+                requireAnimationProof = !sourcePage.animationProven,
+              ),
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          // One source's proof failure drops that source,
+          // never the whole page/snapshot.
+          sourcePage.copy(items = emptyList(), failed = true)
+        }
+      }
       val pages =
         coroutineScope {
           val deferreds =
             listOf(
-              async { capped { rule34VideoPage(query, cleanSelected, safePage) } },
-              async { capped { porn3dxPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { rule34VideoPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { porn3dxPage(query, cleanSelected, safePage) } },
               // rulevid is out of the feed/search merge until it is
               // proved again; old registered items still open below.
-              async { capped { rule34TubePage(query, cleanSelected, safePage) } },
-              async { capped { xVideosPage(query, cleanSelected, safePage) } },
-              async { capped { xHamsterPage(query, cleanSelected, safePage) } },
-              async { capped { epornerPage(query, cleanSelected, safePage) } },
-              async { capped { hentaigasmPage(query, cleanSelected, safePage) } },
-              async { capped { watchHentaiPage(query, cleanSelected, safePage) } },
-              async { capped { hentaiMamaPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { rule34TubePage(query, cleanSelected, safePage) } },
+              async { verifiedSource { xVideosPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { xHamsterPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { epornerPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { hentaigasmPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { watchHentaiPage(query, cleanSelected, safePage) } },
+              async { verifiedSource { hentaiMamaPage(query, cleanSelected, safePage) } },
             )
+          var emittedDone = 0
           // 1.0.88: do not let one hung source hold the whole
           // page hostage. Once the soft deadline passes with
           // enough sources and items in hand, stragglers are cut
@@ -299,7 +342,58 @@ class AnimationApiClient(
             val ready = deferreds.filter { it.isCompleted }
             if (ready.size == deferreds.size) break
             val elapsedMs = System.currentTimeMillis() - startedAtMs
-            if (elapsedMs >= SOURCE_TIMEOUT_MS) break
+            // Fetch itself is capped at SOURCE_TIMEOUT_MS;
+            // verification gets a grace window after it, like
+            // when proof ran after the fan-out.
+            if (elapsedMs >= SOURCE_TIMEOUT_MS + 10_000L) break
+            if (onPartial != null && ready.size > emittedDone) {
+              val primaryReady =
+                deferreds.firstOrNull()?.let {
+                  it.isCompleted &&
+                    !it.isCancelled &&
+                    it.await().items.isNotEmpty()
+                } == true
+              val readyItems =
+                ready.sumOf {
+                  if (it.isCancelled) 0 else it.await().items.size
+                }
+              val firstDue =
+                emittedDone == 0 &&
+                  readyItems > 0 &&
+                  (primaryReady ||
+                    ready.size >= 3 ||
+                    elapsedMs >= FIRST_SNAPSHOT_MS)
+              if (firstDue || emittedDone > 0) {
+                emittedDone = ready.size
+                val snapshotLists =
+                  deferreds.map { deferred ->
+                    if (
+                      deferred.isCompleted && !deferred.isCancelled
+                    ) {
+                      deferred.await().items
+                    } else {
+                      emptyList()
+                    }
+                  }
+                val snapshotMerged =
+                  mergePages(
+                    lists = snapshotLists,
+                    query = query,
+                    aiSelected =
+                      cleanSelected.any { it.key == "ai-generated" },
+                  )
+                if (snapshotMerged.isNotEmpty()) {
+                  onPartial(
+                    AnimationPage(
+                      items =
+                        cheapTitles(snapshotMerged)
+                          .take(MAX_MERGED_PAGE_ITEMS),
+                      hasMore = true,
+                    ),
+                  )
+                }
+              }
+            }
             if (elapsedMs >= SOFT_DEADLINE_MS &&
               ready.size >= MIN_SOURCES_SOFT_DEADLINE
             ) {
@@ -321,34 +415,16 @@ class AnimationApiClient(
       if (pages.all { it.failed }) {
         return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
-      // 1.0.88: proof for the nine sources runs in parallel now
-      // (it was serial, source after source); the shared
-      // semaphore inside verifyCandidates bounds how many detail
-      // fetches hit the proxy at once.
-      val verifiedLists =
-        coroutineScope {
-          pages.map { sourcePage ->
-            async {
-              verifyCandidates(
-                items = sourcePage.items,
-                required =
-                  cleanSelected.filter {
-                    it.key !in sourcePage.servedOptionKeys
-                  },
-                requireAnimationProof = !sourcePage.animationProven,
-              )
-            }
-          }.awaitAll()
-        }
       val merged =
         mergePages(
-          lists = verifiedLists,
+          lists = pages.map { it.items },
           query = query,
           aiSelected = cleanSelected.any { it.key == "ai-generated" },
         )
       val resultPage =
         AnimationPage(
-          items = merged.take(MAX_MERGED_PAGE_ITEMS),
+          items =
+            strengthenTitles(merged).take(MAX_MERGED_PAGE_ITEMS),
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
         )
       storePage(cacheKey, resultPage)
@@ -361,6 +437,100 @@ class AnimationApiClient(
     } catch (e: Exception) {
       NetworkResult.Error(NetworkFailure.Unknown(e))
     }
+  }
+
+
+  // Title strengthening (see AdultTitles): free fixes from a
+  // fuller same-page duplicate or the URL slug first; only
+  // the still-weak remainder costs a details fetch — bounded
+  // per page, semaphore-limited, timed out, cached for the
+  // session. A slug that itself carries a blocked term drops
+  // the item: the slug is the real title the card hid.
+  private val titleCacheLock = Any()
+  private val titleCache = LinkedHashMap<String, String>()
+
+  private fun cheapTitles(
+    items: List<AnimationItem>,
+  ): List<AnimationItem> {
+    val candidates = items.map { it.title }
+    return items.mapNotNull { item ->
+      if (!AdultTitles.isWeak(item.title)) return@mapNotNull item
+      val slug = AdultTitles.slugTitle(item.pageUrl)
+      if (AdultTitles.isBlockedCandidate(slug)) {
+        return@mapNotNull null
+      }
+      val candidate =
+        listOfNotNull(
+          AdultTitles.prefixBorrow(item.title, candidates),
+          slug,
+        ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
+      val better = AdultTitles.better(item.title, candidate)
+      if (better != item.title) item.copy(title = better) else item
+    }
+  }
+
+  private suspend fun strengthenTitles(
+    items: List<AnimationItem>,
+  ): List<AnimationItem> {
+    val cheap = cheapTitles(items)
+    val weak =
+      cheap.filter { AdultTitles.isWeak(it.title) }
+        .distinctBy { it.pageUrl }
+        .take(MAX_TITLE_FETCH)
+    if (weak.isEmpty()) return cheap
+    val fetched =
+      coroutineScope {
+        weak.map { item ->
+          async { item.pageUrl to fetchDetailsTitle(item) }
+        }.awaitAll()
+      }.toMap()
+    return cheap.map { item ->
+      val candidate =
+        fetched[item.pageUrl]
+          ?.takeIf { !AdultTitles.isBlockedCandidate(it) }
+      val better = AdultTitles.better(item.title, candidate)
+      if (better != item.title) item.copy(title = better) else item
+    }
+  }
+
+  /**
+   * Details-page title through the existing fetchDetails —
+   * its blacklist checks on title + detail tags stay in
+   * force, so a blocked item never gains a shown title here.
+   */
+  private suspend fun fetchDetailsTitle(
+    item: AnimationItem,
+  ): String? {
+    synchronized(titleCacheLock) {
+      titleCache[item.pageUrl]?.let {
+        return it.takeIf { title -> title.isNotBlank() }
+      }
+    }
+    val title =
+      try {
+        verifySemaphore.withPermit {
+          withTimeoutOrNull(TITLE_FETCH_TIMEOUT_MS) {
+            when (val result = fetchDetails(item)) {
+              is NetworkResult.Success ->
+                AdultTitles.cleanPageTitle(result.data.item.title)
+                  ?: result.data.item.title.trim()
+                    .takeIf { !AdultTitles.isWeak(it) }
+              is NetworkResult.Error -> null
+            }
+          }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
+    synchronized(titleCacheLock) {
+      titleCache[item.pageUrl] = title.orEmpty()
+      while (titleCache.size > MAX_CACHED_TITLES) {
+        titleCache.remove(titleCache.keys.first())
+      }
+    }
+    return title
   }
 
   private suspend fun capped(block: suspend () -> SourcePage): SourcePage {
@@ -2292,6 +2462,11 @@ class AnimationApiClient(
     const val MIN_SOURCES_SOFT_DEADLINE = 6
     const val MIN_ITEMS_SOFT_DEADLINE = 40
     const val DEADLINE_POLL_MS = 100L
+    // Staged loading + title strengthening bounds.
+    const val FIRST_SNAPSHOT_MS = 2_500L
+    const val MAX_TITLE_FETCH = 6
+    const val TITLE_FETCH_TIMEOUT_MS = 6_000L
+    const val MAX_CACHED_TITLES = 300
     const val MIN_HTML_BYTES = 2_000
     const val MAX_ADULT_HEIGHT = 720
   }
