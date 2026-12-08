@@ -502,6 +502,12 @@ class HomeViewModel(
           forceRefresh = forceRefresh,
           onPartial = { partial ->
             _uiState.update { s ->
+              val sexReady =
+                partial.sexVideoTrending.isNotEmpty() ||
+                  partial.sexVideoNewest.isNotEmpty() ||
+                  partial.sexVideoFullVideo.isNotEmpty() ||
+                  partial.sexVideoBrazzers.isNotEmpty() ||
+                  partial.sexVideoFailed
               s.copy(
                 adultsTrending =
                   if (partial.trending.isNotEmpty() ||
@@ -520,36 +526,28 @@ class HomeViewModel(
                     s.adultsNewest
                   },
                 sexVideoTrending =
-                  if (partial.sexVideoTrending.isNotEmpty() ||
-                    partial.sexVideoFailed
-                  ) {
+                  if (sexReady) {
                     partial.sexVideoTrending
                       .distinctBy { anime -> anime.id }
                   } else {
                     s.sexVideoTrending
                   },
                 sexVideoNewest =
-                  if (partial.sexVideoNewest.isNotEmpty() ||
-                    partial.sexVideoFailed
-                  ) {
+                  if (sexReady) {
                     partial.sexVideoNewest
                       .distinctBy { anime -> anime.id }
                   } else {
                     s.sexVideoNewest
                   },
                 sexVideoFullVideo =
-                  if (partial.sexVideoFullVideo.isNotEmpty() ||
-                    partial.sexVideoFailed
-                  ) {
+                  if (sexReady) {
                     partial.sexVideoFullVideo
                       .distinctBy { anime -> anime.id }
                   } else {
                     s.sexVideoFullVideo
                   },
                 sexVideoBrazzers =
-                  if (partial.sexVideoBrazzers.isNotEmpty() ||
-                    partial.sexVideoFailed
-                  ) {
+                  if (sexReady) {
                     partial.sexVideoBrazzers
                       .distinctBy { anime -> anime.id }
                   } else {
@@ -564,9 +562,7 @@ class HomeViewModel(
                     s.adultsHanimeFailed
                   },
                 adultsSexVideoFailed =
-                  if (partial.sexVideoTrending.isNotEmpty() ||
-                    partial.sexVideoFailed
-                  ) {
+                  if (sexReady) {
                     partial.sexVideoFailed
                   } else {
                     s.adultsSexVideoFailed
