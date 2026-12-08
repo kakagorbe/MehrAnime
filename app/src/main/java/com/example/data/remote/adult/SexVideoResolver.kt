@@ -38,7 +38,7 @@ import org.json.JSONObject
  * in the clients) — so a card almost never shows no title.
  * Candidates still pass the shared blacklist before use.
  */
-internal object AdultTitles {
+object AdultTitles {
   private val genericTitles =
     setOf(
       "video", "videos", "untitled", "no title", "بدون عنوان",
@@ -300,6 +300,10 @@ class SexVideoResolver(
   // feeds cache (forceRefresh).
   private val pageCacheLock = Any()
   private val pageCache = LinkedHashMap<String, Pair<Long, Any>>()
+  // Title patches register from the client's background
+  // scope while pages register from caller scopes; the
+  // registry map itself is not thread-safe.
+  private val registryLock = Any()
   private val prefetchScope =
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val prefetching = HashSet<String>()
@@ -357,7 +361,12 @@ class SexVideoResolver(
   /** True when at least one sex-video source answers. */
   suspend fun probeReachability(): Boolean {
     return try {
-      when (val result = apiClient.fetchFeeds()) {
+      when (
+        val result =
+          apiClient.fetchFeeds(
+            onTitlesUpdated = titleUpdateSink(null),
+          )
+      ) {
         is NetworkResult.Success -> true
         is NetworkResult.Error -> false
       }
@@ -372,10 +381,16 @@ class SexVideoResolver(
     forceRefresh: Boolean = false,
     // Staged loading: home rows as each source lands.
     onPartial: ((SexVideoHomeFeeds) -> Unit)? = null,
+    // Background title strengthening: batches of cards
+    // whose weak title improved after the page returned.
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoHomeFeeds> {
     if (!forceRefresh) {
-      cachedPage<SexVideoHomeFeeds>(FEEDS_CACHE_KEY)?.let {
-        return NetworkResult.Success(it, fromCache = true)
+      cachedPage<SexVideoHomeFeeds>(FEEDS_CACHE_KEY)?.let { cached ->
+        return NetworkResult.Success(
+          refreshCachedFeeds(cached, onTitlesUpdated),
+          fromCache = true,
+        )
       }
     }
     return try {
@@ -390,6 +405,7 @@ class SexVideoResolver(
                   onPartial(registerFeeds(partial, saveDisk = false))
                 }
               },
+            onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -422,6 +438,7 @@ class SexVideoResolver(
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
     searchPage(
       query,
@@ -430,6 +447,7 @@ class SexVideoResolver(
       page = 1,
       sources = sources,
       onPartial = onPartial,
+      onTitlesUpdated = onTitlesUpdated,
     )
 
   /**
@@ -444,6 +462,7 @@ class SexVideoResolver(
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
     searchPageInternal(
       query,
@@ -453,6 +472,7 @@ class SexVideoResolver(
       sources,
       true,
       onPartial,
+      onTitlesUpdated,
     )
 
   private suspend fun searchPageInternal(
@@ -463,6 +483,7 @@ class SexVideoResolver(
     sources: Set<SexVideoSource>,
     prefetchNext: Boolean,
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     val cacheKey =
       "search|" + query.trim().lowercase() + "|" +
@@ -477,7 +498,12 @@ class SexVideoResolver(
           )
         }
       }
-      return NetworkResult.Success(cached, fromCache = true)
+      return NetworkResult.Success(
+        cached.copy(
+          results = refreshCachedTitles(cached.results, onTitlesUpdated),
+        ),
+        fromCache = true,
+      )
     }
     return try {
       when (
@@ -504,6 +530,7 @@ class SexVideoResolver(
                   )
                 }
               },
+            onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -545,14 +572,16 @@ class SexVideoResolver(
     trending: Boolean,
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> =
-    fetchFeedPageInternal(trending, page, true, onPartial)
+    fetchFeedPageInternal(trending, page, true, onPartial, onTitlesUpdated)
 
   private suspend fun fetchFeedPageInternal(
     trending: Boolean,
     page: Int,
     prefetchNext: Boolean,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "feed|" + trending + "|" + page
     cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
@@ -561,7 +590,12 @@ class SexVideoResolver(
           fetchFeedPageInternal(trending, page + 1, false)
         }
       }
-      return NetworkResult.Success(cached, fromCache = true)
+      return NetworkResult.Success(
+        cached.copy(
+          items = refreshCachedTitles(cached.items, onTitlesUpdated),
+        ),
+        fromCache = true,
+      )
     }
     return try {
       when (
@@ -585,6 +619,7 @@ class SexVideoResolver(
                   )
                 }
               },
+            onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -619,12 +654,16 @@ class SexVideoResolver(
    * raw latest page, so a filtered-empty page never ends the paging
    * early).
    */
-  suspend fun fetchFullVideoFeedPage(page: Int): NetworkResult<SexVideoFeedPage> =
-    fetchFullVideoFeedPageInternal(page, prefetchNext = true)
+  suspend fun fetchFullVideoFeedPage(
+    page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+  ): NetworkResult<SexVideoFeedPage> =
+    fetchFullVideoFeedPageInternal(page, true, onTitlesUpdated)
 
   private suspend fun fetchFullVideoFeedPageInternal(
     page: Int,
     prefetchNext: Boolean,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "full|" + page
     cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
@@ -633,10 +672,21 @@ class SexVideoResolver(
           fetchFullVideoFeedPageInternal(page + 1, false)
         }
       }
-      return NetworkResult.Success(cached, fromCache = true)
+      return NetworkResult.Success(
+        cached.copy(
+          items = refreshCachedTitles(cached.items, onTitlesUpdated),
+        ),
+        fromCache = true,
+      )
     }
     return try {
-      when (val result = apiClient.fetchFullVideoFeedPage(page = page)) {
+      when (
+        val result =
+          apiClient.fetchFullVideoFeedPage(
+            page = page,
+            onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
+          )
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = registerAll(result.data.items)
@@ -666,12 +716,16 @@ class SexVideoResolver(
    * section page — FreePornVideos ONLY, its /networks/brazzers-com/
    * feed. Pages endlessly like the other sex-video sections.
    */
-  suspend fun fetchBrazzersFeedPage(page: Int): NetworkResult<SexVideoFeedPage> =
-    fetchBrazzersFeedPageInternal(page, prefetchNext = true)
+  suspend fun fetchBrazzersFeedPage(
+    page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+  ): NetworkResult<SexVideoFeedPage> =
+    fetchBrazzersFeedPageInternal(page, true, onTitlesUpdated)
 
   private suspend fun fetchBrazzersFeedPageInternal(
     page: Int,
     prefetchNext: Boolean,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "brazzers|" + page
     cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
@@ -680,10 +734,21 @@ class SexVideoResolver(
           fetchBrazzersFeedPageInternal(page + 1, false)
         }
       }
-      return NetworkResult.Success(cached, fromCache = true)
+      return NetworkResult.Success(
+        cached.copy(
+          items = refreshCachedTitles(cached.items, onTitlesUpdated),
+        ),
+        fromCache = true,
+      )
     }
     return try {
-      when (val result = apiClient.fetchBrazzersFeedPage(page = page)) {
+      when (
+        val result =
+          apiClient.fetchBrazzersFeedPage(
+            page = page,
+            onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
+          )
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = registerAll(result.data.items)
@@ -1030,6 +1095,95 @@ class SexVideoResolver(
   // Registry: domain ids, memory + disk
   // ------------------------------------------------------------------
 
+  /**
+   * Sink for the client's background title batches: the
+   * strengthened cards register first (registry + last-seen
+   * hold the strong title from then on, details included),
+   * then the caller's patch callback runs. Disk is not
+   * rewritten per batch; the next final page write carries
+   * the strong titles with it.
+   */
+  private fun titleUpdateSink(
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ): (List<SexVideoItem>) -> Unit =
+    { updated ->
+      val animes =
+        registerAll(updated, saveDisk = false)
+          .map { it.toAnime() }
+          .also { rememberAnime(it) }
+      if (animes.isNotEmpty()) onTitlesUpdated?.invoke(animes)
+    }
+
+  /** Registry-strong titles over a cached page's stale copies. */
+  private fun refreshedTitles(animes: List<Anime>): List<Anime> {
+    if (animes.none { AdultTitles.isWeak(it.displayTitle) }) {
+      return animes
+    }
+    val cards = registryCardsFor(animes.map { it.id })
+    return animes.map { old ->
+      val title =
+        cards[old.id]?.displayTitle?.takeIf { it.isNotBlank() }
+      if (title == null || title == old.displayTitle) {
+        old
+      } else {
+        old.copy(displayTitle = title, romajiTitle = title)
+      }
+    }
+  }
+
+  /**
+   * A cached page returns at once with registry titles;
+   * every card still weak after that joins the background
+   * strengthening pass for THIS caller (the original pass
+   * may still be running, or may have patched a screen the
+   * user already left). Session-cached results cost no
+   * new request.
+   */
+  private fun refreshCachedTitles(
+    animes: List<Anime>,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ): List<Anime> {
+    val refreshed = refreshedTitles(animes)
+    strengthenWeakInBackground(refreshed, onTitlesUpdated)
+    return refreshed
+  }
+
+  private fun refreshCachedFeeds(
+    feeds: SexVideoHomeFeeds,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ): SexVideoHomeFeeds {
+    val refreshed =
+      SexVideoHomeFeeds(
+        trending = refreshedTitles(feeds.trending),
+        newest = refreshedTitles(feeds.newest),
+        fullVideo = refreshedTitles(feeds.fullVideo),
+        brazzers = refreshedTitles(feeds.brazzers),
+      )
+    strengthenWeakInBackground(
+      refreshed.trending + refreshed.newest +
+        refreshed.fullVideo + refreshed.brazzers,
+      onTitlesUpdated,
+    )
+    return refreshed
+  }
+
+  private fun strengthenWeakInBackground(
+    animes: List<Anime>,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ) {
+    val weakItems =
+      animes
+        .filter { AdultTitles.isWeak(it.displayTitle) }
+        .distinctBy { it.id }
+        .mapNotNull { lookup(it.id) }
+    if (weakItems.isNotEmpty()) {
+      apiClient.strengthenTitlesInBackground(
+        weakItems,
+        titleUpdateSink(onTitlesUpdated),
+      )
+    }
+  }
+
   /** Register all four home rows (staged snapshots skip disk). */
   private fun registerFeeds(
     feeds: SexVideoFeeds,
@@ -1062,6 +1216,14 @@ class SexVideoResolver(
   private fun registerAll(
     items: List<SexVideoItem>,
     saveDisk: Boolean = true,
+  ): List<RegisteredVideo> =
+    synchronized(registryLock) {
+      registerAllLocked(items, saveDisk)
+    }
+
+  private fun registerAllLocked(
+    items: List<SexVideoItem>,
+    saveDisk: Boolean,
   ): List<RegisteredVideo> {
     val out = ArrayList<RegisteredVideo>(items.size)
     for (item in items) {
@@ -1133,11 +1295,12 @@ class SexVideoResolver(
     return RegisteredVideo(item = effective, domainId = domainId)
   }
 
-  private fun lookup(domainId: Int): SexVideoItem? {
-    registry[domainId]?.let { return it }
-    loadRegistryFromDisk()
-    return registry[domainId]
-  }
+  private fun lookup(domainId: Int): SexVideoItem? =
+    synchronized(registryLock) {
+      registry[domainId]?.let { return@synchronized it }
+      loadRegistryFromDisk()
+      registry[domainId]
+    }
 
   /**
    * Rebuilds a video item from the Anime itself: the episode carries
