@@ -1041,6 +1041,7 @@ class AnimeRepositoryImpl(
   override suspend fun getAdultFeeds(
     forceRefresh: Boolean,
     onPartial: ((AdultHomeFeeds) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<AdultHomeFeeds> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1089,6 +1090,7 @@ class AnimeRepositoryImpl(
                 sexVideoResult = NetworkResult.Success(partial)
               }
             },
+            onTitlesUpdated = onTitlesUpdated,
           ).also { result ->
             emitPartial { sexVideoResult = result }
           }
@@ -1109,6 +1111,7 @@ class AnimeRepositoryImpl(
                   )
               }
             },
+            onTitlesUpdated = onTitlesUpdated,
           ).also { result ->
             emitPartial { animationResult = result }
           }
@@ -1186,6 +1189,7 @@ class AnimeRepositoryImpl(
     countries: Set<String>,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
     onPartial: ((List<Anime>) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1202,6 +1206,7 @@ class AnimeRepositoryImpl(
         } else {
           { partial -> onPartial(partial.results) }
         },
+      onTitlesUpdated = onTitlesUpdated,
     )
   }
 
@@ -1212,6 +1217,7 @@ class AnimeRepositoryImpl(
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
     onPartial: ((List<Anime>) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1229,6 +1235,7 @@ class AnimeRepositoryImpl(
         } else {
           { partial -> onPartial(partial.results) }
         },
+      onTitlesUpdated = onTitlesUpdated,
     )
   }
 
@@ -1236,6 +1243,7 @@ class AnimeRepositoryImpl(
     trending: Boolean,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1250,32 +1258,42 @@ class AnimeRepositoryImpl(
         } else {
           { partial -> onPartial(partial.items) }
         },
+      onTitlesUpdated = onTitlesUpdated,
     )
   }
 
   override suspend fun getSexVideoFullVideoFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.fetchFullVideoFeedPage(page = page)
+    return resolver.fetchFullVideoFeedPage(
+      page = page,
+      onTitlesUpdated = onTitlesUpdated,
+    )
   }
 
   override suspend fun getSexVideoBrazzersFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.fetchBrazzersFeedPage(page = page)
+    return resolver.fetchBrazzersFeedPage(
+      page = page,
+      onTitlesUpdated = onTitlesUpdated,
+    )
   }
 
   override suspend fun getAnimationFeedPage(
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1284,6 +1302,7 @@ class AnimeRepositoryImpl(
     return resolver.fetchAnimationFeedPage(
       page = page,
       onPartial = onPartial,
+      onTitlesUpdated = onTitlesUpdated,
     )
   }
 
@@ -1292,6 +1311,7 @@ class AnimeRepositoryImpl(
     selected: List<AnimationVocabularyOption>,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1302,6 +1322,7 @@ class AnimeRepositoryImpl(
       selected = selected,
       page = page,
       onPartial = onPartial,
+      onTitlesUpdated = onTitlesUpdated,
     )
   }
 
