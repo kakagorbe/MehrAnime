@@ -120,6 +120,8 @@ interface AnimeRepository {
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
+    // Staged loading: merged snapshot as each source lands.
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -135,6 +137,7 @@ interface AnimeRepository {
     countries: Set<String>,
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -146,6 +149,7 @@ interface AnimeRepository {
   suspend fun getSexVideoFeedPage(
     trending: Boolean,
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -173,6 +177,7 @@ interface AnimeRepository {
    */
   suspend fun getAnimationFeedPage(
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -184,6 +189,7 @@ interface AnimeRepository {
     query: String,
     selected: List<com.example.data.remote.adult.AnimationVocabularyOption>,
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /** Fixed popular Animation chips; no network. */
