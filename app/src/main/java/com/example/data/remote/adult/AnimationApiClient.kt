@@ -28,6 +28,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -159,6 +160,7 @@ class AnimationApiClient(
     forceRefresh: Boolean = false,
     // Staged loading: merged snapshot per landed source.
     onPartial: ((AnimationPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<AnimationItem>) -> Unit)? = null,
   ): NetworkResult<AnimationPage> =
     fetchPage(
       query = "",
@@ -166,6 +168,7 @@ class AnimationApiClient(
       page = page,
       forceRefresh = forceRefresh,
       onPartial = onPartial,
+      onTitlesUpdated = onTitlesUpdated,
     )
 
   suspend fun search(
@@ -173,12 +176,14 @@ class AnimationApiClient(
     selected: List<AnimationVocabularyOption>,
     page: Int,
     onPartial: ((AnimationPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<AnimationItem>) -> Unit)? = null,
   ): NetworkResult<AnimationPage> =
     fetchPage(
       query = query.trim(),
       selected = selected,
       page = page,
       onPartial = onPartial,
+      onTitlesUpdated = onTitlesUpdated,
     )
 
   fun popularVocabulary(): List<AnimationVocabularyOption> =
@@ -267,6 +272,7 @@ class AnimationApiClient(
     forceRefresh: Boolean = false,
     prefetchNext: Boolean = true,
     onPartial: ((AnimationPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<AnimationItem>) -> Unit)? = null,
   ): NetworkResult<AnimationPage> {
     return try {
       val safePage = page.coerceAtLeast(1)
@@ -278,7 +284,15 @@ class AnimationApiClient(
           if (prefetchNext) {
             prefetchNextPage(query, cleanSelected, safePage, cached.hasMore)
           }
-          return NetworkResult.Success(cached)
+          // The cached page may predate its background title
+          // pass: free fixes (session title cache included)
+          // apply now, every still-weak title keeps
+          // strengthening behind the shown cards.
+          val shown = cheapTitles(cached.items)
+          launchTitleFetches(shown, onTitlesUpdated)
+          val refreshed = cached.copy(items = shown)
+          if (shown != cached.items) storePage(cacheKey, refreshed)
+          return NetworkResult.Success(refreshed)
         }
       }
       val startedAtMs = System.currentTimeMillis()
@@ -421,10 +435,16 @@ class AnimationApiClient(
           query = query,
           aiSelected = cleanSelected.any { it.key == "ai-generated" },
         )
+      // Free title fixes over the whole merge first (a
+      // blocked slug still drops its card and the page
+      // backfills), cap to the shown page, then EVERY weak
+      // title left on it strengthens in the background.
+      val shown =
+        cheapTitles(merged).take(MAX_MERGED_PAGE_ITEMS)
+      launchTitleFetches(shown, onTitlesUpdated)
       val resultPage =
         AnimationPage(
-          items =
-            strengthenTitles(merged).take(MAX_MERGED_PAGE_ITEMS),
+          items = shown,
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
         )
       storePage(cacheKey, resultPage)
@@ -441,13 +461,28 @@ class AnimationApiClient(
 
 
   // Title strengthening (see AdultTitles): free fixes from a
-  // fuller same-page duplicate or the URL slug first; only
-  // the still-weak remainder costs a details fetch — bounded
-  // per page, semaphore-limited, timed out, cached for the
-  // session. A slug that itself carries a blocked term drops
-  // the item: the slug is the real title the card hid.
+  // fuller same-page duplicate or the URL slug first; then
+  // EVERY still-weak title on the shown page — no per-page
+  // cap — gets a details fetch in the background: display
+  // order first (visible cards first), a shared semaphore
+  // bounds the proxy traffic, each fetch is timed out, and
+  // results (negative too) are cached for the session. The
+  // page returns at once; strengthened cards stream back
+  // through onTitlesUpdated in small batches, so loading
+  // and scrolling never wait on titles. A slug that itself
+  // carries a blocked term drops the item: the slug is the
+  // real title the card hid. Every candidate still passes
+  // the shared blacklist before use.
   private val titleCacheLock = Any()
   private val titleCache = LinkedHashMap<String, String>()
+  private val titleScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val titleSemaphore = Semaphore(TITLE_FETCH_CONCURRENCY)
+
+  private fun cachedTitle(pageUrl: String): String? =
+    synchronized(titleCacheLock) {
+      titleCache[pageUrl]?.takeIf { it.isNotBlank() }
+    }
 
   private fun cheapTitles(
     items: List<AnimationItem>,
@@ -461,6 +496,7 @@ class AnimationApiClient(
       }
       val candidate =
         listOfNotNull(
+          cachedTitle(item.pageUrl),
           AdultTitles.prefixBorrow(item.title, candidates),
           slug,
         ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
@@ -469,27 +505,77 @@ class AnimationApiClient(
     }
   }
 
-  private suspend fun strengthenTitles(
-    items: List<AnimationItem>,
-  ): List<AnimationItem> {
-    val cheap = cheapTitles(items)
+  /**
+   * Background pass over [cheap] (free fixes already
+   * applied): every still-weak title is fetched, display
+   * order first, and improved cards stream back through
+   * [onTitlesUpdated] in batches. Already-cached results,
+   * positive or negative, never cost another request.
+   */
+  private fun launchTitleFetches(
+    cheap: List<AnimationItem>,
+    onTitlesUpdated: ((List<AnimationItem>) -> Unit)?,
+  ) {
     val weak =
       cheap.filter { AdultTitles.isWeak(it.title) }
         .distinctBy { it.pageUrl }
-        .take(MAX_TITLE_FETCH)
-    if (weak.isEmpty()) return cheap
-    val fetched =
-      coroutineScope {
-        weak.map { item ->
-          async { item.pageUrl to fetchDetailsTitle(item) }
-        }.awaitAll()
-      }.toMap()
-    return cheap.map { item ->
-      val candidate =
-        fetched[item.pageUrl]
-          ?.takeIf { !AdultTitles.isBlockedCandidate(it) }
-      val better = AdultTitles.better(item.title, candidate)
-      if (better != item.title) item.copy(title = better) else item
+        .filter { item ->
+          synchronized(titleCacheLock) {
+            item.pageUrl !in titleCache
+          }
+        }
+    if (weak.isEmpty()) return
+    titleScope.launch {
+      val pending = ArrayList<AnimationItem>()
+      val pendingLock = Any()
+      fun flush() {
+        val batch =
+          synchronized(pendingLock) {
+            val copy = pending.toList()
+            pending.clear()
+            copy
+          }
+        if (batch.isNotEmpty()) {
+          runCatching { onTitlesUpdated?.invoke(batch) }
+        }
+      }
+      // Batch the card patches: one UI update per flush
+      // window instead of one per fetched title.
+      val flusher =
+        launch {
+          while (isActive) {
+            delay(TITLE_FLUSH_MS)
+            flush()
+          }
+        }
+      try {
+        coroutineScope {
+          weak.map { item ->
+            async {
+              // Launched in display order; the semaphore
+              // hands permits out in that order, so the
+              // visible top of the page strengthens first
+              // and later pages queue behind earlier ones.
+              val candidate =
+                titleSemaphore.withPermit {
+                  fetchDetailsTitle(item)
+                }?.takeIf { !AdultTitles.isBlockedCandidate(it) }
+              val better =
+                AdultTitles.better(item.title, candidate)
+              if (better != item.title) {
+                synchronized(pendingLock) {
+                  pending.add(item.copy(title = better))
+                }
+              }
+            }
+          }.awaitAll()
+        }
+      } catch (_: CancellationException) {
+        // Background pass only; cached results stay usable.
+      } finally {
+        flusher.cancel()
+        flush()
+      }
     }
   }
 
@@ -2462,11 +2548,17 @@ class AnimationApiClient(
     const val MIN_SOURCES_SOFT_DEADLINE = 6
     const val MIN_ITEMS_SOFT_DEADLINE = 40
     const val DEADLINE_POLL_MS = 100L
-    // Staged loading + title strengthening bounds.
+    // Staged loading + title strengthening: no per-page
+    // cap — every weak title is fetched — but at most this
+    // many details pages at once across all pages, so the
+    // proxy is never flooded. The session cache holds whole
+    // pages of results (negative too), so a re-shown page
+    // costs no new requests.
     const val FIRST_SNAPSHOT_MS = 2_500L
-    const val MAX_TITLE_FETCH = 6
+    const val TITLE_FETCH_CONCURRENCY = 4
     const val TITLE_FETCH_TIMEOUT_MS = 6_000L
-    const val MAX_CACHED_TITLES = 300
+    const val TITLE_FLUSH_MS = 400L
+    const val MAX_CACHED_TITLES = 2000
     const val MIN_HTML_BYTES = 2_000
     const val MAX_ADULT_HEIGHT = 720
   }
