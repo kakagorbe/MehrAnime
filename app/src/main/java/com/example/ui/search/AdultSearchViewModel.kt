@@ -562,6 +562,72 @@ class AdultSearchViewModel(
   }
 
   /**
+   * Background title strengthening patch for one search
+   * generation: shown cards whose weak title improved are
+   * patched in place by id — same list, same order, same
+   * visible window, loading flags untouched. A patch from
+   * a superseded search is dropped (the registry still
+   * holds the strong title). Tab snapshots patch too, so
+   * switching tabs cannot resurrect the stale copy.
+   */
+  private fun titlePatch(
+    generation: Int,
+  ): (List<Anime>) -> Unit =
+    { updated ->
+      if (updated.isNotEmpty()) {
+        val cards = updated.associateBy { it.id }
+        viewModelScope.launch {
+          if (generation == searchGeneration) {
+            allResults = allResults.patchRegistryCards(cards)
+            for ((tab, snapshot) in tabSnapshots.toList()) {
+              tabSnapshots[tab] =
+                snapshot.copy(
+                  visibleResults =
+                    snapshot.visibleResults.patchRegistryCards(cards),
+                  allResults =
+                    snapshot.allResults.patchRegistryCards(cards),
+                )
+            }
+            _uiState.update { s ->
+              if (s.results.isEmpty()) {
+                s
+              } else {
+                s.copy(
+                  results =
+                    allResults.take(
+                      maxOf(s.results.size, ADULT_SEARCH_PAGE_SIZE),
+                    ),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+  /** A patched strong title must survive the final merge. */
+  private fun keepStrongerTitles(
+    incoming: List<Anime>,
+    current: List<Anime>,
+  ): List<Anime> {
+    if (current.isEmpty()) return incoming
+    val byId = current.associateBy { it.id }
+    return incoming.map { fresh ->
+      val old = byId[fresh.id] ?: return@map fresh
+      val title =
+        com.example.data.remote.adult.AdultTitles.better(
+          fresh.displayTitle,
+          old.displayTitle,
+        )
+      if (title == fresh.displayTitle) {
+        fresh
+      } else {
+        fresh.copy(displayTitle = title, romajiTitle = title)
+      }
+    }
+  }
+
+  /**
    * Staged-loading merge: items already shown keep their
    * place (patched with the fresher copy, e.g. a strengthened
    * title), new ids append in snapshot order. No scroll jump,
@@ -576,7 +642,18 @@ class AdultSearchViewModel(
     allResults =
       allResults.map { old ->
         val fresh = byId[old.id] ?: return@map old
-        if (fresh.displayTitle.isNotBlank()) fresh else old
+        // A background-strengthened title already on screen
+        // must not regress to the fresh copy's weak one.
+        val title =
+          com.example.data.remote.adult.AdultTitles.better(
+            fresh.displayTitle,
+            old.displayTitle,
+          )
+        if (title == fresh.displayTitle) {
+          fresh
+        } else {
+          fresh.copy(displayTitle = title, romajiTitle = title)
+        }
       } + incoming.filter { seenIds.add(it.id) }
   }
 
@@ -614,6 +691,7 @@ class AdultSearchViewModel(
                 }
               }
             },
+            onTitlesUpdated = titlePatch(generation),
           )
       ) {
         is NetworkResult.Success -> {
@@ -941,6 +1019,7 @@ class AdultSearchViewModel(
                 }
               }
             },
+            onTitlesUpdated = titlePatch(generation),
           )
       ) {
         is NetworkResult.Success -> {
@@ -1001,12 +1080,13 @@ class AdultSearchViewModel(
                 generation == searchGeneration &&
                   partial.isNotEmpty()
               ) {
-                allResults = partial
+                allResults = keepStrongerTitles(partial, allResults)
                 sexVideoSeenIds.clear()
                 sexVideoSeenIds.addAll(partial.map { it.id })
                 _uiState.update {
                   it.copy(
-                    results = partial.take(ADULT_SEARCH_PAGE_SIZE),
+                    results =
+                      allResults.take(ADULT_SEARCH_PAGE_SIZE),
                     hasMoreResults = true,
                     isCatalogLoading = false,
                     isUnreachable = false,
@@ -1014,11 +1094,13 @@ class AdultSearchViewModel(
                 }
               }
             },
+            onTitlesUpdated = titlePatch(generation),
           )
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return
-          allResults = result.data.results
+          allResults =
+            keepStrongerTitles(result.data.results, allResults)
           sexVideoNextPage = 2
           sexVideoHasMore = result.data.hasMore
           sexVideoLoadingMore = false
@@ -1073,12 +1155,13 @@ class AdultSearchViewModel(
                 generation == searchGeneration &&
                   partial.isNotEmpty()
               ) {
-                allResults = partial
+                allResults = keepStrongerTitles(partial, allResults)
                 animationSeenIds.clear()
                 animationSeenIds.addAll(partial.map { it.id })
                 _uiState.update {
                   it.copy(
-                    results = partial.take(ADULT_SEARCH_PAGE_SIZE),
+                    results =
+                      allResults.take(ADULT_SEARCH_PAGE_SIZE),
                     hasMoreResults = true,
                     isCatalogLoading = false,
                     isUnreachable = false,
@@ -1086,11 +1169,13 @@ class AdultSearchViewModel(
                 }
               }
             },
+            onTitlesUpdated = titlePatch(generation),
           )
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return
-          allResults = result.data.results
+          allResults =
+            keepStrongerTitles(result.data.results, allResults)
           animationNextPage = 2
           animationHasMore = result.data.hasMore
           animationLoadingMore = false
