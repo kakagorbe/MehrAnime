@@ -290,7 +290,18 @@ class AdultResolver(
       } else {
         entry
       }
-    val effective = merged.copy(domainId = domainId)
+    val titleKept =
+      if (
+        existing != null &&
+          existing.pageUrl == entry.pageUrl &&
+          AdultTitles.better(merged.displayTitle, existing.displayTitle) ==
+            existing.displayTitle
+      ) {
+        merged.copy(displayTitle = existing.displayTitle)
+      } else {
+        merged
+      }
+    val effective = titleKept.copy(domainId = domainId)
     fallbackRegistry[domainId] = effective
     while (fallbackRegistry.size > FALLBACK_REGISTRY_MAX_ITEMS) {
       fallbackRegistry.remove(fallbackRegistry.keys.first())
@@ -470,9 +481,26 @@ class AdultResolver(
 
   private fun registerAnimationItems(
     items: List<AnimationItem>,
+    // Staged snapshots skip the disk write; the final page
+    // writes the registry once.
+    saveDisk: Boolean = true,
   ): List<Anime> {
-    val out = items.map { registerFallback(it.toFallbackEntry()).toAnime() }
-    if (out.isNotEmpty()) saveFallbackRegistryToDisk()
+    val out =
+      items.map { item ->
+        // Last free title fix on every list path: the URL
+        // slug, blacklist-checked like every derived title.
+        val titled =
+          if (AdultTitles.isWeak(item.title)) {
+            val slug =
+              AdultTitles.slugTitle(item.pageUrl)
+                ?.takeIf { !AdultTitles.isBlockedCandidate(it) }
+            item.copy(title = AdultTitles.better(item.title, slug))
+          } else {
+            item
+          }
+        registerFallback(titled.toFallbackEntry()).toAnime()
+      }
+    if (saveDisk && out.isNotEmpty()) saveFallbackRegistryToDisk()
     return out
   }
 
@@ -480,11 +508,31 @@ class AdultResolver(
   suspend fun fetchAnimationFeedPage(
     page: Int,
     forceRefresh: Boolean = false,
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val client = animation
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = client.fetchFeed(page, forceRefresh)) {
+      when (
+        val result =
+          client.fetchFeed(
+            page,
+            forceRefresh,
+            onPartial =
+              if (onPartial == null) {
+                null
+              } else {
+                { partial ->
+                  onPartial(
+                    registerAnimationItems(
+                      partial.items,
+                      saveDisk = false,
+                    ),
+                  )
+                }
+              },
+          )
+      ) {
         is NetworkResult.Success ->
           NetworkResult.Success(
             SexVideoFeedPage(
@@ -506,11 +554,32 @@ class AdultResolver(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val client = animation
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = client.search(query, selected, page)) {
+      when (
+        val result =
+          client.search(
+            query,
+            selected,
+            page,
+            onPartial =
+              if (onPartial == null) {
+                null
+              } else {
+                { partial ->
+                  onPartial(
+                    registerAnimationItems(
+                      partial.items,
+                      saveDisk = false,
+                    ),
+                  )
+                }
+              },
+          )
+      ) {
         is NetworkResult.Success ->
           NetworkResult.Success(
             SexVideoSearchOutcome(
@@ -651,11 +720,12 @@ class AdultResolver(
    */
   suspend fun fetchSexVideoFeeds(
     forceRefresh: Boolean = false,
+    onPartial: ((SexVideoHomeFeeds) -> Unit)? = null,
   ): NetworkResult<SexVideoHomeFeeds> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeeds(forceRefresh)
+      resolver.fetchFeeds(forceRefresh, onPartial)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -676,11 +746,15 @@ class AdultResolver(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
+    onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = resolver.search(query, genres, countries, sources)) {
+      when (
+        val result =
+          resolver.search(query, genres, countries, sources, onPartial)
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success ->
           NetworkResult.Success(
@@ -705,11 +779,22 @@ class AdultResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
+    onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      when (val result = resolver.searchPage(query, genres, countries, page, sources)) {
+      when (
+        val result =
+          resolver.searchPage(
+            query,
+            genres,
+            countries,
+            page,
+            sources,
+            onPartial,
+          )
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success ->
           NetworkResult.Success(
@@ -730,11 +815,12 @@ class AdultResolver(
   suspend fun fetchSexVideoFeedPage(
     trending: Boolean,
     page: Int,
+    onPartial: ((SexVideoFeedPage) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeedPage(trending, page)
+      resolver.fetchFeedPage(trending, page, onPartial)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
