@@ -141,7 +141,14 @@ fun LibraryScreen(
   val statusCounts by viewModel.statusCounts.collectAsStateWithLifecycle()
   // Both survive rotation: the tab (enum is saveable) and the pending removal,
   // which is keyed by anime id and resolved against the current list.
-  var selectedTab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+  // fix191: the tab is NOT keyed on initialTab — keying it (plus the
+  // effect below) reset the tab to the route's initial tab every
+  // time this composition was recreated (returning from details,
+  // recreation), so entering the adults history from the history
+  // tab landed back on the watchlist. initialTab is a one-time
+  // navigation intent: applied only when it actually changes.
+  var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
+  var appliedInitialTab by rememberSaveable { mutableStateOf(initialTab) }
   var pendingRemovalId by rememberSaveable { mutableStateOf<Int?>(null) }
   // Every library list owns a stable scroll state: normal/adult
   // watchlist, normal/adult history kinds, and comic history. The
@@ -177,8 +184,22 @@ fun LibraryScreen(
   }
 
   LaunchedEffect(initialTab) {
-    selectedTab = initialTab
-    viewModel.onAdultsViewClosed()
+    if (initialTab != appliedInitialTab) {
+      appliedInitialTab = initialTab
+      selectedTab = initialTab
+      viewModel.onAdultsViewClosed()
+    }
+  }
+
+  // fix191: an open adults view always owns its tab — entering the
+  // adults history shows the history tab, the adults watchlist the
+  // watchlist tab, whatever path flipped the tab before.
+  LaunchedEffect(adultsView) {
+    when (adultsView) {
+      LibraryAdultsView.HISTORY -> selectedTab = LibraryTab.HISTORY
+      LibraryAdultsView.WATCHLIST -> selectedTab = LibraryTab.WATCHLIST
+      LibraryAdultsView.NONE -> Unit
+    }
   }
 
   // 1.0.20 (Glass): live blurred poster behind the library — first
