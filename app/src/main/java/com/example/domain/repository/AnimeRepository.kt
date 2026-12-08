@@ -122,6 +122,10 @@ interface AnimeRepository {
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
     // Staged loading: merged snapshot as each source lands.
     onPartial: ((List<Anime>) -> Unit)? = null,
+    // Background title strengthening: batches of shown cards
+    // whose weak title improved after the page returned.
+    // Patch by id only — never append, never reorder.
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -138,6 +142,7 @@ interface AnimeRepository {
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -150,6 +155,7 @@ interface AnimeRepository {
     trending: Boolean,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -160,6 +166,7 @@ interface AnimeRepository {
    */
   suspend fun getSexVideoFullVideoFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -169,6 +176,7 @@ interface AnimeRepository {
    */
   suspend fun getSexVideoBrazzersFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -178,6 +186,7 @@ interface AnimeRepository {
   suspend fun getAnimationFeedPage(
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -190,6 +199,7 @@ interface AnimeRepository {
     selected: List<com.example.data.remote.adult.AnimationVocabularyOption>,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /** Fixed popular Animation chips; no network. */
@@ -221,6 +231,9 @@ interface AnimeRepository {
     // the whole section behind the spinner. Pending sides are
     // empty with their failed flag false.
     onPartial: ((AdultHomeFeeds) -> Unit)? = null,
+    // Background title strengthening for the sex-video and
+    // animation rows: patch shown cards by id only.
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<AdultHomeFeeds>
 
   /**
