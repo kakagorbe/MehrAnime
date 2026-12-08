@@ -1052,66 +1052,95 @@ class AnimeRepositoryImpl(
     // versa) — only a failure on BOTH sides is an error.
     // 1.0.88: partial snapshots stream to the UI as each side
     // lands; the animation fan-out no longer gates the rest.
-    val hanimeResult: NetworkResult<com.example.data.remote.adult.AdultFeeds>
-    val sexVideoResult: NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>
-    val animationResult: NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
-    coroutineScope {
-      val hanimeDeferred = async { resolver.fetchFeeds() }
-      val sexVideoDeferred =
-        async { resolver.fetchSexVideoFeeds(forceRefresh) }
-      val animationDeferred =
-        async { resolver.fetchAnimationFeedPage(1, forceRefresh) }
-      if (onPartial != null) {
-        var emittedDone = 0
-        while (true) {
-          val doneCount =
-            listOf(hanimeDeferred, sexVideoDeferred, animationDeferred)
-              .count { it.isCompleted }
-          if (doneCount == 3) break
-          if (doneCount > emittedDone) {
-            emittedDone = doneCount
-            onPartial(
-              adultHomeFeeds(
-                hanimeResult =
-                  if (hanimeDeferred.isCompleted) {
-                    hanimeDeferred.await()
-                  } else {
-                    null
-                  },
-                sexVideoResult =
-                  if (sexVideoDeferred.isCompleted) {
-                    sexVideoDeferred.await()
-                  } else {
-                    null
-                  },
-                animationResult =
-                  if (animationDeferred.isCompleted) {
-                    animationDeferred.await()
-                  } else {
-                    null
-                  },
-              ),
-            )
-          }
-          delay(100)
-        }
+    // Staged loading goes one level deeper now: the sex-video
+    // and animation sides also stream a snapshot each time
+    // one of THEIR sources lands, so the home rows fill in
+    // source by source instead of side by side.
+    var hanimeResult:
+      NetworkResult<com.example.data.remote.adult.AdultFeeds>? = null
+    var sexVideoResult:
+      NetworkResult<com.example.data.remote.adult.SexVideoHomeFeeds>? =
+      null
+    var animationResult:
+      NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>? =
+      null
+    val emitLock = Any()
+    fun emitPartial(update: () -> Unit) {
+      synchronized(emitLock) {
+        update()
+        onPartial?.invoke(
+          adultHomeFeeds(hanimeResult, sexVideoResult, animationResult),
+        )
       }
-      hanimeResult = hanimeDeferred.await()
-      sexVideoResult = sexVideoDeferred.await()
-      animationResult = animationDeferred.await()
+    }
+    coroutineScope {
+      val hanimeDeferred =
+        async {
+          resolver.fetchFeeds().also { result ->
+            emitPartial { hanimeResult = result }
+          }
+        }
+      val sexVideoDeferred =
+        async {
+          resolver.fetchSexVideoFeeds(
+            forceRefresh,
+            onPartial = { partial ->
+              emitPartial {
+                sexVideoResult = NetworkResult.Success(partial)
+              }
+            },
+          ).also { result ->
+            emitPartial { sexVideoResult = result }
+          }
+        }
+      val animationDeferred =
+        async {
+          resolver.fetchAnimationFeedPage(
+            1,
+            forceRefresh,
+            onPartial = { items ->
+              emitPartial {
+                animationResult =
+                  NetworkResult.Success(
+                    com.example.data.remote.adult.SexVideoFeedPage(
+                      items = items,
+                      hasMore = true,
+                    ),
+                  )
+              }
+            },
+          ).also { result ->
+            emitPartial { animationResult = result }
+          }
+        }
+      hanimeDeferred.await()
+      sexVideoDeferred.await()
+      animationDeferred.await()
+    }
+    val hanimeFinal = hanimeResult
+    val sexVideoFinal = sexVideoResult
+    val animationFinal = animationResult
+    if (
+      hanimeFinal == null ||
+        sexVideoFinal == null ||
+        animationFinal == null
+    ) {
+      return NetworkResult.Error(
+        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+      )
     }
     DiagLogger.log(
       "FEED",
-      "merge kind=home ${adultFeedsSummary(hanimeResult, sexVideoResult, animationResult)}",
+      "merge kind=home ${adultFeedsSummary(hanimeFinal, sexVideoFinal, animationFinal)}",
     )
-    if (hanimeResult is NetworkResult.Error &&
-      sexVideoResult is NetworkResult.Error &&
-      animationResult is NetworkResult.Error
+    if (hanimeFinal is NetworkResult.Error &&
+      sexVideoFinal is NetworkResult.Error &&
+      animationFinal is NetworkResult.Error
     ) {
-      return NetworkResult.Error(hanimeResult.failure)
+      return NetworkResult.Error(hanimeFinal.failure)
     }
     return NetworkResult.Success(
-      adultHomeFeeds(hanimeResult, sexVideoResult, animationResult),
+      adultHomeFeeds(hanimeFinal, sexVideoFinal, animationFinal),
     )
   }
 
@@ -1156,12 +1185,24 @@ class AnimeRepositoryImpl(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
+    onPartial: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.searchSexVideo(query = query, genres = genres, countries = countries, sources = sources)
+    return resolver.searchSexVideo(
+      query = query,
+      genres = genres,
+      countries = countries,
+      sources = sources,
+      onPartial =
+        if (onPartial == null) {
+          null
+        } else {
+          { partial -> onPartial(partial.results) }
+        },
+    )
   }
 
   override suspend fun searchSexVideoCatalogPage(
@@ -1170,23 +1211,46 @@ class AnimeRepositoryImpl(
     countries: Set<String>,
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
+    onPartial: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.searchSexVideoPage(query = query, genres = genres, countries = countries, page = page, sources = sources)
+    return resolver.searchSexVideoPage(
+      query = query,
+      genres = genres,
+      countries = countries,
+      page = page,
+      sources = sources,
+      onPartial =
+        if (onPartial == null) {
+          null
+        } else {
+          { partial -> onPartial(partial.results) }
+        },
+    )
   }
 
   override suspend fun getSexVideoFeedPage(
     trending: Boolean,
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.fetchSexVideoFeedPage(trending = trending, page = page)
+    return resolver.fetchSexVideoFeedPage(
+      trending = trending,
+      page = page,
+      onPartial =
+        if (onPartial == null) {
+          null
+        } else {
+          { partial -> onPartial(partial.items) }
+        },
+    )
   }
 
   override suspend fun getSexVideoFullVideoFeedPage(
@@ -1211,18 +1275,23 @@ class AnimeRepositoryImpl(
 
   override suspend fun getAnimationFeedPage(
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.fetchAnimationFeedPage(page = page)
+    return resolver.fetchAnimationFeedPage(
+      page = page,
+      onPartial = onPartial,
+    )
   }
 
   override suspend fun searchAnimationCatalog(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    onPartial: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1232,6 +1301,7 @@ class AnimeRepositoryImpl(
       query = query,
       selected = selected,
       page = page,
+      onPartial = onPartial,
     )
   }
 
