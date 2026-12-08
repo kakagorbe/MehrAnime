@@ -482,6 +482,7 @@ class AdultSearchViewModel(
 
   /** 1.0.36: sex-video load-more — slice the cache, else fetch the next server page. */
   private fun loadMoreSexVideo() {
+    if (_uiState.value.isLoading) return
     val visible = _uiState.value.results.size
     // Cached remainder first — same instant slicing as before.
     if (visible < allResults.size) {
@@ -523,6 +524,7 @@ class AdultSearchViewModel(
 
   /** 1.0.83: animation load-more — slice cache, else next server page. */
   private fun loadMoreAnimation() {
+    if (_uiState.value.isLoading) return
     val visible = _uiState.value.results.size
     if (visible < allResults.size) {
       val next = allResults.take(visible + ADULT_SEARCH_PAGE_SIZE)
@@ -559,6 +561,25 @@ class AdultSearchViewModel(
       }
   }
 
+  /**
+   * Staged-loading merge: items already shown keep their
+   * place (patched with the fresher copy, e.g. a strengthened
+   * title), new ids append in snapshot order. No scroll jump,
+   * no duplicates.
+   */
+  private fun mergeIntoAllResults(
+    incoming: List<Anime>,
+    seenIds: MutableSet<Int>,
+  ) {
+    if (incoming.isEmpty()) return
+    val byId = incoming.associateBy { it.id }
+    allResults =
+      allResults.map { old ->
+        val fresh = byId[old.id] ?: return@map old
+        if (fresh.displayTitle.isNotBlank()) fresh else old
+      } + incoming.filter { seenIds.add(it.id) }
+  }
+
   private suspend fun fetchAnimationPagesUntil(
     minCount: Int,
     maxPages: Int,
@@ -578,13 +599,26 @@ class AdultSearchViewModel(
             query = state.query,
             selected = selectedAnimationOptions(state),
             page = animationNextPage,
+            onPartial = { partial ->
+              if (generation == searchGeneration) {
+                mergeIntoAllResults(partial, animationSeenIds)
+                _uiState.update {
+                  it.copy(
+                    results =
+                      allResults.take(
+                        maxOf(it.results.size, minCount),
+                      ),
+                    hasMoreResults = true,
+                    isCatalogLoading = false,
+                  )
+                }
+              }
+            },
           )
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return true
-          val fresh =
-            result.data.results.filter { item -> animationSeenIds.add(item.id) }
-          allResults = allResults + fresh
+          mergeIntoAllResults(result.data.results, animationSeenIds)
           animationNextPage += 1
           animationHasMore = result.data.hasMore
           fetched += 1
@@ -892,13 +926,26 @@ class AdultSearchViewModel(
             countries = state.selectedCountries,
             page = sexVideoNextPage,
             sources = state.selectedSources,
+            onPartial = { partial ->
+              if (generation == searchGeneration) {
+                mergeIntoAllResults(partial, sexVideoSeenIds)
+                _uiState.update {
+                  it.copy(
+                    results =
+                      allResults.take(
+                        maxOf(it.results.size, minCount),
+                      ),
+                    hasMoreResults = true,
+                    isCatalogLoading = false,
+                  )
+                }
+              }
+            },
           )
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return true
-          val fresh =
-            result.data.results.filter { item -> sexVideoSeenIds.add(item.id) }
-          allResults = allResults + fresh
+          mergeIntoAllResults(result.data.results, sexVideoSeenIds)
           sexVideoNextPage += 1
           sexVideoHasMore = result.data.hasMore
           fetched += 1
@@ -945,6 +992,28 @@ class AdultSearchViewModel(
             genres = state.selectedGenres,
             countries = state.selectedCountries,
             sources = state.selectedSources,
+            // Staged: primary source first, then every landed
+            // source re-merges in. isLoading stays true (the
+            // badge shows above the growing list) until the
+            // final merge replaces the snapshot.
+            onPartial = { partial ->
+              if (
+                generation == searchGeneration &&
+                  partial.isNotEmpty()
+              ) {
+                allResults = partial
+                sexVideoSeenIds.clear()
+                sexVideoSeenIds.addAll(partial.map { it.id })
+                _uiState.update {
+                  it.copy(
+                    results = partial.take(ADULT_SEARCH_PAGE_SIZE),
+                    hasMoreResults = true,
+                    isCatalogLoading = false,
+                    isUnreachable = false,
+                  )
+                }
+              }
+            },
           )
       ) {
         is NetworkResult.Success -> {
@@ -999,6 +1068,24 @@ class AdultSearchViewModel(
             query = state.query,
             selected = selectedAnimationOptions(state),
             page = 1,
+            onPartial = { partial ->
+              if (
+                generation == searchGeneration &&
+                  partial.isNotEmpty()
+              ) {
+                allResults = partial
+                animationSeenIds.clear()
+                animationSeenIds.addAll(partial.map { it.id })
+                _uiState.update {
+                  it.copy(
+                    results = partial.take(ADULT_SEARCH_PAGE_SIZE),
+                    hasMoreResults = true,
+                    isCatalogLoading = false,
+                    isUnreachable = false,
+                  )
+                }
+              }
+            },
           )
       ) {
         is NetworkResult.Success -> {
