@@ -479,11 +479,40 @@ class AdultResolver(
       description = description,
     )
 
+  // Title patches register from the client's background
+  // scope while pages register from caller scopes; the
+  // fallback registry map itself is not thread-safe.
+  private val animationRegistryLock = Any()
+
+  /**
+   * Sink for the animation client's background title
+   * batches: strengthened cards register first (registry
+   * holds the strong title from then on), then the
+   * caller's patch callback runs. Disk is not rewritten
+   * per batch.
+   */
+  private fun animationTitleSink(
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ): (List<AnimationItem>) -> Unit =
+    { updated ->
+      val animes =
+        registerAnimationItems(updated, saveDisk = false)
+      if (animes.isNotEmpty()) onTitlesUpdated?.invoke(animes)
+    }
+
   private fun registerAnimationItems(
     items: List<AnimationItem>,
     // Staged snapshots skip the disk write; the final page
     // writes the registry once.
     saveDisk: Boolean = true,
+  ): List<Anime> =
+    synchronized(animationRegistryLock) {
+      registerAnimationItemsLocked(items, saveDisk)
+    }
+
+  private fun registerAnimationItemsLocked(
+    items: List<AnimationItem>,
+    saveDisk: Boolean,
   ): List<Anime> {
     val out =
       items.map { item ->
@@ -509,6 +538,7 @@ class AdultResolver(
     page: Int,
     forceRefresh: Boolean = false,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val client = animation
@@ -531,6 +561,7 @@ class AdultResolver(
                   )
                 }
               },
+            onTitlesUpdated = animationTitleSink(onTitlesUpdated),
           )
       ) {
         is NetworkResult.Success ->
@@ -555,6 +586,7 @@ class AdultResolver(
     selected: List<AnimationVocabularyOption>,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val client = animation
@@ -578,6 +610,7 @@ class AdultResolver(
                   )
                 }
               },
+            onTitlesUpdated = animationTitleSink(onTitlesUpdated),
           )
       ) {
         is NetworkResult.Success ->
@@ -721,11 +754,12 @@ class AdultResolver(
   suspend fun fetchSexVideoFeeds(
     forceRefresh: Boolean = false,
     onPartial: ((SexVideoHomeFeeds) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoHomeFeeds> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeeds(forceRefresh, onPartial)
+      resolver.fetchFeeds(forceRefresh, onPartial, onTitlesUpdated)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -747,13 +781,17 @@ class AdultResolver(
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       when (
         val result =
-          resolver.search(query, genres, countries, sources, onPartial)
+          resolver.search(
+            query, genres, countries, sources, onPartial,
+            onTitlesUpdated,
+          )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success ->
@@ -780,6 +818,7 @@ class AdultResolver(
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
@@ -793,6 +832,7 @@ class AdultResolver(
             page,
             sources,
             onPartial,
+            onTitlesUpdated,
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -816,11 +856,12 @@ class AdultResolver(
     trending: Boolean,
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeedPage(trending, page, onPartial)
+      resolver.fetchFeedPage(trending, page, onPartial, onTitlesUpdated)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -835,11 +876,12 @@ class AdultResolver(
    */
   suspend fun fetchFullVideoFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFullVideoFeedPage(page)
+      resolver.fetchFullVideoFeedPage(page, onTitlesUpdated)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -854,11 +896,12 @@ class AdultResolver(
    */
   suspend fun fetchBrazzersFeedPage(
     page: Int,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchBrazzersFeedPage(page)
+      resolver.fetchBrazzersFeedPage(page, onTitlesUpdated)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
