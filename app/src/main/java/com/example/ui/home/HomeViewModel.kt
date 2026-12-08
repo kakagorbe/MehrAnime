@@ -478,6 +478,50 @@ class HomeViewModel(
     _uiState.update { it.copy(showAdultsPasswordDialog = false, adultsPasswordError = null) }
   }
 
+  /**
+   * Background title strengthening patch: shown adult cards
+   * whose weak title improved are patched in place by id —
+   * same rows, same order, no scroll move. Runs on the
+   * main scope; batches arrive from a background scope.
+   */
+  private fun onAdultTitlesUpdated(updated: List<Anime>) {
+    if (updated.isEmpty()) return
+    val cards = updated.associateBy { it.id }
+    viewModelScope.launch {
+      _uiState.update { s ->
+        s.copy(
+          sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
+          sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
+          sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
+          sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
+          adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
+        )
+      }
+    }
+  }
+
+  /** A patched strong title must survive the final merge. */
+  private fun keepStrongerTitles(
+    incoming: List<Anime>,
+    current: List<Anime>,
+  ): List<Anime> {
+    if (current.isEmpty()) return incoming
+    val byId = current.associateBy { it.id }
+    return incoming.map { fresh ->
+      val old = byId[fresh.id] ?: return@map fresh
+      val title =
+        com.example.data.remote.adult.AdultTitles.better(
+          fresh.displayTitle,
+          old.displayTitle,
+        )
+      if (title == fresh.displayTitle) {
+        fresh
+      } else {
+        fresh.copy(displayTitle = title, romajiTitle = title)
+      }
+    }
+  }
+
   private fun loadAdultsFeeds(forceRefresh: Boolean = false) {
     // 1.0.22: show the section spinner while the catalog loads — after
     // a correct password the dialog is already closed, and without this
@@ -587,6 +631,9 @@ class HomeViewModel(
               )
             }
           },
+          onTitlesUpdated = { updated ->
+            onAdultTitlesUpdated(updated)
+          },
         )
       val comicsResult = comicsDeferred.await()
       val comics =
@@ -599,14 +646,28 @@ class HomeViewModel(
             it.copy(
               adultsTrending = result.data.trending.distinctBy { anime -> anime.id },
               adultsNewest = result.data.newest.distinctBy { anime -> anime.id },
-              sexVideoTrending = result.data.sexVideoTrending.distinctBy { anime -> anime.id },
-              sexVideoNewest = result.data.sexVideoNewest.distinctBy { anime -> anime.id },
-              sexVideoFullVideo = result.data.sexVideoFullVideo.distinctBy { anime -> anime.id },
-              sexVideoBrazzers = result.data.sexVideoBrazzers.distinctBy { anime -> anime.id },
+              sexVideoTrending = keepStrongerTitles(
+                result.data.sexVideoTrending.distinctBy { anime -> anime.id },
+                it.sexVideoTrending,
+              ),
+              sexVideoNewest = keepStrongerTitles(
+                result.data.sexVideoNewest.distinctBy { anime -> anime.id },
+                it.sexVideoNewest,
+              ),
+              sexVideoFullVideo = keepStrongerTitles(
+                result.data.sexVideoFullVideo.distinctBy { anime -> anime.id },
+                it.sexVideoFullVideo,
+              ),
+              sexVideoBrazzers = keepStrongerTitles(
+                result.data.sexVideoBrazzers.distinctBy { anime -> anime.id },
+                it.sexVideoBrazzers,
+              ),
               adultsHanimeFailed = result.data.hanimeFailed,
               adultsSexVideoFailed = result.data.sexVideoFailed,
-              adultsAnimation =
+              adultsAnimation = keepStrongerTitles(
                 result.data.animation.distinctBy { anime -> anime.id },
+                it.adultsAnimation,
+              ),
               adultsAnimationFailed = result.data.animationFailed,
               adultsComics = comics,
               adultsComicsFailed = comicsFailed,
