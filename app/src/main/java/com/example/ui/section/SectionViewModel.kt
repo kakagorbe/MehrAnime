@@ -233,7 +233,25 @@ class SectionViewModel(
         } else {
           _uiState.update { it.copy(isLoadingMore = true) }
         }
-        when (val result = fetchPage(page)) {
+        when (
+          val result =
+            fetchPage(page) { partial ->
+              // Staged loading: page 1 grows source by source;
+              // later pages append/patch in place. Loading
+              // flags stay on until the final merge lands.
+              _uiState.update {
+                it.copy(
+                  items =
+                    if (page <= 1) {
+                      partial.distinctBy { anime -> anime.id }
+                    } else {
+                      mergeItems(it.items, partial)
+                    },
+                  isUnreachable = false,
+                )
+              }
+            }
+        ) {
           is NetworkResult.Success -> {
             val pageItems = result.data.items
             _uiState.update {
@@ -242,7 +260,7 @@ class SectionViewModel(
                 isLoadingMore = false,
                 items =
                   if (page <= 1) pageItems
-                  else (it.items + pageItems).distinctBy { anime -> anime.id },
+                  else mergeItems(it.items, pageItems),
                 isUnreachable = false,
                 hasNextPage = result.data.hasNextPage,
               )
@@ -267,7 +285,28 @@ class SectionViewModel(
    * list fetched once on page 1 (see [slicePage]). The [map] call
    * passes a feed error straight through as a page error.
    */
-  private suspend fun fetchPage(page: Int): NetworkResult<PagedAnimeResult> {
+  /**
+   * Append/patch merge for staged snapshots and final pages:
+   * shown items keep their place (patched with the fresher
+   * copy), new ids append in order. No duplicates, no jump.
+   */
+  private fun mergeItems(
+    existing: List<Anime>,
+    incoming: List<Anime>,
+  ): List<Anime> {
+    if (incoming.isEmpty()) return existing
+    val byId = incoming.associateBy { it.id }
+    val seen = existing.map { it.id }.toHashSet()
+    return existing.map { old ->
+      val fresh = byId[old.id] ?: return@map old
+      if (fresh.displayTitle.isNotBlank()) fresh else old
+    } + incoming.filter { seen.add(it.id) }
+  }
+
+  private suspend fun fetchPage(
+    page: Int,
+    onPartial: ((List<Anime>) -> Unit)? = null,
+  ): NetworkResult<PagedAnimeResult> {
     return when (kind) {
       SectionKind.TRENDING -> {
         // Page 1 only: the home feed's trending list IS the 20
@@ -342,7 +381,11 @@ class SectionViewModel(
       SectionKind.SEXVIDEO_TRENDING -> {
         // 1.0.36: server pages — the next most-viewed feed page is
         // fetched as the user scrolls (no more slicing one list).
-        animeRepository.getSexVideoFeedPage(trending = true, page = page).map { feedPage ->
+        animeRepository.getSexVideoFeedPage(
+          trending = true,
+          page = page,
+          onPartial = onPartial,
+        ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
@@ -354,7 +397,11 @@ class SectionViewModel(
       SectionKind.SEXVIDEO_NEWEST -> {
         // 1.0.36: server pages — the next newest-first feed page is
         // fetched as the user scrolls (no more slicing one list).
-        animeRepository.getSexVideoFeedPage(trending = false, page = page).map { feedPage ->
+        animeRepository.getSexVideoFeedPage(
+          trending = false,
+          page = page,
+          onPartial = onPartial,
+        ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
@@ -392,7 +439,10 @@ class SectionViewModel(
       SectionKind.ANIMATION -> {
         // 1.0.83: server pages — every animation source merged,
         // newest first, fetched page by page as the user scrolls.
-        animeRepository.getAnimationFeedPage(page = page).map { feedPage ->
+        animeRepository.getAnimationFeedPage(
+          page = page,
+          onPartial = onPartial,
+        ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
