@@ -1,5 +1,6 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.common.AdultContentBlacklist
 import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
@@ -12,6 +13,7 @@ import com.example.data.remote.streaming.TitleNormalizer
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import java.io.File
+import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,6 +25,176 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+
+/**
+ * Title strength for adult cards (sex-video + animation share
+ * this). A card title is WEAK when it is blank, generic
+ * ("video", "untitled", the Persian no-title label), truncated
+ * with an ellipsis, slug-like, or too short to mean anything.
+ * Weak titles are strengthened, in order, from a fuller
+ * duplicate on the same page, from the page URL slug, and
+ * finally from the item's own details page (bounded + cached
+ * in the clients) — so a card almost never shows no title.
+ * Candidates still pass the shared blacklist before use.
+ */
+internal object AdultTitles {
+  private val genericTitles =
+    setOf(
+      "video", "videos", "untitled", "no title", "بدون عنوان",
+      "unknown", "hd video", "full video", "watch online",
+      "online", "movie", "clip", "animation", "animated",
+    )
+  private val slugStopTokens =
+    setOf(
+      "video", "videos", "watch", "online", "hd", "full",
+      "1080p", "720p", "480p", "360p", "4k", "html", "php",
+    )
+  private val siteSuffixes =
+    setOf(
+      "pornhub", "pornhub.com", "redtube", "redtube.com",
+      "eporner", "eporner.com", "hqporner", "hqporner.com",
+      "freepornvideos", "xvideos", "xvideos.com", "xnxx",
+      "xnxx.com", "xhamster", "xhamster.com", "porntrex",
+      "youjizz", "tube8", "thumbzilla", "tnaflix",
+      "rule34video", "porn3dx", "rule34 tube", "hentaigasm",
+      "watchhentai", "hentaimama",
+    )
+
+  fun isTruncated(title: String): Boolean {
+    val t = title.trim()
+    return t.endsWith("...") || t.endsWith("…")
+  }
+
+  fun isWeak(title: String): Boolean {
+    val t = title.trim()
+    if (t.length < 3) return true
+    if (t.none { it.isLetterOrDigit() }) return true
+    if (t.count { it.isLetter() } < 2) return true
+    if (t.lowercase() in genericTitles) return true
+    if (isTruncated(t)) return true
+    if (' ' !in t && t.count { it == '-' } >= 2) return true
+    if (' ' !in t && t.count { it == '_' } >= 2) return true
+    return false
+  }
+
+  /** The stronger of [current] and [candidate]; never downgrades. */
+  fun better(current: String, candidate: String?): String {
+    val c = candidate?.trim().orEmpty()
+    if (c.isBlank() || isWeak(c)) return current
+    if (isWeak(current)) return c
+    if (isTruncated(current) && c.length > current.trim().length) {
+      return c
+    }
+    return current
+  }
+
+  /**
+   * A fuller same-page duplicate of a truncated title: the
+   * candidate must literally continue the visible prefix, so a
+   * different video's title is never borrowed.
+   */
+  fun prefixBorrow(
+    current: String,
+    candidates: List<String>,
+  ): String? {
+    val base =
+      current.trim().removeSuffix("...").removeSuffix("…")
+        .trim().lowercase()
+    if (base.length < 8) return null
+    return candidates.firstOrNull { candidate ->
+      val c = candidate.trim()
+      !isWeak(c) &&
+        c.length > current.trim().length &&
+        c.lowercase().startsWith(base)
+    }
+  }
+
+  /**
+   * Human title from the page URL slug — most tubes put the
+   * real title in the path (".../some-real-title-12345").
+   * Id-like and stop tokens are dropped; at least two real
+   * words must remain.
+   */
+  fun slugTitle(pageUrl: String): String? {
+    val path =
+      pageUrl.substringBefore('?').substringBefore('#')
+    val segments = path.split('/').filter { it.isNotBlank() }
+    val parts =
+      if (segments.firstOrNull()?.contains('.') == true) {
+        segments.drop(1)
+      } else {
+        segments
+      }
+    val slug =
+      parts.maxByOrNull { segment ->
+        segment.count { it == '-' || it == '_' }
+      } ?: return null
+    if (slug.count { it == '-' || it == '_' } < 1) return null
+    val noExtension =
+      if ('.' in slug) slug.substringBeforeLast('.') else slug
+    val tokens =
+      noExtension.split('-', '_')
+        .map { decodeToken(it) }
+        .filter { it.isNotBlank() }
+        .dropWhile { isIdToken(it) }
+        .dropLastWhile { isIdToken(it) }
+        .filter { it.lowercase() !in slugStopTokens }
+    if (tokens.size < 2) return null
+    val title =
+      tokens.joinToString(" ")
+        .replaceFirstChar { it.uppercaseChar() }
+    return title.takeIf { !isWeak(it) }
+  }
+
+  private fun isIdToken(token: String): Boolean {
+    if (token.all { it.isDigit() }) return token.length >= 3
+    // Hex/hash-like id token: long, mixed letters + digits.
+    return token.length >= 8 &&
+      token.any { it.isDigit() } &&
+      token.all { it.isLetterOrDigit() } &&
+      token.count { it.isDigit() } >= 2
+  }
+
+  private fun decodeToken(token: String): String =
+    try {
+      URLDecoder.decode(token.replace("+", "%2B"), "UTF-8").trim()
+    } catch (_: Exception) {
+      token.trim()
+    }
+
+  /**
+   * Clean a details-page title (og:title / h1 / title tag):
+   * drop a trailing site suffix after "|" always, and after
+   * " - " only when the suffix is a known site name or a
+   * domain — a real " - Part 2" ending survives.
+   */
+  fun cleanPageTitle(raw: String?): String? {
+    var t = raw?.trim().orEmpty()
+    if (t.isBlank()) return null
+    val pipeIndex = t.lastIndexOf(" | ")
+    if (pipeIndex > 0 && t.length - pipeIndex <= 44) {
+      t = t.substring(0, pipeIndex).trim()
+    } else {
+      val dashIndex = t.lastIndexOf(" - ")
+      if (dashIndex > 0) {
+        val suffix = t.substring(dashIndex + 3).trim()
+        if (
+          suffix.lowercase() in siteSuffixes ||
+            ('.' in suffix && ' ' !in suffix && suffix.length <= 30)
+        ) {
+          t = t.substring(0, dashIndex).trim()
+        }
+      }
+    }
+    return t.takeIf { !isWeak(it) }
+  }
+
+  /** True when a derived candidate must not be shown. */
+  fun isBlockedCandidate(candidate: String?): Boolean =
+    !candidate.isNullOrBlank() &&
+      AdultContentBlacklist.isBlockedText(candidate)
+}
 
 /**
  * Sex-video search outcome. [results] are real videos from the eight
@@ -198,6 +370,8 @@ class SexVideoResolver(
 
   suspend fun fetchFeeds(
     forceRefresh: Boolean = false,
+    // Staged loading: home rows as each source lands.
+    onPartial: ((SexVideoHomeFeeds) -> Unit)? = null,
   ): NetworkResult<SexVideoHomeFeeds> {
     if (!forceRefresh) {
       cachedPage<SexVideoHomeFeeds>(FEEDS_CACHE_KEY)?.let {
@@ -205,19 +379,22 @@ class SexVideoResolver(
       }
     }
     return try {
-      when (val result = apiClient.fetchFeeds()) {
+      when (
+        val result =
+          apiClient.fetchFeeds(
+            onPartial =
+              if (onPartial == null) {
+                null
+              } else {
+                { partial ->
+                  onPartial(registerFeeds(partial, saveDisk = false))
+                }
+              },
+          )
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
-          val feeds = result.data
-          val homeFeeds =
-            SexVideoHomeFeeds(
-              trending = registerAll(feeds.trending).map { it.toAnime() },
-              newest = registerAll(feeds.newest).map { it.toAnime() },
-              fullVideo = registerAll(feeds.fullVideo).map { it.toAnime() },
-              brazzers = registerAll(feeds.brazzers).map { it.toAnime() },
-            )
-          // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
-          rememberAnime(homeFeeds.trending + homeFeeds.newest + homeFeeds.fullVideo + homeFeeds.brazzers)
+          val homeFeeds = registerFeeds(result.data, saveDisk = true)
           if (homeFeeds.trending.isNotEmpty() ||
             homeFeeds.newest.isNotEmpty()
           ) {
@@ -244,8 +421,16 @@ class SexVideoResolver(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
+    onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
-    searchPage(query, genres, countries, page = 1, sources = sources)
+    searchPage(
+      query,
+      genres,
+      countries,
+      page = 1,
+      sources = sources,
+      onPartial = onPartial,
+    )
 
   /**
    * 1.0.36: one further search page (page 2+). Same query + genres +
@@ -258,8 +443,17 @@ class SexVideoResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
+    onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
-    searchPageInternal(query, genres, countries, page, sources, true)
+    searchPageInternal(
+      query,
+      genres,
+      countries,
+      page,
+      sources,
+      true,
+      onPartial,
+    )
 
   private suspend fun searchPageInternal(
     query: String,
@@ -268,6 +462,7 @@ class SexVideoResolver(
     page: Int,
     sources: Set<SexVideoSource>,
     prefetchNext: Boolean,
+    onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
     val cacheKey =
       "search|" + query.trim().lowercase() + "|" +
@@ -287,7 +482,29 @@ class SexVideoResolver(
     return try {
       when (
         val result =
-          apiClient.searchSexVideos(query = query, genres = genres, countries = countries, page = page, sources = sources)
+          apiClient.searchSexVideos(
+            query = query,
+            genres = genres,
+            countries = countries,
+            page = page,
+            sources = sources,
+            onPartial =
+              if (onPartial == null) {
+                null
+              } else {
+                { partial ->
+                  onPartial(
+                    SexVideoSearchOutcome(
+                      results =
+                        registerAll(partial.items, saveDisk = false)
+                          .map { it.toAnime() }
+                          .also { rememberAnime(it) },
+                      hasMore = partial.hasMore,
+                    ),
+                  )
+                }
+              },
+          )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
@@ -324,13 +541,18 @@ class SexVideoResolver(
    * is what the home rows show; later pages keep coming while
    * [SexVideoFeedPage.hasMore] is true.
    */
-  suspend fun fetchFeedPage(trending: Boolean, page: Int): NetworkResult<SexVideoFeedPage> =
-    fetchFeedPageInternal(trending, page, prefetchNext = true)
+  suspend fun fetchFeedPage(
+    trending: Boolean,
+    page: Int,
+    onPartial: ((SexVideoFeedPage) -> Unit)? = null,
+  ): NetworkResult<SexVideoFeedPage> =
+    fetchFeedPageInternal(trending, page, true, onPartial)
 
   private suspend fun fetchFeedPageInternal(
     trending: Boolean,
     page: Int,
     prefetchNext: Boolean,
+    onPartial: ((SexVideoFeedPage) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "feed|" + trending + "|" + page
     cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
@@ -342,7 +564,29 @@ class SexVideoResolver(
       return NetworkResult.Success(cached, fromCache = true)
     }
     return try {
-      when (val result = apiClient.fetchFeedPage(trending = trending, page = page)) {
+      when (
+        val result =
+          apiClient.fetchFeedPage(
+            trending = trending,
+            page = page,
+            onPartial =
+              if (onPartial == null) {
+                null
+              } else {
+                { partial ->
+                  onPartial(
+                    SexVideoFeedPage(
+                      items =
+                        registerAll(partial.items, saveDisk = false)
+                          .map { it.toAnime() }
+                          .also { rememberAnime(it) },
+                      hasMore = partial.hasMore,
+                    ),
+                  )
+                }
+              },
+          )
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = registerAll(result.data.items)
@@ -786,8 +1030,39 @@ class SexVideoResolver(
   // Registry: domain ids, memory + disk
   // ------------------------------------------------------------------
 
-  /** Registers [items], returning them with their final domain ids. */
-  private fun registerAll(items: List<SexVideoItem>): List<RegisteredVideo> {
+  /** Register all four home rows (staged snapshots skip disk). */
+  private fun registerFeeds(
+    feeds: SexVideoFeeds,
+    saveDisk: Boolean,
+  ): SexVideoHomeFeeds {
+    val homeFeeds =
+      SexVideoHomeFeeds(
+        trending =
+          registerAll(feeds.trending, saveDisk).map { it.toAnime() },
+        newest =
+          registerAll(feeds.newest, saveDisk).map { it.toAnime() },
+        fullVideo =
+          registerAll(feeds.fullVideo, saveDisk).map { it.toAnime() },
+        brazzers =
+          registerAll(feeds.brazzers, saveDisk).map { it.toAnime() },
+      )
+    // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
+    rememberAnime(
+      homeFeeds.trending + homeFeeds.newest +
+        homeFeeds.fullVideo + homeFeeds.brazzers,
+    )
+    return homeFeeds
+  }
+
+  /**
+   * Registers [items], returning them with their final domain
+   * ids. Staged snapshots pass saveDisk=false — the final
+   * page writes the registry once, not once per source.
+   */
+  private fun registerAll(
+    items: List<SexVideoItem>,
+    saveDisk: Boolean = true,
+  ): List<RegisteredVideo> {
     val out = ArrayList<RegisteredVideo>(items.size)
     for (item in items) {
       val registered = register(item)
@@ -801,7 +1076,7 @@ class SexVideoResolver(
       if (isDead(registered.domainId)) continue
       out.add(registered)
     }
-    saveRegistryToDisk()
+    if (saveDisk) saveRegistryToDisk()
     return out
   }
 
@@ -825,13 +1100,31 @@ class SexVideoResolver(
     // is either empty or THIS video, so borrowing its thumb is safe.
     // The EFFECTIVE item is stored and returned, so callers (and
     // rebuildFromAnime) see the kept thumb, not the null.
-    val effective =
-      if (item.thumbUrl.isNullOrBlank()) {
-        registry[domainId]?.thumbUrl?.takeIf { it.isNotBlank() }
-          ?.let { item.copy(thumbUrl = it) } ?: item
-      } else {
-        item
+    val existing = registry[domainId]
+    var effective = item
+    if (existing != null && existing.pageUrl == item.pageUrl) {
+      // A weak fresh title never clobbers a stronger known
+      // one (same rule as the thumb below).
+      effective =
+        effective.copy(
+          title = AdultTitles.better(effective.title, existing.title),
+        )
+    }
+    if (effective.thumbUrl.isNullOrBlank()) {
+      existing?.thumbUrl?.takeIf { it.isNotBlank() }?.let {
+        effective = effective.copy(thumbUrl = it)
       }
+    }
+    // Last free title fix on every list path: the URL slug.
+    if (AdultTitles.isWeak(effective.title)) {
+      val slug =
+        AdultTitles.slugTitle(effective.pageUrl)
+          ?.takeIf { !AdultTitles.isBlockedCandidate(it) }
+      effective =
+        effective.copy(
+          title = AdultTitles.better(effective.title, slug),
+        )
+    }
     registry[domainId] = effective
     // Cap: drop the eldest entries (insertion-ordered map).
     while (registry.size > REGISTRY_MAX_ITEMS) {
