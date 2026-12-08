@@ -235,7 +235,9 @@ class SectionViewModel(
         }
         when (
           val result =
-            fetchPage(page) { partial ->
+            fetchPage(
+              page,
+              onPartial = { partial ->
               // Staged loading: page 1 grows source by source;
               // later pages append/patch in place. Loading
               // flags stay on until the final merge lands.
@@ -250,7 +252,24 @@ class SectionViewModel(
                   isUnreachable = false,
                 )
               }
-            }
+              },
+              onTitlesUpdated = { updated ->
+                // Background title strengthening: patch the
+                // shown cards in place by id — same list,
+                // same order, loading flags untouched, so
+                // scrolling and load-more never wait.
+                if (updated.isNotEmpty()) {
+                  val cards = updated.associateBy { it.id }
+                  viewModelScope.launch {
+                    _uiState.update { s ->
+                      s.copy(
+                        items = s.items.patchRegistryCards(cards),
+                      )
+                    }
+                  }
+                }
+              },
+            )
         ) {
           is NetworkResult.Success -> {
             val pageItems = result.data.items
@@ -259,8 +278,11 @@ class SectionViewModel(
                 isLoading = false,
                 isLoadingMore = false,
                 items =
-                  if (page <= 1) pageItems
-                  else mergeItems(it.items, pageItems),
+                  if (page <= 1) {
+                    keepStrongerTitles(pageItems, it.items)
+                  } else {
+                    mergeItems(it.items, pageItems)
+                  },
                 isUnreachable = false,
                 hasNextPage = result.data.hasNextPage,
               )
@@ -299,13 +321,47 @@ class SectionViewModel(
     val seen = existing.map { it.id }.toHashSet()
     return existing.map { old ->
       val fresh = byId[old.id] ?: return@map old
-      if (fresh.displayTitle.isNotBlank()) fresh else old
+      // A background-strengthened title already on screen
+      // must not regress to the fresh copy's weak one.
+      val title =
+        com.example.data.remote.adult.AdultTitles.better(
+          fresh.displayTitle,
+          old.displayTitle,
+        )
+      if (title == fresh.displayTitle) {
+        fresh
+      } else {
+        fresh.copy(displayTitle = title, romajiTitle = title)
+      }
     } + incoming.filter { seen.add(it.id) }
+  }
+
+  /** A patched strong title must survive the final merge. */
+  private fun keepStrongerTitles(
+    incoming: List<Anime>,
+    current: List<Anime>,
+  ): List<Anime> {
+    if (current.isEmpty()) return incoming
+    val byId = current.associateBy { it.id }
+    return incoming.map { fresh ->
+      val old = byId[fresh.id] ?: return@map fresh
+      val title =
+        com.example.data.remote.adult.AdultTitles.better(
+          fresh.displayTitle,
+          old.displayTitle,
+        )
+      if (title == fresh.displayTitle) {
+        fresh
+      } else {
+        fresh.copy(displayTitle = title, romajiTitle = title)
+      }
+    }
   }
 
   private suspend fun fetchPage(
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
+    onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<PagedAnimeResult> {
     return when (kind) {
       SectionKind.TRENDING -> {
@@ -385,6 +441,7 @@ class SectionViewModel(
           trending = true,
           page = page,
           onPartial = onPartial,
+          onTitlesUpdated = onTitlesUpdated,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -401,6 +458,7 @@ class SectionViewModel(
           trending = false,
           page = page,
           onPartial = onPartial,
+          onTitlesUpdated = onTitlesUpdated,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -414,7 +472,10 @@ class SectionViewModel(
         // 1.0.40: server pages — the next "full video 18+" page
         // (FreePornVideos only, "Full Video"-marked cards) is
         // fetched as the user scrolls, like the other sex-video kinds.
-        animeRepository.getSexVideoFullVideoFeedPage(page = page).map { feedPage ->
+        animeRepository.getSexVideoFullVideoFeedPage(
+          page = page,
+          onTitlesUpdated = onTitlesUpdated,
+        ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
@@ -427,7 +488,10 @@ class SectionViewModel(
         // 1.0.42: server pages — the next "Brazzers" studio page
         // (FreePornVideos only, /networks/brazzers-com/) is fetched
         // as the user scrolls, like the other sex-video kinds.
-        animeRepository.getSexVideoBrazzersFeedPage(page = page).map { feedPage ->
+        animeRepository.getSexVideoBrazzersFeedPage(
+          page = page,
+          onTitlesUpdated = onTitlesUpdated,
+        ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
             currentPage = page,
@@ -442,6 +506,7 @@ class SectionViewModel(
         animeRepository.getAnimationFeedPage(
           page = page,
           onPartial = onPartial,
+          onTitlesUpdated = onTitlesUpdated,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
