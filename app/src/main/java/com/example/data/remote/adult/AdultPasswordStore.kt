@@ -53,9 +53,9 @@ class AdultPasswordStore {
    */
   private val subscriptionChecker = SubscriptionKeyChecker()
 
-  /** True when a Worker URL is configured (subscription keys on). */
+  /** True when a subscription address is configured (keys on). */
   val isSubscriptionConfigured: Boolean
-    get() = SUBSCRIPTION_WORKER_URL.isNotBlank()
+    get() = SUBSCRIPTION_URLS.any { it.isNotBlank() }
 
   /**
    * 1.0.53: fixed password first ([verify], local, instant); when
@@ -70,7 +70,7 @@ class AdultPasswordStore {
   suspend fun verifyPasswordOrSubscription(password: String): PasswordCheckOutcome {
     if (verify(password)) return PasswordCheckOutcome.OK
     if (!isSubscriptionConfigured) return PasswordCheckOutcome.WRONG
-    return when (subscriptionChecker.check(SUBSCRIPTION_WORKER_URL, password)) {
+    return when (subscriptionChecker.check(SUBSCRIPTION_URLS, password)) {
       SubscriptionCheckResult.VALID -> {
         isUnlockedThisSession = true
         PasswordCheckOutcome.OK
@@ -121,6 +121,21 @@ class AdultPasswordStore {
      */
     const val SUBSCRIPTION_WORKER_URL =
       "https://mehrplusplusanimebigage.mehraban-core.workers.dev/"
+
+    /**
+     * The subscription panel's own domain (added beside the Worker
+     * address above, NOT replacing it). The check tries this domain
+     * FIRST with a short timeout; on a network error / timeout / 5xx
+     * it falls back automatically to [SUBSCRIPTION_WORKER_URL], so
+     * if the domain ever breaks the app still knows the original
+     * Worker address and subscriptions keep working.
+     */
+    const val SUBSCRIPTION_PANEL_URL =
+      "https://p.mehrplusanimehub.ccwu.cc/"
+
+    /** Check order: panel domain first, original Worker fallback. */
+    val SUBSCRIPTION_URLS: List<String> =
+      listOf(SUBSCRIPTION_PANEL_URL, SUBSCRIPTION_WORKER_URL)
   }
 }
 
