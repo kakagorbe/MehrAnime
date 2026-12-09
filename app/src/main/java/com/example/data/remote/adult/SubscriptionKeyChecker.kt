@@ -73,15 +73,49 @@ class SubscriptionKeyChecker(
   }
 
   /**
-   * Checks [key] against the Worker at [workerUrl]. Never throws
-   * (except [CancellationException], which the caller must let
-   * through): every failure mode is a [SubscriptionCheckResult].
+   * Short-timeout client for the FIRST address (the panel domain):
+   * when the domain is healthy it answers just as fast as before,
+   * and when it is broken the check falls back to the original
+   * Worker address within seconds instead of hanging.
    */
-  suspend fun check(workerUrl: String, key: String): SubscriptionCheckResult {
-    val base = workerUrl.trim().trimEnd('/')
-    if (base.isBlank() || !(base.startsWith("https://") || base.startsWith("http://"))) {
-      return SubscriptionCheckResult.UNREACHABLE
+  private val firstCheckClient: OkHttpClient by lazy {
+    client.newBuilder()
+      .connectTimeout(FIRST_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      .readTimeout(FIRST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      .callTimeout(FIRST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      .build()
+  }
+
+  /**
+   * Checks [key] against the subscription addresses in order
+   * (panel domain first, original Worker address as fallback).
+   * A VALID or INVALID answer from any address is final — the
+   * fallback runs ONLY when an address gives no answer at all
+   * (network error, timeout, 5xx, malformed body), so a broken
+   * domain never turns into a wrong verdict and the normal case
+   * stays as fast as a single check. Never throws (except
+   * [CancellationException], which the caller must let through).
+   */
+  suspend fun check(workerUrls: List<String>, key: String): SubscriptionCheckResult {
+    val bases =
+      workerUrls.map { it.trim().trimEnd('/') }
+        .filter { it.startsWith("https://") || it.startsWith("http://") }
+        .distinct()
+    if (bases.isEmpty()) return SubscriptionCheckResult.UNREACHABLE
+    bases.forEachIndexed { index, base ->
+      val attemptClient = if (index == 0 && bases.size > 1) firstCheckClient else checkClient
+      val result = checkOnce(base, key, attemptClient)
+      if (result != SubscriptionCheckResult.UNREACHABLE) return result
     }
+    return SubscriptionCheckResult.UNREACHABLE
+  }
+
+  /** One check attempt against a single [base] address. */
+  private suspend fun checkOnce(
+    base: String,
+    key: String,
+    attemptClient: OkHttpClient,
+  ): SubscriptionCheckResult {
     // 1.0.43: re-check the IP country before the request when the
     // cached answer is stale (10 min TTL) — a VPN turned on since
     // the last check bypasses the in-app proxy, so the check goes
@@ -98,7 +132,7 @@ class SubscriptionKeyChecker(
         .post(bodyJson.toRequestBody("application/json".toMediaType()))
         .build()
     return try {
-      checkClient.executeCancellable(request).use { response ->
+      attemptClient.executeCancellable(request).use { response ->
         if (!response.isSuccessful) return@use SubscriptionCheckResult.UNREACHABLE
         val body = response.body?.string().orEmpty()
         if (body.isBlank()) return@use SubscriptionCheckResult.UNREACHABLE
@@ -119,5 +153,8 @@ class SubscriptionKeyChecker(
     private const val CHECK_CONNECT_TIMEOUT_SECONDS = 10L
     private const val CHECK_READ_TIMEOUT_SECONDS = 10L
     private const val CHECK_CALL_TIMEOUT_SECONDS = 20L
+    private const val FIRST_CONNECT_TIMEOUT_SECONDS = 5L
+    private const val FIRST_READ_TIMEOUT_SECONDS = 5L
+    private const val FIRST_CALL_TIMEOUT_SECONDS = 8L
   }
 }
