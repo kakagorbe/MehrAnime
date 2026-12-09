@@ -89,6 +89,7 @@ import com.example.ui.home.components.toPersianNumber
 import com.example.ui.theme.MehrAnimeTheme
 import com.example.ui.webview.WebViewPlayerActivity
 import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -100,6 +101,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 
 @OptIn(UnstableApi::class)
@@ -239,6 +241,16 @@ class PlayerActivity : ComponentActivity() {
   private var currentSource: StreamingSource? = null
   private val excludedSources = mutableSetOf<StreamingSource>()
   private var sourceFallbackJob: Job? = null
+  // fix194: one fresh same-source re-resolve per episode attempt (a new
+  // IP-bound media token on the current route) before the failed source
+  // is excluded, plus a hard deadline for the whole re-resolve chain so
+  // the loading spinner is always bounded. The generation counter makes
+  // a re-resolve that finishes after its deadline (or after a manual
+  // retry / episode change) a no-op instead of a surprise load.
+  private var freshResolveTried = false
+  private var sourceFallbackStartedAtMs = 0L
+  private var sourceFallbackErrorRes = R.string.player_error_default
+  private var sourceFallbackGeneration = 0
   // 1.0.4: buffer watchdog — start of the current continuous BUFFERING
   // episode (elapsedRealtime, monotonic) and the job that fires when it
   // lasts too long. Null / null means "not buffering right now".
@@ -383,9 +395,19 @@ class PlayerActivity : ComponentActivity() {
     applyFullscreenMode(enabled = true)
 
     // 1.0.10: the ExoPlayer media source runs on the streaming client
-    // (60 s call timeout, no rate-limit interceptor) — the same client
-    // the resolve chain uses.
-    okHttpDataSourceFactory = OkHttpDataSource.Factory(streamingOkHttpClient)
+    // (no rate-limit interceptor) — the same client the resolve chain
+    // uses. fix194: media bytes get a copy of that client with NO call
+    // timeout. The shared 60 s call cap is right for resolve calls, but
+    // a progressive MP4 is ONE call: a 123 MB file through the adult
+    // proxy cannot finish inside 60 s, so OkHttp killed healthy media
+    // calls mid-load and the player spun through every quality.
+    // newBuilder keeps the same AdultProxySelector + authenticator, so
+    // resolve and media take the identical route and IP-bound media
+    // tokens stay valid; connect/read timeouts and the buffer watchdog
+    // still bound a dead stream.
+    val mediaOkHttpClient =
+      streamingOkHttpClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).build()
+    okHttpDataSourceFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
     val dataSourceFactory = DefaultDataSource.Factory(this, okHttpDataSourceFactory)
     trackSelector =
       DefaultTrackSelector(this).apply {
@@ -481,6 +503,11 @@ class PlayerActivity : ComponentActivity() {
             isBufferingState = true
             return
           }
+          // fix194: the terminal error card is already up (e.g. the
+          // re-resolve deadline fired) — a late error from the old
+          // stream must not restart the whole fallback chain behind it.
+          // The retry button is the way back in.
+          if (errorMessageState != null) return
           isBufferingState = false
           // 1.0.4: buffering ends here too — the watchdog clock stops; the
           // fallback load (if any) restarts it for the new quality.
@@ -678,6 +705,7 @@ class PlayerActivity : ComponentActivity() {
               val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
               selectedQualityIndexState = index
               failedQualityIndices.clear()
+              freshResolveTried = false
               loadQualityAtIndex(index, startPositionMs = resumePos)
               // Persist the user's pick as the default quality, so the next
               // episode (and the next download) starts on it.
@@ -708,6 +736,8 @@ class PlayerActivity : ComponentActivity() {
             // by an earlier fallback chain are back in play, and any
             // re-resolve still running is abandoned.
             excludedSources.clear()
+            freshResolveTried = false
+            sourceFallbackGeneration++
             sourceFallbackJob?.cancel()
             loadQualityAtIndex(selectedQualityIndexState, startPositionMs = resumePos)
           },
@@ -954,8 +984,10 @@ class PlayerActivity : ComponentActivity() {
     // is reset here too, so a slow resolve of the new episode cannot be
     // cut short by the previous episode's clock (#11, all entry paths:
     // manual prev/next as well as the auto-play Up Next path).
+    sourceFallbackGeneration++
     sourceFallbackJob?.cancel()
     excludedSources.clear()
+    freshResolveTried = false
     resetBufferingWatchdog()
     // 1. Check offline downloaded file first
     val downloadId = "${animeId}_ep_${number}_${audioType.name}"
@@ -1025,7 +1057,12 @@ class PlayerActivity : ComponentActivity() {
             episodeNumber = number
             episodeTitle = title
             currentSource = streamResult.data.activeSource
-            startSourceLevelFallback(R.string.player_error_default)
+            // fix194: a mismatched title must not get the fresh
+            // same-source re-resolve — exclude it straight away.
+            startSourceLevelFallback(
+              R.string.player_error_default,
+              allowFreshResolve = false,
+            )
             return true
           }
           val options =
@@ -1079,7 +1116,10 @@ class PlayerActivity : ComponentActivity() {
             episodeNumber = number
             episodeTitle = title
             currentSource = streamResult.data.activeSource
-            startSourceLevelFallback(R.string.player_error_default)
+            startSourceLevelFallback(
+              R.string.player_error_default,
+              allowFreshResolve = false,
+            )
             return true
           }
           if (embedLink != null) {
@@ -1589,10 +1629,28 @@ class PlayerActivity : ComponentActivity() {
     }
   }
 
+  /**
+   * fix194: the first quality keeps the full 30 s leash (slow networks
+   * are real), but once one quality has already stalled or errored at
+   * the very start of playback, the remaining links of the same resolve
+   * (same host family, same IP-bound token) get 15 s each — five links
+   * at 30 s was a 150 s spinner before any recovery even started.
+   * Mid-playback rebuffers (position past the start) keep 30 s.
+   */
+  private fun bufferingWatchdogTimeoutMs(): Long {
+    val atStart =
+      !::exoPlayer.isInitialized || exoPlayer.currentPosition <= 5_000L
+    return if (failedQualityIndices.isEmpty() || !atStart) {
+      BUFFERING_WATCHDOG_TIMEOUT_MS
+    } else {
+      FALLBACK_BUFFERING_WATCHDOG_TIMEOUT_MS
+    }
+  }
+
   private fun startBufferingWatchdogJob() {
     bufferingWatchdogJob =
       lifecycleScope.launch {
-        delay(BUFFERING_WATCHDOG_TIMEOUT_MS)
+        delay(bufferingWatchdogTimeoutMs())
         onBufferingWatchdogTimeout()
       }
   }
@@ -1617,10 +1675,11 @@ class PlayerActivity : ComponentActivity() {
     // an exit event: only act once 30s of continuous buffering really passed.
     val startedAt = bufferingStartedAtMs ?: return
     val elapsedMs = SystemClock.elapsedRealtime() - startedAt
-    if (elapsedMs < BUFFERING_WATCHDOG_TIMEOUT_MS) {
+    val timeoutMs = bufferingWatchdogTimeoutMs()
+    if (elapsedMs < timeoutMs) {
       bufferingWatchdogJob =
         lifecycleScope.launch {
-          delay(BUFFERING_WATCHDOG_TIMEOUT_MS - elapsedMs)
+          delay(timeoutMs - elapsedMs)
           onBufferingWatchdogTimeout()
         }
       return
@@ -1628,7 +1687,22 @@ class PlayerActivity : ComponentActivity() {
     if (!isBufferingState || errorMessageState != null) return
     // 1.0.10: a source-level re-resolve is already running — give it
     // another window instead of acting on the stale (exhausted) qualities.
+    // fix194: but only up to a hard deadline. Before, this re-armed
+    // forever, so a hung re-resolve (dead proxy chain, stalled source)
+    // spun the loading UI with no end and no error. Past the deadline
+    // the chain is abandoned (generation bump makes its late result a
+    // no-op) and the honest error card shows with its retry button.
     if (sourceFallbackJob?.isActive == true) {
+      val resolveElapsedMs =
+        SystemClock.elapsedRealtime() - sourceFallbackStartedAtMs
+      if (resolveElapsedMs >= SOURCE_FALLBACK_TIMEOUT_MS) {
+        sourceFallbackGeneration++
+        sourceFallbackJob?.cancel()
+        sourceFallbackJob = null
+        isBufferingState = false
+        errorMessageState = getString(sourceFallbackErrorRes)
+        return
+      }
       restartBufferingWatchdog()
       return
     }
@@ -1780,10 +1854,14 @@ class PlayerActivity : ComponentActivity() {
     return TitleNormalizer.isDuplicate(expectedTitle, served)
   }
 
-  private fun startSourceLevelFallback(@StringRes fallbackErrorRes: Int) {
+  private fun startSourceLevelFallback(
+    @StringRes fallbackErrorRes: Int,
+    allowFreshResolve: Boolean = true,
+  ) {
     if (sourceFallbackJob?.isActive == true) return
     val failedSource = currentSource
     if (failedSource == null || failedSource in excludedSources) {
+      isBufferingState = false
       errorMessageState = getString(fallbackErrorRes)
       return
     }
@@ -1791,17 +1869,45 @@ class PlayerActivity : ComponentActivity() {
     // spinner pill stays up, no error card yet.
     isBufferingState = true
     errorMessageState = null
+    // fix194: the watchdog deadline for this chain (see
+    // onBufferingWatchdogTimeout) and the error card it shows.
+    sourceFallbackErrorRes = fallbackErrorRes
+    sourceFallbackStartedAtMs = SystemClock.elapsedRealtime()
+    val generation = ++sourceFallbackGeneration
     // Re-arm (not just reset) the watchdog for the re-resolve itself: a
     // plain reset would leave no clock running while the old stream sits
     // in BUFFERING, so a hung re-resolve would spin forever. If the
-    // re-resolve outlasts the 30s window, the timeout sees the job in
-    // flight and re-arms instead of acting (see above).
+    // re-resolve outlasts the window, the timeout sees the job in
+    // flight and re-arms — up to the fix194 hard deadline (see above).
     restartBufferingWatchdog()
     sourceFallbackJob =
       lifecycleScope.launch {
+        // fix194: FIRST one fresh resolve of the SAME source, once per
+        // episode attempt. Adult media tokens are IP-bound (Eporner
+        // animation proven live): if resolve and media left through
+        // different exits (VPN bypass flipping, a dead proxy failing
+        // over to a public backup), every link of the first resolve is
+        // rejected or stalls, and excluding the source can never help —
+        // for animation it returns SourceUnavailable at once. A fresh
+        // resolve mints links bound to the route media will take now.
+        // Identity mismatches pass allowFreshResolve = false: the wrong
+        // title is excluded immediately, never re-resolved.
+        if (allowFreshResolve && !freshResolveTried) {
+          freshResolveTried = true
+          val freshOk =
+            withTimeoutOrNull(SOURCE_FALLBACK_TIMEOUT_MS) {
+              reResolveExcludingFailedSource(generation)
+            } == true
+          if (freshOk) return@launch
+          if (generation != sourceFallbackGeneration) return@launch
+        }
         excludedSources += failedSource
-        val ok = reResolveExcludingFailedSource()
-        if (!ok) {
+        val ok =
+          withTimeoutOrNull(SOURCE_FALLBACK_TIMEOUT_MS) {
+            reResolveExcludingFailedSource(generation)
+          } == true
+        if (!ok && generation == sourceFallbackGeneration) {
+          isBufferingState = false
           errorMessageState = getString(fallbackErrorRes)
         }
       }
@@ -1815,7 +1921,7 @@ class PlayerActivity : ComponentActivity() {
    * position resumes where playback stalled. The watchdog is restarted
    * by [loadQualityAtIndex] for the new stream.
    */
-  private suspend fun reResolveExcludingFailedSource(): Boolean {
+  private suspend fun reResolveExcludingFailedSource(generation: Int): Boolean {
     val detailsResult = animeRepository.getAnimeDetails(animeId, forceRefresh = false)
     val anime = (detailsResult as? NetworkResult.Success)?.data ?: return false
     val streamResult =
@@ -1835,6 +1941,9 @@ class PlayerActivity : ComponentActivity() {
     // as the first resolve; a mismatch ends the chain with the error
     // card instead of playing a different title.
     if (!servedTitleMatches(anime.displayTitle, resolved.links)) return false
+    // fix194: the chain was abandoned while resolving (deadline,
+    // manual retry, episode change) — never load over the new state.
+    if (generation != sourceFallbackGeneration) return false
     val directLinks = resolved.links.filter { it.isDirectHlsOrVideo }
     if (directLinks.isNotEmpty()) {
       val resumePos =
@@ -2191,6 +2300,16 @@ class PlayerActivity : ComponentActivity() {
     // base-URL response measured 12s in the connection test, so a 12s
     // watchdog killed streams that were merely slow, not dead.
     private const val BUFFERING_WATCHDOG_TIMEOUT_MS = 30_000L
+
+    // fix194: shorter leash for fallback links at the start of
+    // playback, after the first quality already stalled or errored
+    // (see bufferingWatchdogTimeoutMs).
+    private const val FALLBACK_BUFFERING_WATCHDOG_TIMEOUT_MS = 15_000L
+
+    // fix194: hard cap for one source-level re-resolve chain (fresh
+    // same-source resolve, then other sources). Past it the error card
+    // shows instead of an endless loading spinner.
+    private const val SOURCE_FALLBACK_TIMEOUT_MS = 60_000L
 
     private const val EXTRA_ANIME_ID = "extra_anime_id"
     private const val EXTRA_ANIME_TITLE = "extra_anime_title"
