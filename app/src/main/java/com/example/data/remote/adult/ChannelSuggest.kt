@@ -422,7 +422,24 @@ internal suspend fun SexVideoApiClient.fetchPornhubText(
       // The lite variant (bare "Pornhub" title, ~half size,
       // a handful of cards) is a bot response too.
       val lite = "<title>Pornhub</title>" in html
-      if (!gated && !lite && html.length > 20_000) return html
+      // fix206: the age-disclaimer modal ships inside every
+      // valid Pornhub page (live-probed 2026-12-10: the real
+      // /model/ntr-anime page, 728 KB, canonical + h1 correct,
+      // carries js-ageDisclaimerModal and zero pcVideoListItem
+      // cards), so the marker alone must never reject a page
+      // that proves itself. Proof first: a profile/search
+      // canonical shape plus real video links or the profile
+      // container. Only proof-less pages fall to gate/lite.
+      val proof =
+        ("/model/" in html || "/channels/" in html) &&
+          ("viewkey=" in html ||
+            "modelMostRecentVideosSection" in html ||
+            "mostRecentVideosSection" in html ||
+            "showAllChanelVideos" in html ||
+            "videoSearchResult" in html)
+      if (html.length > 20_000 && (proof || (!gated && !lite))) {
+        return html
+      }
     } catch (e: CancellationException) {
       throw e
     } catch (e: HttpStatusException) {
@@ -439,16 +456,30 @@ internal suspend fun SexVideoApiClient.suggestPornhubChannels(
   slug: String,
 ): List<AdultChannelOption> {
   return coroutineScope {
+    // fix206: each guess keeps its own budget inside the
+    // part cap, so a slow alternate form or a gated search
+    // page can no longer cancel an exact-slug success that
+    // already landed (awaitAll + outer timeout discarded it).
     val guesses =
       slugCandidates(slug).flatMap { candidate ->
         listOf(
-          async { guessPornhubProfile("model", slug, candidate) },
           async {
-            guessPornhubProfile("channels", slug, candidate)
+            withTimeoutOrNull(11_000L) {
+              guessPornhubProfile("model", slug, candidate)
+            }
+          },
+          async {
+            withTimeoutOrNull(11_000L) {
+              guessPornhubProfile("channels", slug, candidate)
+            }
           },
         )
       }
-    val uploaders = async { pornhubSearchUploaders(query) }
+    val uploaders = async {
+      withTimeoutOrNull(11_000L) {
+        pornhubSearchUploaders(query)
+      } ?: emptyList()
+    }
     AdultChannels.clean(
       guesses.awaitAll().filterNotNull() + uploaders.await(),
     )
@@ -734,20 +765,24 @@ private suspend fun SexVideoApiClient.guessProfiles(
     candidates.flatMap { candidate ->
       targets.map { (segment, kind) ->
         async {
+          // fix206: per-guess budget, like Pornhub above, so
+          // one slow candidate cannot cancel a landed success
+          // at the part cap.
+          withTimeoutOrNull(11_000L) {
           val html =
             try {
               fetchText(url(segment, candidate))
             } catch (e: CancellationException) {
               throw e
             } catch (_: Exception) {
-              return@async null
+              return@withTimeoutOrNull null
             }
           val finalSlug = canonicalSlug(html, segment)
           val proven =
             hasCards(html) &&
               (titleCarriesSlug(html, slug) ||
                 finalSlug == candidate)
-          if (!proven) return@async null
+          if (!proven) return@withTimeoutOrNull null
           val finalKind =
             targets.firstOrNull { (seg, _) ->
               canonicalSlug(html, seg) != null
@@ -756,6 +791,7 @@ private suspend fun SexVideoApiClient.guessProfiles(
             source, finalKind, finalSlug ?: candidate,
             pageLabel(html, slug), sourceLabel,
           )
+          }
         }
       }
     }
