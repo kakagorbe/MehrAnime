@@ -1,0 +1,436 @@
+package com.example.data.remote.adult
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import org.jsoup.Jsoup
+
+/**
+ * Channel / creator support for [SexVideoApiClient] (fix199
+ * work8), split out like SexVideoApiClientSources.kt so each
+ * file stays under the single-file push size cap.
+ *
+ * Vocabulary: each source's own channel index page, fetched in
+ * parallel once and cached for the session
+ * ([AdultChannelVocabularyCache]); the filter search then runs
+ * locally over the cached list, like the animation vocabulary.
+ * Live-probed 2026-12-10:
+ *  - Pornhub /channels — 36 popular channels (index page 1).
+ *  - Eporner /channels/ — the whole index, 464 channels.
+ *  - FreePornVideos — no channel index; its studio networks
+ *    (14, linked from /models/) are the channel dimension, and
+ *    /networks/<slug>/ is the proven Brazzers listing shape.
+ *  - xHamster /channels — ~1,200 channels embedded as
+ *    channelModel JSON on the index page itself.
+ *  - PornTrex /channels/ — 101 channels.
+ *  - Thumbzilla /channels/ — 40 channels.
+ *  - Tube8 — no channel index (404); /pornstars/ (21+) is its
+ *    creator dimension, /pornstar/<slug>/ the listing.
+ *  - TNAFlix /channels — 32 ranked channels on the index.
+ * RedTube (category "channels" only, no studio listing),
+ * HQPorner (403 to every probe route), XVideos/XNXX (profile
+ * videos JS-loaded, no server listing) and YouJizz (pornstars
+ * by letter, listing unproven) are deliberately NOT faked
+ * here — see the work8 report for the exact plan per source.
+ *
+ * Selection: a picked channel fetches that channel's own
+ * listing page (never a keyword search for its name), parsed
+ * with the same card parser as the source's search page, so
+ * results are restricted to the channel exactly. Several
+ * picked channels union (OR), across sources too.
+ */
+
+private data class ChannelIndex(
+  val source: SexVideoSource,
+  val kind: String,
+  val indexUrl: String,
+  val hrefMarker: String,
+  val sourceLabel: String,
+)
+
+private val CHANNEL_INDEXES =
+  listOf(
+    ChannelIndex(
+      SexVideoSource.PORNHUB, "channel",
+      "https://www.pornhub.com/channels", "/channels/", "Pornhub",
+    ),
+    ChannelIndex(
+      SexVideoSource.EPORNER, "channel",
+      "https://www.eporner.com/channels/", "/channel/", "Eporner",
+    ),
+    ChannelIndex(
+      SexVideoSource.FREEPORNVIDEOS, "network",
+      "https://www.freepornvideos.xxx/models/", "/networks/",
+      "FreePornVideos",
+    ),
+    ChannelIndex(
+      SexVideoSource.PORNTREX, "channel",
+      "https://www.porntrex.com/channels/", "/channels/",
+      "PornTrex",
+    ),
+    ChannelIndex(
+      SexVideoSource.THUMBZILLA, "channel",
+      "https://www.thumbzilla.com/channels/", "/channel/",
+      "Thumbzilla",
+    ),
+    ChannelIndex(
+      SexVideoSource.TUBE8, "pornstar",
+      "https://www.tube8.com/pornstars/", "/pornstar/", "Tube8",
+    ),
+    ChannelIndex(
+      SexVideoSource.TNAFLIX, "channel",
+      "https://www.tnaflix.com/channels", "/channel/", "TNAFlix",
+    ),
+  )
+
+/** Whole sex-video channel vocabulary (cached, parallel). */
+suspend fun SexVideoApiClient.fetchChannelVocabulary():
+  List<AdultChannelOption> {
+  AdultChannelVocabularyCache.get("sex")?.let { return it }
+  val lists =
+    coroutineScope {
+      val jobs =
+        CHANNEL_INDEXES.map { index ->
+          async {
+            try {
+              withTimeoutOrNull(
+                SexVideoApiClient.SOURCE_TIMEOUT_MS,
+              ) {
+                parseChannelIndex(index, fetchText(index.indexUrl))
+              } ?: emptyList()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
+          }
+        } +
+          async {
+            try {
+              withTimeoutOrNull(
+                SexVideoApiClient.SOURCE_TIMEOUT_MS,
+              ) {
+                parseXHamsterChannelIndex(
+                  fetchText("https://xhamster.com/channels"),
+                )
+              } ?: emptyList()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
+          }
+      jobs.awaitAll()
+    }
+  val options = AdultChannels.clean(lists.flatten())
+  AdultChannelVocabularyCache.put("sex", options)
+  return options
+}
+
+private fun parseChannelIndex(
+  index: ChannelIndex,
+  html: String,
+): List<AdultChannelOption> {
+  val doc = Jsoup.parse(html)
+  val bySlug = LinkedHashMap<String, AdultChannelOption>()
+  for (link in doc.select("a[href]")) {
+    val href = link.attr("href").trim()
+    val markerAt = href.indexOf(index.hrefMarker)
+    if (markerAt < 0) continue
+    val slug =
+      href.substring(markerAt + index.hrefMarker.length)
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .trim()
+        .lowercase()
+    // Pagination segments and nav links are not channels.
+    if (slug.isBlank() || slug.all { it.isDigit() }) continue
+    if (!slug.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+      continue
+    }
+    var label = AdultChannels.cleanLabel(link.text())
+    if (label.isBlank() || label.contains("-->") ||
+      label.length < 2
+    ) {
+      label = AdultChannels.prettifySlug(slug)
+    }
+    val option =
+      AdultChannels.sexOption(
+        source = index.source,
+        kind = index.kind,
+        slug = slug,
+        label = label,
+        sourceLabel = index.sourceLabel,
+      )
+    val existing = bySlug[slug]
+    // Index pages link each channel twice (thumb + name); keep
+    // the real name over a prettified slug / junk label.
+    if (existing == null ||
+      (existing.label == AdultChannels.prettifySlug(slug) &&
+        label != existing.label)
+    ) {
+      bySlug[slug] = option
+    }
+  }
+  return bySlug.values.toList()
+}
+
+private fun parseXHamsterChannelIndex(
+  html: String,
+): List<AdultChannelOption> {
+  val pattern =
+    Regex(
+      "\"modelName\":\"channelModel\",\"id\":[0-9]+," +
+        "\"name\":\"([^\"]+)\".*?" +
+        "\"url\":\"https://xhamster.com/channels/([a-z0-9-]+)\"",
+    )
+  val bySlug = LinkedHashMap<String, AdultChannelOption>()
+  for (match in pattern.findAll(html)) {
+    val label = AdultChannels.cleanLabel(match.groupValues[1])
+    val slug = match.groupValues[2]
+    if (label.isBlank() || slug.all { it.isDigit() }) continue
+    bySlug.getOrPut(slug) {
+      AdultChannels.sexOption(
+        source = SexVideoSource.XHAMSTER,
+        kind = "channel",
+        slug = slug,
+        label = label,
+        sourceLabel = "xHamster",
+      )
+    }
+  }
+  return bySlug.values.toList()
+}
+
+/**
+ * One page of one channel's own listing. Raw page (the caller
+ * applies query/genre/country checks and judges hasMore on
+ * it). Unsupported source/kind -> empty, never faked.
+ */
+suspend fun SexVideoApiClient.fetchChannelPage(
+  option: AdultChannelOption,
+  page: Int,
+): List<SexVideoItem> {
+  val slug = option.slug
+  val safePage = page.coerceAtLeast(1)
+  return when (option.sexVideoSource) {
+    SexVideoSource.PORNHUB ->
+      parsePornhubChannelCards(
+        fetchText(
+          "https://www.pornhub.com/channels/$slug/videos" +
+            "?page=$safePage",
+        ),
+      )
+    SexVideoSource.EPORNER ->
+      parseEpornerAnimationCards(
+        fetchText(
+          if (safePage <= 1) {
+            "https://www.eporner.com/channel/$slug/"
+          } else {
+            "https://www.eporner.com/channel/$slug/$safePage/"
+          },
+        ),
+      )
+    SexVideoSource.FREEPORNVIDEOS ->
+      parseFreePornVideosCards(
+        fetchText(
+          if (safePage <= 1) {
+            "https://www.freepornvideos.xxx/networks/$slug/"
+          } else {
+            "https://www.freepornvideos.xxx/networks/$slug/" +
+              "$safePage/"
+          },
+        ),
+      )
+    SexVideoSource.XHAMSTER ->
+      parseXHamsterObjects(
+        fetchText(
+          "https://xhamster.com/channels/$slug?page=$safePage",
+        ),
+      )
+    SexVideoSource.PORNTREX ->
+      // Verified live 2026-12-10: /channels/<slug>/2/ 404s and
+      // ?page=2 returns page 1 unchanged — the channel listing
+      // is one big page (~78 cards). Page 2+ is honestly empty
+      // so paging ends instead of repeating page 1 forever.
+      if (safePage > 1) {
+        emptyList()
+      } else {
+        parsePornTrexCards(
+          fetchText("https://www.porntrex.com/channels/$slug/"),
+        )
+      }
+    SexVideoSource.THUMBZILLA ->
+      parseThumbzillaCards(
+        fetchText(
+          "https://www.thumbzilla.com/channel/$slug/" +
+            "?page=$safePage",
+        ),
+      )
+    SexVideoSource.TUBE8 ->
+      parseTube8Cards(
+        fetchText(
+          if (option.kind == "channel") {
+            "https://www.tube8.com/channel/$slug/?page=$safePage"
+          } else {
+            "https://www.tube8.com/pornstar/$slug/?page=$safePage"
+          },
+        ),
+      )
+    SexVideoSource.TNAFLIX ->
+      parseTnaFlixCards(
+        fetchText(
+          "https://www.tnaflix.com/channel/$slug?page=$safePage",
+        ),
+      )
+    else -> emptyList()
+  }
+}
+
+/**
+ * Pornhub channel listing cards: `div.title a` carries the
+ * viewkey + title, `.duration .time` and `.views` sit in the
+ * same under-thumb block. Thumbs stay null (the /plain/
+ * transforms 403, same rule as the API parser).
+ */
+private fun SexVideoApiClient.parsePornhubChannelCards(
+  html: String,
+): List<SexVideoItem> {
+  val doc = Jsoup.parse(html)
+  val byUrl = LinkedHashMap<String, SexVideoItem>()
+  for (link in doc.select("div.title a[href]")) {
+    val href = link.attr("href").trim()
+    val viewkey =
+      href.substringAfter("viewkey=", "")
+        .substringBefore('&')
+        .substringBefore('#')
+        .trim()
+    val title = link.text().trim()
+    if (viewkey.isBlank() || title.isBlank()) continue
+    val pageUrl =
+      "https://www.pornhub.com/view_video.php?viewkey=$viewkey"
+    val block = link.parents().firstOrNull {
+      it.selectFirst(".duration .time") != null ||
+        it.selectFirst(".views") != null
+    }
+    val durationText =
+      block?.selectFirst(".duration .time")?.text().orEmpty()
+    val viewsText = block?.selectFirst(".views")?.text().orEmpty()
+    byUrl.getOrPut(pageUrl) {
+      SexVideoItem(
+        source = SexVideoSource.PORNHUB,
+        rawId = viewkey,
+        title = title,
+        pageUrl = pageUrl,
+        thumbUrl = null,
+        durationSeconds = parseDuration(durationText),
+        views = parseCompactCount(viewsText),
+        ratingPercent = null,
+        publishedAtUnix = null,
+        tags = emptyList(),
+      )
+    }
+  }
+  return byUrl.values.toList()
+}
+
+/**
+ * Channel-mode search: fetch every picked channel's listing
+ * page in parallel and union them. Query / genres / countries
+ * still apply client-side (title + tags where the source
+ * carries them) — a channel page has no server-side keyword,
+ * and dropping the other filters silently would be worse.
+ * hasMore is judged on the RAW channel pages, like search.
+ */
+suspend fun SexVideoApiClient.searchChannelVideos(
+  query: String,
+  genres: Set<String>,
+  countries: Set<String>,
+  channels: Set<AdultChannelOption>,
+  page: Int,
+  sources: Set<SexVideoSource>,
+  onPartial: ((SexVideoPage) -> Unit)?,
+  onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
+): NetworkResult<SexVideoPage> {
+  return try {
+    val picked =
+      channels.filter {
+        sources.isEmpty() || it.sexVideoSource in sources
+      }
+    if (picked.isEmpty()) {
+      return NetworkResult.Success(
+        SexVideoPage(items = emptyList(), hasMore = false),
+      )
+    }
+    val genreList =
+      genres.mapNotNull { SexVideoGenres.GENRE_BY_KEY[it] }
+    val rawPerChannel =
+      coroutineScope {
+        picked.map { channel ->
+          async {
+            try {
+              withTimeoutOrNull(
+                SexVideoApiClient.SOURCE_TIMEOUT_MS,
+              ) {
+                fetchChannelPage(channel, page)
+              } ?: emptyList()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
+          }
+        }.awaitAll()
+      }
+    val merged =
+      mergeChannelPage(rawPerChannel, query, genreList, countries)
+    onPartial?.invoke(merged)
+    NetworkResult.Success(
+      merged.copy(
+        items = strengthenTitles(merged.items, onTitlesUpdated),
+      ),
+    )
+  } catch (e: CancellationException) {
+    throw e
+  } catch (e: Exception) {
+    NetworkResult.Error(mapFailure(e))
+  }
+}
+
+private fun SexVideoApiClient.mergeChannelPage(
+  rawPerChannel: List<List<SexVideoItem>>,
+  query: String,
+  genres: List<SexVideoGenre>,
+  countries: Set<String>,
+): SexVideoPage {
+  val hasMore = rawPerChannel.any { it.isNotEmpty() }
+  val queryTokens =
+    query.lowercase().split(' ').filter { it.length >= 2 }
+  val kept =
+    rawPerChannel.flatten().filter { item ->
+      val haystack =
+        (item.title + " " + item.tags.joinToString(" "))
+          .lowercase()
+      val queryOk =
+        queryTokens.isEmpty() ||
+          queryTokens.all { it in haystack }
+      val genresOk =
+        genres.all { genre ->
+          genre.key in haystack || genre.label.lowercase() in haystack
+        }
+      val countriesOk =
+        countries.isEmpty() ||
+          countries.any { it.lowercase() in haystack }
+      queryOk && genresOk && countriesOk
+    }
+  val merged =
+    kept.distinctBy { it.pageUrl }
+      .sortedByDescending { it.views }
+  return SexVideoPage(
+    items = cheapTitles(merged, kept.map { it.title }),
+    hasMore = hasMore,
+  )
+}
