@@ -1359,10 +1359,25 @@ class AnimeRepositoryImpl(
     List<com.example.data.remote.adult.AdultChannelOption> =
     adultResolver?.animationChannelVocabulary() ?: emptyList()
 
+  override suspend fun suggestSexVideoChannels(
+    query: String,
+  ): List<com.example.data.remote.adult.AdultChannelOption> =
+    adultResolver?.suggestSexVideoChannels(query) ?: emptyList()
+
+  override suspend fun suggestAnimationChannels(
+    query: String,
+  ): List<com.example.data.remote.adult.AdultChannelOption> =
+    adultResolver?.suggestAnimationChannels(query) ?: emptyList()
+
+  override suspend fun hentaiStudioVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption> =
+    adultResolver?.hentaiStudioVocabulary() ?: emptyList()
+
   override suspend fun searchAdultCatalog(
     query: String,
     genres: Set<String>,
     brands: Set<String>,
+    studios: Set<String>,
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1372,6 +1387,7 @@ class AnimeRepositoryImpl(
       query = query,
       genres = genres,
       brands = brands,
+      studios = studios,
     )
   }
 
