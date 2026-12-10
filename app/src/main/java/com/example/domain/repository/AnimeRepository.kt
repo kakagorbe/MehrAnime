@@ -372,6 +372,15 @@ interface AnimeRepository {
   suspend fun borrowSexVideoPoster(animeId: Int): String?
 
   /**
+   * fix209 workB: details enrich for a sex video whose card is
+   * incomplete (description/tags/uploader/date/trailer/
+   * premium from its own page). Called after details emitted,
+   * never delays them; null when nothing new was learned.
+   * Default keeps other implementations compiling.
+   */
+  suspend fun enrichSexVideoDetails(animeId: Int): Anime? = null
+
+  /**
    * 1.0.49 (Fix 1): current thumbs for the given sex-video domain
    * ids, read from the registry (borrowed thumbs included) — no
    * network, no refetch. The home/section lists re-map their
