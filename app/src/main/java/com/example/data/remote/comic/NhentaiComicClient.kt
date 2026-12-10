@@ -25,6 +25,11 @@ import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -61,6 +66,11 @@ class NhentaiComicClient(
   private val searchCache = LinkedHashMap<String, Cached<ComicListPage>>()
   private val detailsCache = LinkedHashMap<String, Cached<ComicDetails>>()
   private var genreCache: Cached<List<ComicGenreOption>>? = null
+
+  // fix203: background vocabulary completion (see genreOptions).
+  private val vocabularyScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var vocabularyGrowthStarted = false
 
   override fun supports(filters: ComicFilters): Boolean {
     if (filters.type != null && filters.type != ComicType.MANGA) return false
@@ -108,11 +118,11 @@ class NhentaiComicClient(
     return try {
       // The vocabulary of every dimension, most-used first (the
       // endpoint sorts by count, 120 a page): tags, parodies,
-      // characters, artists and groups. Only the top pages are
-      // cached — the full lists run to tens of thousands and
-      // the anonymous rate limit is 15/min; the long tail is
-      // served by autocomplete suggestions instead. A failed
-      // dimension keeps the rest.
+      // characters, artists and groups. The top pages answer
+      // instantly; fix203 then completes every dimension in the
+      // background at a rate-limit-safe pace (no artificial
+      // top-120 cap), while live autocomplete stays the main
+      // long-tail path. A failed dimension keeps the rest.
       val options = ArrayList<ComicGenreOption>()
       val dimensions =
         listOf(
@@ -155,11 +165,70 @@ class NhentaiComicClient(
         return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
       genreCache = Cached(options, System.currentTimeMillis())
+      completeVocabularyInBackground(dimensions)
       NetworkResult.Success(options)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
+   * fix203: page every dimension to its real end in the
+   * background (artist 280 pages, group 213, ...), one
+   * request every few seconds so the anonymous 15/min tag
+   * rate limit is never approached. Grown options append to
+   * the genre cache; a short/empty page ends a dimension.
+   * Best-effort: failures just stop the growth, autocomplete
+   * remains the main long-tail path either way.
+   */
+  private fun completeVocabularyInBackground(
+    dimensions: List<Pair<String, ComicTagGroup>>,
+  ) {
+    if (vocabularyGrowthStarted) return
+    vocabularyGrowthStarted = true
+    vocabularyScope.launch {
+      for ((type, group) in dimensions) {
+        var page = if (group == ComicTagGroup.TAG) 3 else 2
+        var fails = 0
+        while (page < 1000) {
+          delay(4_500L)
+          val result =
+            try {
+              JSONObject(fetch("$API_BASE/tags/$type?page=$page"))
+                .optJSONArray("result") ?: JSONArray()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              if (++fails >= 3) break else continue
+            }
+          if (result.length() == 0) break
+          val grown = ArrayList<ComicGenreOption>()
+          for (i in 0 until result.length()) {
+            val tag = result.optJSONObject(i) ?: continue
+            val name = tag.optString("name").trim()
+            if (name.isBlank()) continue
+            grown.add(
+              ComicGenreOption(
+                key = "nhentai:$type:$name",
+                label = name,
+                nhentaiTagId = tag.optInt("id").takeIf { it > 0 },
+                nhentaiTagName = name,
+                group = group,
+                count = tag.optLong("count"),
+              )
+            )
+          }
+          val cache = genreCache
+          if (cache != null && grown.isNotEmpty()) {
+            genreCache =
+              Cached(cache.value + grown, cache.atMs)
+          }
+          if (result.length() < 120) break
+          page++
+        }
+      }
     }
   }
 
