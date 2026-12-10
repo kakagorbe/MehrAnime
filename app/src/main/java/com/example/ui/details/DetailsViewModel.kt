@@ -73,6 +73,7 @@ class DetailsViewModel(
   private var detailsJob: Job? = null
   private var borrowPosterJob: Job? = null
   private var enrichDetailsJob: Job? = null
+  private var enrichEpisodesJob: Job? = null
   private var libraryObserverJob: Job? = null
   private var resolveStreamJob: Job? = null
 
@@ -92,6 +93,7 @@ class DetailsViewModel(
     activeAnimeId = animeId
     detailsJob?.cancel()
     borrowPosterJob?.cancel()
+    enrichEpisodesJob?.cancel()
     detailsJob =
       viewModelScope.launch {
         _uiState.value = DetailsUiState.Loading
@@ -210,6 +212,7 @@ class DetailsViewModel(
             observeLibraryForAnime(anime.id)
             maybeBorrowPoster(anime)
             maybeEnrichDetails(anime)
+            maybeEnrichEpisodes(anime)
           }
         }
       }
@@ -300,6 +303,58 @@ class DetailsViewModel(
                   isTrailer = enriched.isTrailer,
                   isPremium = enriched.isPremium,
                 ),
+            )
+          } else {
+            current
+          }
+        }
+      }
+  }
+
+  // fix212: background episode union for normal anime — the
+  // details above already emitted from their own source; this
+  // asks the other normal sources for the same title and, when
+  // one is ahead (newest episode only it has), the list grows
+  // in place. Same pattern/guards as maybeBorrowPoster: a stale
+  // result (another anime opened meanwhile) is dropped by the
+  // id guard, a fresh load cancels the job.
+  private fun maybeEnrichEpisodes(anime: Anime) {
+    enrichEpisodesJob?.cancel()
+    val kind = SourceIds.kindOf(anime.id)
+    if (kind != SourceIds.SourceKind.FILMJOO &&
+      kind != SourceIds.SourceKind.ANIMEX &&
+      kind != SourceIds.SourceKind.BOLBOL_JAN
+    ) {
+      return
+    }
+    enrichEpisodesJob =
+      viewModelScope.launch {
+        val enriched =
+          try {
+            animeRepository.enrichNormalEpisodes(anime)
+          } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            null
+          } ?: return@launch
+        _uiState.update { current ->
+          if (current is DetailsUiState.Success &&
+            current.anime.id == anime.id
+          ) {
+            val seasons =
+              enriched.episodes.mapNotNull { it.seasonNumber }
+                .distinct().sorted()
+            current.copy(
+              anime =
+                current.anime.copy(
+                  episodes = enriched.episodes,
+                  episodesCount = enriched.episodesCount
+                    ?: current.anime.episodesCount,
+                ),
+              availableSeasons = seasons,
+              selectedSeasonNumber =
+                current.selectedSeasonNumber
+                  ?.takeIf { it in seasons }
+                  ?: seasons.firstOrNull(),
             )
           } else {
             current
