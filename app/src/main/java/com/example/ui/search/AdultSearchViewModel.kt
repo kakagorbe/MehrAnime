@@ -946,13 +946,44 @@ class AdultSearchViewModel(
         ) {
           return@launch
         }
+        // fix205: live answers stream in per source and rank
+        // ahead of equal cached matches; the cached side is
+        // recomputed at merge time so a vocabulary that grew
+        // during the wait is never overwritten by a snapshot.
+        val live = ArrayList<AdultChannelOption>()
+        fun publishLive(part: List<AdultChannelOption>) {
+          if (generation != channelGeneration) return
+          val all =
+            synchronized(live) {
+              live.addAll(part)
+              AdultChannels.clean(live)
+            }
+          val freshCached =
+            AdultChannels.search(
+              channelVocabularyOf(_uiState.value), query,
+            )
+          _uiState.update {
+            it.copy(
+              channelSuggestions =
+                AdultChannels.search(
+                  AdultChannels.merge(freshCached, all),
+                  query,
+                  liveKeys = all.map { o -> o.key }.toSet(),
+                ),
+            )
+          }
+        }
         val suggested =
           try {
             when (tab) {
               AdultSearchTab.SEX_VIDEO ->
-                animeRepository.suggestSexVideoChannels(query)
+                animeRepository.suggestSexVideoChannels(
+                  query, ::publishLive,
+                )
               AdultSearchTab.ANIMATION ->
-                animeRepository.suggestAnimationChannels(query)
+                animeRepository.suggestAnimationChannels(
+                  query, ::publishLive,
+                )
               else -> emptyList()
             }
           } catch (e: CancellationException) {
@@ -961,12 +992,17 @@ class AdultSearchViewModel(
             emptyList()
           }
         if (generation != channelGeneration) return@launch
+        val freshCached =
+          AdultChannels.search(
+            channelVocabularyOf(_uiState.value), query,
+          )
         _uiState.update {
           it.copy(
             channelSuggestions =
               AdultChannels.search(
-                AdultChannels.merge(cached, suggested),
+                AdultChannels.merge(freshCached, suggested),
                 query,
+                liveKeys = suggested.map { o -> o.key }.toSet(),
               ),
             isChannelSuggestLoading = false,
           )
