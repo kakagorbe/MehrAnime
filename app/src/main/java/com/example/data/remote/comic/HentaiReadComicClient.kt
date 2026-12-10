@@ -133,12 +133,15 @@ class HentaiReadComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlug = filters.genres.firstOrNull()?.hentaiReadSlug?.takeIf { it.isNotBlank() }
+    val genreOption = filters.genres.firstOrNull()
+    val genreSlug = genreOption?.hentaiReadSlug?.takeIf { it.isNotBlank() }
+    val genreSegment =
+      genreOption?.let { ComicVocabulary.namespaceOf(it.group) } ?: "tag"
     val popular =
       if (filters.sort == ComicSort.POPULAR) "?sortby=all_top" else ""
     return when {
       genreSlug != null ->
-        "$BASE/tag/${comicEncode(genreSlug)}" +
+        "$BASE/$genreSegment/${comicEncode(genreSlug)}" +
           if (page > 1) "/page/$page$popular" else popular
       filters.query.isNotBlank() ->
         if (page > 1) {
