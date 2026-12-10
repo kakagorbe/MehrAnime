@@ -197,18 +197,36 @@ object ComicVocabulary {
         )
         .take(limit)
     }
-    val tokens = normalizedQuery.split(' ').filter { it.isNotBlank() }
+    val tokens =
+      normalizedQuery
+        .map { if (it.isLetterOrDigit()) it else ' ' }
+        .joinToString("")
+        .split(' ')
+        .filter { it.isNotBlank() }
     return vocabulary
       .mapNotNull { option ->
         val haystack = AdultContentBlacklist.normalize(option.searchText)
-        if (!tokens.all { it in haystack }) return@mapNotNull null
+        val words =
+          haystack
+            .map { if (it.isLetterOrDigit()) it else ' ' }
+            .joinToString("")
+            .split(' ')
+            .filter { it.isNotBlank() }
+        // fix205: short tokens must start a word (no raw
+        // substring flood), longer tokens may match inside.
+        val matched =
+          tokens.all { token ->
+            words.any { it.startsWith(token) } ||
+              (token.length >= 4 && words.any { token in it })
+          }
+        if (!matched) return@mapNotNull null
         val label = AdultContentBlacklist.normalize(option.label)
         val score =
           when {
             label == normalizedQuery -> 0
             label.startsWith(normalizedQuery) -> 1
             tokens.all { token ->
-              haystack.split(' ').any { it.startsWith(token) }
+              words.any { it.startsWith(token) }
             } -> 2
             else -> 3
           }
