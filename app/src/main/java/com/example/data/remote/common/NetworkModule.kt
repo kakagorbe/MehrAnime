@@ -43,10 +43,12 @@ object NetworkModule {
       // (this application interceptor rewrites worker-host URLs to
       // the current worker, fallback to the next on failure); the
       // four Cloudflare-blocked sources (XVideos/XNXX/Eporner/
-      // xHamster + CDNs) go through the private-proxy backup via
-      // this ProxySelector. The routes are mutually exclusive per
-      // host. Normal anime stays direct. newBuilder() copies keep
-      // both (download worker, Coil, player media client).
+      // xHamster + CDNs) go through the proxy backup chain via
+      // this ProxySelector (private proxy first, ZEUS public
+      // backups tested and connected automatically if it dies).
+      // The routes are mutually exclusive per host. Normal anime
+      // stays direct. newBuilder() copies keep both (download
+      // worker, Coil, player media client).
       .proxySelector(AdultProxyBackupSelector())
       .proxyAuthenticator(AdultProxyBackupAuthenticator())
       .addInterceptor(AdultWorkerInterceptor())
