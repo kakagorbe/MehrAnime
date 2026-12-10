@@ -414,6 +414,7 @@
     <string name="filter_apply">Apply filter</string>
     <string name="filter_option_search_hint">Search options…</string>
     <string name="filter_no_options_found">No options found</string>
+    <string name="filter_show_more_options">Show more (%1$s)</string>
     <string name="filter_current_results_count">Current results: %1$s</string>
     <string name="search_filter_query_note">Genre and country do not apply to search results; clear the search to filter.</string>
 
@@ -707,6 +708,7 @@
     <string name="comic_filter_parody">Parody</string>
     <string name="comic_filter_character">Character</string>
     <string name="comic_filter_artist">Artist</string>
+    <string name="comic_filter_group">Group</string>
     <string name="comic_filter_all_tags">All tags and categories</string>
     <string name="comic_vocabulary_search_hint">Search tags, parodies, characters or artists</string>
     <string name="comic_vocabulary_loading">Loading tags…</string>
