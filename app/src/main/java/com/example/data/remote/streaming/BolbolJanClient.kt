@@ -112,6 +112,23 @@ class BolbolJanClient(
   )
 
   @Volatile private var indexEntries: List<BolbolIndexEntry>? = null
+  // fix212: when the in-memory index's DATA was fetched (disk
+  // file mtime for a disk parse, now for a download). The memory
+  // copy used to live for the whole process, so the 7-day disk
+  // TTL never applied while the app stayed alive.
+  @Volatile private var indexLoadedAtMs: Long = 0L
+  // fix212: last stale-refresh attempt, so a dead network does
+  // not retry the 28 MB download on every search.
+  @Volatile private var indexRefreshAttemptAtMs: Long = 0L
+
+  /**
+   * fix212: true when the index is already in memory and fresh
+   * — callers that must not trigger the 28 MB download (the
+   * details episode union) gate on this.
+   */
+  fun isIndexReady(): Boolean =
+    indexEntries != null &&
+      System.currentTimeMillis() - indexLoadedAtMs < INDEX_CACHE_TTL_MS
   // 1.0.3: guards ensureIndex — without it, concurrent resolves each
   // downloaded the 28 MB index while the first download was still in flight.
   private val indexMutex = Mutex()
@@ -298,7 +315,20 @@ class BolbolJanClient(
     // download the 28 MB index (3 callers = 3 downloads); now the first
     // caller downloads and the rest share the parsed result.
     return indexMutex.withLock {
-      indexEntries?.let { return@withLock it }
+      // fix212: the memory copy expires with the same TTL as
+      // the disk copy; past it the refresh below runs (disk if
+      // fresh, else download), throttled so a failed refresh
+      // serves the stale memory copy for an hour instead of
+      // re-downloading on every call.
+      indexEntries?.let { entries ->
+        val now = System.currentTimeMillis()
+        if (now - indexLoadedAtMs < INDEX_CACHE_TTL_MS ||
+          now - indexRefreshAttemptAtMs < INDEX_REFRESH_RETRY_MS
+        ) {
+          return@withLock entries
+        }
+        indexRefreshAttemptAtMs = now
+      }
 
       val diskFile = cacheDir?.let { File(it, INDEX_CACHE_FILE) }
       if (diskFile != null && diskFile.exists() &&
@@ -308,7 +338,10 @@ class BolbolJanClient(
         // fresh disk copy — a resolve that already timed out must abort
         // here instead of parsing 39k entries for nobody.
         currentCoroutineContext().ensureActive()
-        parseIndex(diskFile.inputStream().buffered()).also { indexEntries = it }
+        parseIndex(diskFile.inputStream().buffered()).also {
+          indexEntries = it
+          indexLoadedAtMs = diskFile.lastModified()
+        }
       } else {
         // 1.0.14: the index download rotates hosts and RESUMES a partial
         // tmp file with HTTP Range instead of restarting the 28 MB
@@ -325,7 +358,10 @@ class BolbolJanClient(
             currentCoroutineContext().ensureActive()
             try {
               val parsed =
-                parseIndex(tmpFile.inputStream().buffered()).also { indexEntries = it }
+                parseIndex(tmpFile.inputStream().buffered()).also {
+                  indexEntries = it
+                  indexLoadedAtMs = System.currentTimeMillis()
+                }
               // Publish atomically; the temp file is gone either way.
               if (!tmpFile.renameTo(diskFile)) tmpFile.delete()
               parsed
@@ -344,11 +380,17 @@ class BolbolJanClient(
           throw e
         } catch (e: Exception) {
           // A failed refresh must not kill search when a stale disk copy exists.
+          // fix212: a stale memory copy beats re-parsing the
+          // same stale disk file.
+          indexEntries?.let { return@withLock it }
           if (diskFile != null && diskFile.exists()) {
             // 1.0.6: same cancellation check as the fresh-disk branch —
             // the fallback parse is the same 39k-entry work.
             currentCoroutineContext().ensureActive()
-            parseIndex(diskFile.inputStream().buffered()).also { indexEntries = it }
+            parseIndex(diskFile.inputStream().buffered()).also {
+              indexEntries = it
+              indexLoadedAtMs = diskFile.lastModified()
+            }
           } else {
             throw e
           }
@@ -418,7 +460,10 @@ class BolbolJanClient(
         if (!response.isSuccessful) throw HttpStatusException(response.code)
         val body = response.body ?: throw IllegalStateException("Empty response body")
         currentCoroutineContext().ensureActive()
-        parseIndex(body.byteStream().buffered()).also { indexEntries = it }
+        parseIndex(body.byteStream().buffered()).also {
+          indexEntries = it
+          indexLoadedAtMs = System.currentTimeMillis()
+        }
       }
     }
 
@@ -774,6 +819,8 @@ class BolbolJanClient(
     // renamed onto INDEX_CACHE_FILE once complete (atomic publish).
     private const val INDEX_CACHE_TMP_FILE = "bolbol_search_index.json.tmp"
     private const val INDEX_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000L
+    // fix212: stale-index refresh retry throttle (see ensureIndex).
+    private const val INDEX_REFRESH_RETRY_MS = 60 * 60 * 1000L
     // 1.0.6: chunk size for the cancellable index download copy.
     private const val INDEX_COPY_BUFFER_SIZE = 8192
     private const val POST_CACHE_TTL_MS = 5 * 60 * 1000L
