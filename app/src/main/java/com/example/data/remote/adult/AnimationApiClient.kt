@@ -275,10 +275,13 @@ class AnimationApiClient(
   /** fix203: live model/channel suggestions for the filter. */
   suspend fun suggestChannels(
     query: String,
+    onPart: ((List<AdultChannelOption>) -> Unit)? = null,
   ): List<AdultChannelOption> =
-    suggestAnimationChannels(query, sexVideo) { url, referer ->
-      fetchText(url, referer)
-    }
+    suggestAnimationChannels(
+      query, sexVideo,
+      { url, referer -> fetchText(url, referer) },
+      onPart,
+    )
 
   private suspend fun channelVocabPart(
     block: suspend () -> List<AdultChannelOption>,
