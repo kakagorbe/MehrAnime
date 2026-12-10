@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultChannelOption
+import com.example.data.remote.adult.AdultChannels
 import com.example.data.remote.adult.AdultGenreCount
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.AnimationVocabulary
@@ -111,6 +112,10 @@ class AdultSearchViewModel(
   private val animationSeenIds = HashSet<Int>()
   private var vocabularyJob: Job? = null
   private var vocabularyGeneration = 0
+  // fix203: live channel/model suggestion job + generation,
+  // same guard shape as the animation vocabulary.
+  private var channelJob: Job? = null
+  private var channelGeneration = 0
 
   // Loaded results are kept per adult tab, together with the visible
   // window and paging state. Switching tabs used to clear the list and
@@ -343,6 +348,9 @@ class AdultSearchViewModel(
   fun selectTab(tab: AdultSearchTab) {
     val current = _uiState.value
     if (current.tab == tab) return
+    // fix203: stale channel suggestions never land on a new tab.
+    channelJob?.cancel()
+    channelGeneration++
     saveCurrentTabSnapshot(current)
     val savedHentaiGenres =
       if (current.tab == AdultSearchTab.HENTAI) current.selectedGenres else current.savedHentaiGenres
@@ -444,6 +452,9 @@ class AdultSearchViewModel(
         animationVocabularyQuery = "",
         animationVocabularySuggestions = emptyList(),
         isAnimationVocabularyLoading = false,
+        channelQuery = "",
+        channelSuggestions = emptyList(),
+        isChannelSuggestLoading = false,
         isFilterPopupOpen = false,
         isLoading =
           restoredSnapshot == null && _isUnlocked.value && tab != AdultSearchTab.COMIC,
@@ -789,6 +800,7 @@ class AdultSearchViewModel(
       loadAnimationVocabulary(_uiState.value.animationVocabularyQuery)
     }
     loadChannelVocabulary()
+    loadChannelSuggestions(_uiState.value.channelQuery)
   }
 
   /**
@@ -806,6 +818,10 @@ class AdultSearchViewModel(
           state.sexChannelVocabulary.isEmpty()
         AdultSearchTab.ANIMATION ->
           state.animationChannelVocabulary.isEmpty()
+        // fix203: hentai brands ride the catalog, but Oppai
+        // studios are fetched once for the merged group.
+        AdultSearchTab.HENTAI ->
+          state.oppaiStudioVocabulary.isEmpty()
         else -> false
       }
     if (!needsLoad || state.isChannelVocabularyLoading) return
@@ -818,6 +834,8 @@ class AdultSearchViewModel(
               animeRepository.sexVideoChannelVocabulary()
             AdultSearchTab.ANIMATION ->
               animeRepository.animationChannelVocabulary()
+            AdultSearchTab.HENTAI ->
+              animeRepository.hentaiStudioVocabulary()
             else -> emptyList()
           }
         } catch (e: CancellationException) {
@@ -837,10 +855,123 @@ class AdultSearchViewModel(
               animationChannelVocabulary = options,
               isChannelVocabularyLoading = false,
             )
+          AdultSearchTab.HENTAI ->
+            it.copy(
+              oppaiStudioVocabulary = options,
+              isChannelVocabularyLoading = false,
+            )
           else -> it.copy(isChannelVocabularyLoading = false)
         }
       }
+      // The grown vocabulary re-ranks the current query
+      // locally; live suggestions are not re-fetched for it.
+      if (_uiState.value.tab == state.tab) {
+        val current = _uiState.value
+        if (current.channelQuery.isBlank()) {
+          loadChannelSuggestions(current.channelQuery)
+        } else {
+          val cached =
+            AdultChannels.search(
+              channelVocabularyOf(current),
+              current.channelQuery,
+            )
+          _uiState.update {
+            it.copy(
+              channelSuggestions =
+                AdultChannels.search(
+                  AdultChannels.merge(
+                    cached,
+                    it.channelSuggestions,
+                  ),
+                  current.channelQuery,
+                ),
+            )
+          }
+        }
+      }
     }
+  }
+
+  /** The tab's cached channel vocabulary (never suggestions). */
+  private fun channelVocabularyOf(
+    state: AdultSearchUiState,
+  ): List<AdultChannelOption> =
+    when (state.tab) {
+      AdultSearchTab.HENTAI ->
+        state.brandCounts.map {
+          AdultChannels.brandOption(it.tag, it.count)
+        } + state.oppaiStudioVocabulary
+      AdultSearchTab.SEX_VIDEO -> state.sexChannelVocabulary
+      AdultSearchTab.ANIMATION -> state.animationChannelVocabulary
+      AdultSearchTab.COMIC -> emptyList()
+    }
+
+  /**
+   * fix203: typing in the channel filter searches the cached
+   * vocabulary instantly, then live source suggestions merge
+   * in (cache sample preferred on dedupe, blacklist already
+   * applied in the data layer). Debounced with a generation
+   * guard, exactly like the animation vocabulary. Hentai is
+   * local-only: brands + studios are already complete lists.
+   */
+  fun setChannelQuery(query: String) {
+    _uiState.update { it.copy(channelQuery = query) }
+    loadChannelSuggestions(query)
+  }
+
+  private fun loadChannelSuggestions(query: String) {
+    channelJob?.cancel()
+    val generation = ++channelGeneration
+    val tab = _uiState.value.tab
+    _uiState.update { it.copy(isChannelSuggestLoading = true) }
+    channelJob =
+      viewModelScope.launch {
+        if (query.isNotBlank()) delay(SEARCH_DEBOUNCE_MS)
+        val cached =
+          AdultChannels.search(
+            channelVocabularyOf(_uiState.value),
+            query,
+          )
+        if (generation != channelGeneration) return@launch
+        _uiState.update {
+          it.copy(
+            channelSuggestions = cached,
+            isChannelSuggestLoading =
+              query.isNotBlank() &&
+                tab != AdultSearchTab.HENTAI,
+          )
+        }
+        if (query.isBlank() || tab == AdultSearchTab.HENTAI ||
+          tab == AdultSearchTab.COMIC
+        ) {
+          return@launch
+        }
+        val suggested =
+          try {
+            when (tab) {
+              AdultSearchTab.SEX_VIDEO ->
+                animeRepository.suggestSexVideoChannels(query)
+              AdultSearchTab.ANIMATION ->
+                animeRepository.suggestAnimationChannels(query)
+              else -> emptyList()
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (generation != channelGeneration) return@launch
+        _uiState.update {
+          it.copy(
+            channelSuggestions =
+              AdultChannels.search(
+                AdultChannels.merge(cached, suggested),
+                query,
+              ),
+            isChannelSuggestLoading = false,
+          )
+        }
+      }
   }
 
   /** Toggle one channel in the popup draft (multi-select). */
@@ -1008,9 +1139,13 @@ class AdultSearchViewModel(
         animationVocabularyQuery = "",
         animationVocabularySuggestions = emptyList(),
         isAnimationVocabularyLoading = false,
+        channelQuery = "",
+        channelSuggestions = emptyList(),
+        isChannelSuggestLoading = false,
       )
     }
     vocabularyJob?.cancel()
+    channelJob?.cancel()
     refresh()
   }
 
@@ -1361,6 +1496,11 @@ class AdultSearchViewModel(
           brands =
             state.selectedChannels
               .filter { it.key.startsWith("BRAND:") }
+              .map { it.label }
+              .toSet(),
+          studios =
+            state.selectedChannels
+              .filter { it.key.startsWith("STUDIO:") }
               .map { it.label }
               .toSet(),
         )
