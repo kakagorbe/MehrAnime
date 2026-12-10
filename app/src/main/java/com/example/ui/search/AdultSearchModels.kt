@@ -113,6 +113,15 @@ data class AdultSearchUiState(
   val animationChannelVocabulary: List<AdultChannelOption> =
     emptyList(),
   val isChannelVocabularyLoading: Boolean = false,
+  // fix203: live channel/model search inside the filter —
+  // typed query, merged cache+live suggestions (cache sample
+  // preferred on dedupe), and its loading flag. The base
+  // vocabularies above are never polluted by suggestions.
+  val channelQuery: String = "",
+  val channelSuggestions: List<AdultChannelOption> = emptyList(),
+  val isChannelSuggestLoading: Boolean = false,
+  // fix203: Oppai studios merged into the hentai channel group.
+  val oppaiStudioVocabulary: List<AdultChannelOption> = emptyList(),
 ) {
   /** How many genres are active — the badge on the filter icon. */
   val activeGenreCount: Int
