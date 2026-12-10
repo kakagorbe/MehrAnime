@@ -1,5 +1,6 @@
 package com.example.ui.search
 
+import com.example.data.remote.adult.AdultChannelOption
 import com.example.data.remote.adult.AdultGenreCount
 import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.SexVideoGenres
@@ -95,6 +96,23 @@ data class AdultSearchUiState(
     emptyList(),
   val animationVocabularyQuery: String = "",
   val isAnimationVocabularyLoading: Boolean = false,
+  // fix199 work8: channel/creator filter, one «چنل» group per
+  // tab (Hanime brands / sex-video channels / animation
+  // creators). Draft until Apply, saved per tab like genres;
+  // several picked channels union. Vocabularies are fetched
+  // once when the sheet opens and searched locally inside the
+  // trigger group; hentai brands ride the catalog outcome
+  // ([brandCounts]) and need no fetch.
+  val selectedChannels: Set<AdultChannelOption> = emptySet(),
+  val draftChannels: Set<AdultChannelOption> = emptySet(),
+  val savedHentaiChannels: Set<AdultChannelOption> = emptySet(),
+  val savedSexVideoChannels: Set<AdultChannelOption> = emptySet(),
+  val savedAnimationChannels: Set<AdultChannelOption> = emptySet(),
+  val brandCounts: List<AdultGenreCount> = emptyList(),
+  val sexChannelVocabulary: List<AdultChannelOption> = emptyList(),
+  val animationChannelVocabulary: List<AdultChannelOption> =
+    emptyList(),
+  val isChannelVocabularyLoading: Boolean = false,
 ) {
   /** How many genres are active — the badge on the filter icon. */
   val activeGenreCount: Int
@@ -111,7 +129,10 @@ data class AdultSearchUiState(
 
   /** 1.0.35: genres + countries active — the badge on the filter icon. */
   val activeFilterCount: Int
-    get() = selectedGenres.size + selectedCountries.size + if (isSourceFilterActive) 1 else 0
+    get() =
+      selectedGenres.size + selectedCountries.size +
+        selectedChannels.size +
+        if (isSourceFilterActive) 1 else 0
 
   /** 1.0.35: the fixed proven sex-video genre keys for the sheet. */
   val sexVideoGenreKeys: List<String>
