@@ -389,8 +389,13 @@ suspend fun SexVideoApiClient.fetchChannelPage(
  * `ul#mostRecentVideosSection` model — header menus carry
  * unrelated premium cards, so the scope matters). The old
  * `div.title a` pattern matches zero cards on today's markup.
- * Thumbs stay null (the /plain/ transforms 403, same rule as
- * the API parser).
+ * fix211: thumbs come from the card img / a[data-poster]
+ * (signed pix-fl / pix-cdn77 /plain/ transforms). They were
+ * left null because unsigned /plain/ 403s, but live-probed
+ * 2026-12-11 the signed URLs serve 200 image/jpeg, and
+ * pix-cdn77 needs a pornhub Referer, which CoilImageConfig
+ * now sends for phncdn hosts. Black posters on Amin's phone
+ * were this null, not a load failure.
  */
 private fun SexVideoApiClient.parsePornhubChannelCards(
   html: String,
@@ -444,13 +449,24 @@ private fun SexVideoApiClient.parsePornhubChannelCards(
     val uploader =
       card.selectFirst(".usernameWrap a")?.text()?.trim()
         ?.takeIf { it.isNotBlank() }
+    // fix211: poster from the thumb img, else the preview
+    // link's data-poster (same signed transform URL).
+    val thumb =
+      card.selectFirst("img.videoThumb[src]")?.attr("src")
+        ?.takeIf { it.isNotBlank() }
+        ?: card.selectFirst("img[data-src]")?.attr("data-src")
+          ?.takeIf { it.isNotBlank() }
+        ?: card.selectFirst("a[data-poster]")
+          ?.attr("data-poster")?.takeIf { it.isNotBlank() }
+        ?: card.selectFirst("img[src]")?.attr("src")
+          ?.takeIf { it.isNotBlank() }
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
         source = SexVideoSource.PORNHUB,
         rawId = viewkey,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = null,
+        thumbUrl = validThumbUrl(thumb),
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = null,
