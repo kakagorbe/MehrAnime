@@ -56,7 +56,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.R
 import com.example.data.remote.adult.AdultChannelOption
-import com.example.data.remote.adult.AdultChannels
 import com.example.data.remote.adult.AnimationVocabularyGroup
 import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.SexVideoGenres
@@ -643,37 +642,46 @@ private fun animationOptionItem(
   )
 
 /**
- * fix199 work8: the «چنل» trigger group, shared by the three
- * video tabs. Options are the tab's real channel vocabulary
- * (Hanime brands with catalog counts / sex-video channel
- * indexes / animation creators), searched locally inside the
- * trigger like every other group. The site name rides the
- * chip label ONLY here in the sheet, so two same-named
- * channels from different sources stay distinguishable;
- * active chips outside show the channel name alone.
+ * fix199 work8 + fix203: the «چنل» trigger group, shared by
+ * the three video tabs. Typing searches the cached vocabulary
+ * AND live source suggestions (models included — a typed name
+ * finds its profile even outside the popular index), merged
+ * in the ViewModel; with externalQuery the list passed here
+ * is already filtered/ranked, so the trigger must not filter
+ * it again. The site name rides the chip label ONLY here in
+ * the sheet; active chips outside show the name alone.
  * Picked-but-unlisted options stay pinned at the top so a
- * selection never becomes invisible.
+ * selection never becomes invisible. No chip cap: rendering
+ * is incremental inside FilterTriggerGroup.
  */
 @Composable
 private fun ChannelFilterGroup(
   uiState: AdultSearchUiState,
   viewModel: AdultSearchViewModel,
 ) {
-  val vocabulary: List<AdultChannelOption> =
-    when (uiState.tab) {
-      AdultSearchTab.HENTAI ->
-        uiState.brandCounts.map {
-          AdultChannels.brandOption(it.tag, it.count)
-        }
-      AdultSearchTab.SEX_VIDEO -> uiState.sexChannelVocabulary
-      AdultSearchTab.ANIMATION ->
-        uiState.animationChannelVocabulary
-      AdultSearchTab.COMIC -> emptyList()
+  val items =
+    remember(
+      uiState.channelSuggestions,
+      uiState.draftChannels,
+      uiState.tab,
+    ) {
+      val suggestionKeys =
+        uiState.channelSuggestions.map { it.key }.toSet()
+      val pinned =
+        uiState.draftChannels.filter { it.key !in suggestionKeys }
+      (pinned + uiState.channelSuggestions).map { option ->
+        FilterSheetItem(
+          key = option.key,
+          label = option.label + " · " + option.sourceLabel,
+          count = option.count,
+          selected = option in uiState.draftChannels,
+          onToggle = { viewModel.toggleDraftChannel(option) },
+          searchText =
+            option.label + " " + option.sourceLabel + " " +
+              option.slug.replace('-', ' '),
+        )
+      }
     }
-  val listedKeys = vocabulary.map { it.key }.toSet()
-  val pinned =
-    uiState.draftChannels.filter { it.key !in listedKeys }
-  val options = pinned + vocabulary
   FilterTriggerGroup(
     title = stringResource(R.string.adult_search_filter_channel),
     icon = FilterTriggerIcon.SOURCE,
@@ -683,28 +691,14 @@ private fun ChannelFilterGroup(
       stringResource(R.string.adult_search_filter_channel_hint),
     emptyText =
       stringResource(R.string.adult_search_no_channels),
-    isLoading = uiState.isChannelVocabularyLoading,
+    externalQuery = uiState.channelQuery,
+    onExternalQueryChange = viewModel::setChannelQuery,
+    isLoading =
+      uiState.isChannelVocabularyLoading ||
+        uiState.isChannelSuggestLoading,
     loadingText =
       stringResource(R.string.adult_search_channels_loading),
-    maxVisibleItems = 80,
-    items =
-      options.map { option ->
-        FilterSheetItem(
-          key = option.key,
-          label =
-            if (uiState.tab == AdultSearchTab.HENTAI) {
-              option.label
-            } else {
-              option.label + " · " + option.sourceLabel
-            },
-          count = option.count,
-          selected = option in uiState.draftChannels,
-          onToggle = { viewModel.toggleDraftChannel(option) },
-          searchText =
-            option.label + " " + option.sourceLabel + " " +
-              option.slug.replace('-', ' '),
-        )
-      },
+    items = items,
   )
 }
 
@@ -768,7 +762,6 @@ private fun AnimationFilterGroups(
     emptyText = stringResource(R.string.animation_vocabulary_empty),
     externalQuery = uiState.animationVocabularyQuery,
     onExternalQueryChange = viewModel::setAnimationVocabularyQuery,
-    maxVisibleItems = 80,
     isLoading = uiState.isAnimationVocabularyLoading,
     loadingText = stringResource(R.string.animation_vocabulary_loading),
     items =
