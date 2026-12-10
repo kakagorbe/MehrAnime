@@ -70,6 +70,23 @@ enum class ComicLanguage {
 }
 
 /**
+ * Vocabulary group of one filter option — the comic twin of the
+ * animation vocabulary groups. TAG is the old genre dimension;
+ * PARODY / CHARACTER / ARTIST / GROUP are the dimensions Amin
+ * could not reach before (a parody like Komi-san is not a genre
+ * and never appeared in the old genre list). CATEGORY is kept
+ * for sources whose vocabulary names one.
+ */
+enum class ComicTagGroup {
+  TAG,
+  PARODY,
+  CHARACTER,
+  ARTIST,
+  GROUP,
+  CATEGORY,
+}
+
+/**
  * One genre/tag filter option. The vocabulary is the union of what
  * the live sources really offer: each source that knows the genre
  * fills its own key field (nhentai tag id/name, manhwa18 slug, and
@@ -105,7 +122,17 @@ data class ComicGenreOption(
   // 1.0.76: hdporncomics tag slug (elongated spellings kept
   // verbatim — big-breastss is the real archive slug).
   val hdPornComicsSlug: String? = null,
-)
+  /** Which vocabulary dimension this option belongs to. */
+  val group: ComicTagGroup = ComicTagGroup.TAG,
+  /** Largest real source count, 0 when no source published one. */
+  val count: Long = 0L,
+  val aliases: List<String> = emptyList(),
+  /** Fixed popular-chip rank (tag group only), null otherwise. */
+  val popularRank: Int? = null,
+) {
+  val searchText: String
+    get() = (listOf(label, key) + aliases).joinToString(" ")
+}
 
 /** The full comics search filter set. Null/empty = no restriction. */
 data class ComicFilters(
