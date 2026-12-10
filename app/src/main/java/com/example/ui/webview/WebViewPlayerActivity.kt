@@ -72,6 +72,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.LocaleHelper
 import com.example.R
 import com.example.data.local.SettingsDataStoreRepository
+import com.example.data.remote.adult.AdultWebViewWorker
 import com.example.data.remote.streaming.JsoupStreamingScraper
 import com.example.domain.model.UserSettings
 import com.example.ui.home.components.toPersianNumber
@@ -417,6 +418,9 @@ class WebViewPlayerActivity : ComponentActivity() {
           mainHandler.post { blockedAdsCountState += 1 }
           return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
         }
+        // Adult embed hosts go through the Worker (shared OkHttp);
+        // normal anime embeds return null and load direct as before.
+        AdultWebViewWorker.intercept(request)?.let { return it }
         return super.shouldInterceptRequest(view, request)
       }
     }
