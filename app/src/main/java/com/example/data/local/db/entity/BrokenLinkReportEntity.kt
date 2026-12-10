@@ -7,12 +7,11 @@ import androidx.room.PrimaryKey
 /**
  * 1.0.2: a user report that an episode would not play ("گزارش لینک خراب").
  *
- * Stored ONLY on the user's phone — there is no server receiving these
- * reports and no admin/management view for them (see NOTES.md). The table
- * exists so reports are not lost and can be sent somewhere later.
- * [sourceName] is internal only: it records which source was active when
- * playback failed, and must never be shown in the UI (source names are not
- * named in the app).
+ * The row is the on-device record; the same report is also queued by
+ * ReportSender for delivery to Amin on Telegram via the subscription
+ * Worker. [sourceName] is internal only: it records which source was
+ * active when playback failed, and must never be shown in the UI
+ * (source names are not named in the app).
  */
 @Entity(
   tableName = "broken_link_reports",
