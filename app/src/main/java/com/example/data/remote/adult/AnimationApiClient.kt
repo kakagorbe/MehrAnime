@@ -81,6 +81,10 @@ internal object AnimationBlacklist {
       "rule34video", "porn3dx", "rulevid", "xvideos", "xhamster",
       "hentaigasm", "watchhentai", "hentaimama", "eporner",
       "rule34tube", "rule34 tube",
+      // Cross-section tubes (work7): their own names are
+      // stripped from displayed tags like every other source.
+      "pornhub", "redtube", "xnxx", "porntrex", "youjizz",
+      "tube8",
     )
 
   fun normalize(value: String): String =
@@ -112,6 +116,14 @@ internal object AnimationBlacklist {
  * old route 2026-12-07. Eporner keeps its real-film identity
  * (StreamingSource.EPORNER) with the same separate-mode
  * isolation as XVideos/xHamster; rule34.tube is RULE34TUBE.
+ * Work7 (live 2026-12-10): six more real-film tubes join
+ * through their own animation filters only (Pornhub hentai
+ * category, RedTube cartoon tag, PornTrex hentai category,
+ * XNXX/YouJizz/Tube8 anchored animation search with detail-
+ * tag proof) — see SexVideoApiClient.fetchAnimationFeed.
+ * Each keeps its own StreamingSource identity, so animation
+ * domain ids (source + pageUrl) never collide with another
+ * source or with the same video in the real-film section.
  *
  * Every source is failure-isolated and time-capped; one dead
  * source contributes nothing instead of failing the row/search.
@@ -175,6 +187,7 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((AnimationPage) -> Unit)? = null,
     onTitlesUpdated: ((List<AnimationItem>) -> Unit)? = null,
   ): NetworkResult<AnimationPage> =
@@ -182,9 +195,161 @@ class AnimationApiClient(
       query = query.trim(),
       selected = selected,
       page = page,
+      channels = channels,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
     )
+
+  /**
+   * fix199 work8: animation channel/creator vocabulary —
+   * rule34video + rule34.tube model indexes (the dedicated
+   * sources' creators) plus the xHamster/Eporner channel
+   * indexes reused from the sex-video vocabulary. Cached for
+   * the session; the filter search runs locally over it.
+   * porn3dx creators, XVideos channels and the three hentai
+   * sources have no proven server listing — not faked.
+   */
+  suspend fun channelVocabulary(): List<AdultChannelOption> {
+    AdultChannelVocabularyCache.get("animation")?.let { return it }
+    val lists =
+      coroutineScope {
+        listOf(
+          async {
+            channelVocabPart {
+              parseModelIndex(
+                fetchText("$RULE34VIDEO_BASE/models/", "$RULE34VIDEO_BASE/"),
+                "RULE34VIDEO", "Rule34Video",
+              )
+            }
+          },
+          async {
+            channelVocabPart {
+              parseModelIndex(
+                fetchText("$RULE34TUBE_BASE/models/", "$RULE34TUBE_BASE/"),
+                "RULE34TUBE", "Rule34Tube",
+              )
+            }
+          },
+          async {
+            channelVocabPart {
+              sexVideo?.fetchChannelVocabulary()
+                ?.filter {
+                  it.sexVideoSource == SexVideoSource.XHAMSTER ||
+                    it.sexVideoSource == SexVideoSource.EPORNER
+                }
+                ?.map {
+                  AdultChannels.animationOption(
+                    sourceName = it.sexVideoSource!!.name,
+                    kind = it.kind,
+                    slug = it.slug,
+                    label = it.label,
+                    sourceLabel = it.sourceLabel,
+                  )
+                }
+                ?: emptyList()
+            }
+          },
+        ).awaitAll()
+      }
+    val options = AdultChannels.clean(lists.flatten())
+    AdultChannelVocabularyCache.put("animation", options)
+    return options
+  }
+
+  private suspend fun channelVocabPart(
+    block: suspend () -> List<AdultChannelOption>,
+  ): List<AdultChannelOption> =
+    try {
+      withTimeoutOrNull(SOURCE_TIMEOUT_MS) { block() }
+        ?: emptyList()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
+
+  private fun parseModelIndex(
+    html: String,
+    sourceName: String,
+    sourceLabel: String,
+  ): List<AdultChannelOption> {
+    val doc = Jsoup.parse(html)
+    val bySlug = LinkedHashMap<String, AdultChannelOption>()
+    for (link in doc.select("a[href]")) {
+      val href = link.attr("href").trim()
+      val markerAt = href.indexOf("/models/")
+      if (markerAt < 0) continue
+      val slug =
+        href.substring(markerAt + "/models/".length)
+          .substringBefore('/')
+          .substringBefore('?')
+          .substringBefore('#')
+          .trim()
+          .lowercase()
+      if (slug.isBlank() || slug.all { it.isDigit() }) continue
+      if (!slug.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+        continue
+      }
+      var label =
+        AdultChannels.cleanLabel(
+          link.selectFirst(".name")?.text()
+            ?: link.selectFirst("img")?.attr("alt")
+            ?: link.text(),
+        )
+      // The name block also carries the like/video count.
+      label = label.replace(Regex("[0-9]+$"), "").trim()
+      if (label.isBlank() || label.length < 2) {
+        label = AdultChannels.prettifySlug(slug)
+      }
+      bySlug.getOrPut(slug) {
+        AdultChannels.animationOption(
+          sourceName = sourceName,
+          kind = "model",
+          slug = slug,
+          label = label,
+          sourceLabel = sourceLabel,
+        )
+      }
+    }
+    return bySlug.values.toList()
+  }
+
+  /**
+   * One picked channel's listing as an animation source page.
+   * Dedicated-source models are animation by construction;
+   * xHamster/Eporner channel pages are NOT (a general channel
+   * mixes real film), so their items still prove animation
+   * from detail tags in verifyCandidates, exactly like the
+   * keyword-search candidates of those sources.
+   */
+  private suspend fun channelPage(
+    channel: AdultChannelOption,
+    query: String,
+    selected: List<AnimationVocabularyOption>,
+    page: Int,
+  ): SourcePage {
+    val sourceName = channel.key.split(':').getOrNull(1).orEmpty()
+    return when (sourceName) {
+      "RULE34VIDEO" ->
+        rule34VideoPage(query, selected, page, channel.slug)
+      "RULE34TUBE" ->
+        rule34TubePage(query, selected, page, channel.slug)
+      "XHAMSTER", "EPORNER" -> {
+        val client = sexVideo
+          ?: return SourcePage(emptyList(), 0, false, failed = true)
+        val raw =
+          client.fetchChannelPage(channel, page)
+            .map { it.toAnimationItem() }
+        SourcePage(
+          items = filterByQuery(raw, query),
+          rawCount = raw.size,
+          hasMore = raw.isNotEmpty() && page < 200,
+          animationProven = false,
+        )
+      }
+      else -> SourcePage(emptyList(), 0, false)
+    }
+  }
 
   fun popularVocabulary(): List<AnimationVocabularyOption> =
     vocabularyClient.popularOptions()
@@ -269,6 +434,7 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channels: Set<AdultChannelOption> = emptySet(),
     forceRefresh: Boolean = false,
     prefetchNext: Boolean = true,
     onPartial: ((AnimationPage) -> Unit)? = null,
@@ -278,7 +444,9 @@ class AnimationApiClient(
       val safePage = page.coerceAtLeast(1)
       val cleanSelected =
         selected.filter { !AnimationVocabulary.isBlocked(it) }
-      val cacheKey = pageCacheKey(query, cleanSelected, safePage)
+      val cacheKey =
+        pageCacheKey(query, cleanSelected, safePage) + "|" +
+          channels.map { it.key }.sorted().joinToString(",")
       if (!forceRefresh) {
         cachedPage(cacheKey)?.let { cached ->
           if (prefetchNext) {
@@ -330,7 +498,20 @@ class AnimationApiClient(
       }
       val pages =
         coroutineScope {
+          // fix199 work8: picked channels replace the nine-
+          // source fan-out with exactly those channels'
+          // listings (union); every item still passes the
+          // same blacklist/filter verification.
           val deferreds =
+            if (channels.isNotEmpty()) {
+              channels.map { channel ->
+                async {
+                  verifiedSource {
+                    channelPage(channel, query, cleanSelected, safePage)
+                  }
+                }
+              }
+            } else {
             listOf(
               async { verifiedSource { rule34VideoPage(query, cleanSelected, safePage) } },
               async { verifiedSource { porn3dxPage(query, cleanSelected, safePage) } },
@@ -343,7 +524,17 @@ class AnimationApiClient(
               async { verifiedSource { hentaigasmPage(query, cleanSelected, safePage) } },
               async { verifiedSource { watchHentaiPage(query, cleanSelected, safePage) } },
               async { verifiedSource { hentaiMamaPage(query, cleanSelected, safePage) } },
+              // Work7 cross-section tubes, added beside the
+              // existing sources (never replacing one); each
+              // is failure-isolated like the rest.
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.PORNHUB, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.REDTUBE, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.PORNTREX, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.XNXX, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.YOUJIZZ, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.TUBE8, query, cleanSelected, safePage) } },
             )
+            }
           var emittedDone = 0
           // 1.0.88: do not let one hung source hold the whole
           // page hostage. Once the soft deadline passes with
@@ -448,7 +639,7 @@ class AnimationApiClient(
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
         )
       storePage(cacheKey, resultPage)
-      if (prefetchNext) {
+      if (prefetchNext && channels.isEmpty()) {
         prefetchNextPage(query, cleanSelected, safePage, resultPage.hasMore)
       }
       NetworkResult.Success(resultPage)
@@ -479,10 +670,20 @@ class AnimationApiClient(
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val titleSemaphore = Semaphore(TITLE_FETCH_CONCURRENCY)
 
-  private fun cachedTitle(pageUrl: String): String? =
-    synchronized(titleCacheLock) {
-      titleCache[pageUrl]?.takeIf { it.isNotBlank() }
+  // Session title cache key: source + pageUrl. A bare pageUrl
+  // key let one section/source's strengthened title land on
+  // another card sharing the URL shape, and a blank pageUrl
+  // would have shared one slot across every blank-url card.
+  private fun titleCacheKey(item: AnimationItem): String? =
+    item.pageUrl.takeIf { it.isNotBlank() }
+      ?.let { item.source.name + "|" + it }
+
+  private fun cachedTitle(item: AnimationItem): String? {
+    val key = titleCacheKey(item) ?: return null
+    return synchronized(titleCacheLock) {
+      titleCache[key]?.takeIf { it.isNotBlank() }
     }
+  }
 
   private fun cheapTitles(
     items: List<AnimationItem>,
@@ -496,7 +697,7 @@ class AnimationApiClient(
       }
       val candidate =
         listOfNotNull(
-          cachedTitle(item.pageUrl),
+          cachedTitle(item),
           AdultTitles.prefixBorrow(item.title, candidates),
           slug,
         ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
@@ -518,11 +719,11 @@ class AnimationApiClient(
   ) {
     val weak =
       cheap.filter { AdultTitles.isWeak(it.title) }
-        .distinctBy { it.pageUrl }
+        .distinctBy { titleCacheKey(it) }
         .filter { item ->
-          synchronized(titleCacheLock) {
-            item.pageUrl !in titleCache
-          }
+          val key = titleCacheKey(item)
+          key != null &&
+            synchronized(titleCacheLock) { key !in titleCache }
         }
     if (weak.isEmpty()) return
     titleScope.launch {
@@ -587,9 +788,12 @@ class AnimationApiClient(
   private suspend fun fetchDetailsTitle(
     item: AnimationItem,
   ): String? {
-    synchronized(titleCacheLock) {
-      titleCache[item.pageUrl]?.let {
-        return it.takeIf { title -> title.isNotBlank() }
+    val cacheKey = titleCacheKey(item)
+    if (cacheKey != null) {
+      synchronized(titleCacheLock) {
+        titleCache[cacheKey]?.let {
+          return it.takeIf { title -> title.isNotBlank() }
+        }
       }
     }
     val title =
@@ -610,10 +814,12 @@ class AnimationApiClient(
       } catch (_: Exception) {
         null
       }
-    synchronized(titleCacheLock) {
-      titleCache[item.pageUrl] = title.orEmpty()
-      while (titleCache.size > MAX_CACHED_TITLES) {
-        titleCache.remove(titleCache.keys.first())
+    if (cacheKey != null) {
+      synchronized(titleCacheLock) {
+        titleCache[cacheKey] = title.orEmpty()
+        while (titleCache.size > MAX_CACHED_TITLES) {
+          titleCache.remove(titleCache.keys.first())
+        }
       }
     }
     return title
@@ -692,9 +898,9 @@ class AnimationApiClient(
   private fun hasAnimationProof(item: AnimationItem): Boolean {
     val forms =
       listOf(
-        "animation", "animated", "cartoon", "3d", "2d", "mmd",
-        "sfm", "source filmmaker", "blender", "hentai", "anime",
-        "ai generated",
+        "animation", "animated", "cartoon", "cartoons", "3d",
+        "2d", "mmd", "sfm", "source filmmaker", "blender",
+        "hentai", "anime", "animacion", "ai generated",
       )
     return item.tags.any { tag ->
       val normalized = AnimationBlacklist.normalize(tag)
@@ -851,6 +1057,7 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channelSlug: String? = null,
   ): SourcePage {
     val categoryIds =
       mapOf(
@@ -878,6 +1085,9 @@ class AnimationApiClient(
       }
     val url =
       when {
+        channelSlug != null ->
+          if (page <= 1) "$RULE34VIDEO_BASE/models/$channelSlug/"
+          else "$RULE34VIDEO_BASE/models/$channelSlug/$page/"
         query.isBlank() && selected.isEmpty() ->
           if (page <= 1) "$RULE34VIDEO_BASE/latest-updates/"
           else "$RULE34VIDEO_BASE/latest-updates/$page/"
@@ -1055,6 +1265,7 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channelSlug: String? = null,
   ): SourcePage {
     val slugs =
       selected.mapNotNull { option ->
@@ -1066,6 +1277,13 @@ class AnimationApiClient(
     val ajax: Boolean
     val served: Set<String>
     when {
+      channelSlug != null -> {
+        url =
+          if (page <= 1) "$RULE34TUBE_BASE/models/$channelSlug/"
+          else "$RULE34TUBE_BASE/models/$channelSlug/$page/"
+        ajax = false
+        served = emptySet()
+      }
       query.isBlank() && selected.isEmpty() -> {
         url =
           if (page <= 1) "$RULE34TUBE_BASE/latest-updates/"
@@ -1331,14 +1549,71 @@ class AnimationApiClient(
     )
   }
 
+  /**
+   * Work7 cross-section tube page. Category/tag-constrained
+   * sources (Pornhub, RedTube, and the PornTrex category feed)
+   * are animation-proven by the server filter itself; search-
+   * anchored sources (XNXX, YouJizz, Tube8, and PornTrex
+   * search) are not — every candidate still has to prove
+   * animation from detail tags in [verifyCandidates], so real
+   * film cannot leak in. Unproven candidates are capped at
+   * 24 so proof detail fetches stay bounded (the merge takes
+   * at most MAX_PER_SOURCE per source anyway). Selected
+   * options are never claimed as served here; they prove
+   * themselves from list/detail tags like the other tubes.
+   */
+  private suspend fun tubeAnimationPage(
+    source: SexVideoSource,
+    query: String,
+    selected: List<AnimationVocabularyOption>,
+    page: Int,
+  ): SourcePage {
+    val client = sexVideo ?: return SourcePage(emptyList(), 0, false, failed = true)
+    val result =
+      if (query.isBlank()) {
+        client.fetchAnimationFeed(source, page)
+      } else {
+        val anchored =
+          listOf(query, selected.firstOrNull()?.label.orEmpty())
+            .filter { it.isNotBlank() }.joinToString(" ")
+        client.searchAnimation(source, anchored, page)
+      }
+    val raw =
+      when (result) {
+        is NetworkResult.Success -> result.data.map { it.toAnimationItem() }
+        is NetworkResult.Error ->
+          return SourcePage(emptyList(), 0, false, failed = true)
+      }
+    val proven =
+      source == SexVideoSource.PORNHUB ||
+        source == SexVideoSource.REDTUBE ||
+        (source == SexVideoSource.PORNTREX && query.isBlank())
+    val candidates = if (proven) raw else raw.take(24)
+    return SourcePage(
+      items = filterByQuery(candidates, query),
+      rawCount = raw.size,
+      hasMore = raw.isNotEmpty() && page < 200,
+      animationProven = proven,
+    )
+  }
+
   private fun SexVideoItem.toAnimationItem(): AnimationItem =
     AnimationItem(
       source =
         when (source) {
+          SexVideoSource.XVIDEOS -> StreamingSource.XVIDEOS
           SexVideoSource.XHAMSTER -> StreamingSource.XHAMSTER
           // 1.0.84: Eporner animation keeps the EPORNER identity;
           // the old if/else silently labelled it XVIDEOS.
           SexVideoSource.EPORNER -> StreamingSource.EPORNER
+          // Work7: every cross-section tube keeps its own
+          // identity — no fall-through to another source.
+          SexVideoSource.PORNHUB -> StreamingSource.PORNHUB
+          SexVideoSource.REDTUBE -> StreamingSource.REDTUBE
+          SexVideoSource.PORNTREX -> StreamingSource.PORNTREX
+          SexVideoSource.XNXX -> StreamingSource.XNXX
+          SexVideoSource.YOUJIZZ -> StreamingSource.YOUJIZZ
+          SexVideoSource.TUBE8 -> StreamingSource.TUBE8
           else -> StreamingSource.XVIDEOS
         },
       rawId = rawId,
@@ -1587,7 +1862,10 @@ class AnimationApiClient(
           StreamingSource.RULE34TUBE -> rule34TubeDetails(item)
           StreamingSource.PORN3DX -> porn3dxDetails(item)
           StreamingSource.XVIDEOS, StreamingSource.XHAMSTER,
-          StreamingSource.EPORNER -> {
+          StreamingSource.EPORNER, StreamingSource.PORNHUB,
+          StreamingSource.REDTUBE, StreamingSource.PORNTREX,
+          StreamingSource.XNXX, StreamingSource.YOUJIZZ,
+          StreamingSource.TUBE8 -> {
             val client = sexVideo
               ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
             val sexItem = item.toSexVideoItem()
@@ -1643,7 +1921,10 @@ class AnimationApiClient(
           StreamingSource.RULE34TUBE -> rule34TubeLinks(item)
           StreamingSource.PORN3DX -> porn3dxLinks(item)
           StreamingSource.XVIDEOS, StreamingSource.XHAMSTER,
-          StreamingSource.EPORNER -> {
+          StreamingSource.EPORNER, StreamingSource.PORNHUB,
+          StreamingSource.REDTUBE, StreamingSource.PORNTREX,
+          StreamingSource.XNXX, StreamingSource.YOUJIZZ,
+          StreamingSource.TUBE8 -> {
             val details = fetchDetails(item)
             if (details is NetworkResult.Error) {
               return NetworkResult.Error(details.failure)
@@ -1789,10 +2070,18 @@ class AnimationApiClient(
     SexVideoItem(
       source =
         when (source) {
+          StreamingSource.XVIDEOS -> SexVideoSource.XVIDEOS
           StreamingSource.XHAMSTER -> SexVideoSource.XHAMSTER
           // 1.0.84: see toAnimationItem — Eporner must not fall
           // through to XVIDEOS.
           StreamingSource.EPORNER -> SexVideoSource.EPORNER
+          // Work7: cross-section tubes map back to themselves.
+          StreamingSource.PORNHUB -> SexVideoSource.PORNHUB
+          StreamingSource.REDTUBE -> SexVideoSource.REDTUBE
+          StreamingSource.PORNTREX -> SexVideoSource.PORNTREX
+          StreamingSource.XNXX -> SexVideoSource.XNXX
+          StreamingSource.YOUJIZZ -> SexVideoSource.YOUJIZZ
+          StreamingSource.TUBE8 -> SexVideoSource.TUBE8
           else -> SexVideoSource.XVIDEOS
         },
       rawId = rawId,
@@ -1810,8 +2099,35 @@ class AnimationApiClient(
     item: AnimationItem,
     base: String,
   ): AnimationDetails {
-    val html = fetchHtmlRetry(item.pageUrl, "$base/")
-    return AnimationDetails(parseKvsDetails(item, html, base))
+    return AnimationDetails(fetchKvsPage(item, base, item.pageUrl).second)
+  }
+
+  private fun kvsFreshUrl(url: String): String {
+    val separator = if ("?" in url) "&" else "?"
+    return url + separator + "cb=" + System.currentTimeMillis()
+  }
+
+  /**
+   * fix199: fetch a KVS video page and parse it, proving the page
+   * really is this video (flashvars video_id vs the id in
+   * pageUrl, checked in parseKvsDetails). A mismatch means a
+   * wrong/cached page arrived (e.g. minted through another
+   * worker exit): refetch ONCE with a cache-buster and parse
+   * again; a second mismatch propagates as an error instead of
+   * showing another video's title/tags/links.
+   */
+  private suspend fun fetchKvsPage(
+    item: AnimationItem,
+    base: String,
+    url: String,
+  ): Pair<String, AnimationItem> {
+    val html = fetchHtmlRetry(url, "$base/")
+    try {
+      return html to parseKvsDetails(item, html, base)
+    } catch (e: KvsVideoMismatchException) {
+      val freshHtml = fetchHtmlRetry(kvsFreshUrl(item.pageUrl), "$base/")
+      return freshHtml to parseKvsDetails(item, freshHtml, base)
+    }
   }
 
   private fun parseKvsDetails(
@@ -1819,7 +2135,33 @@ class AnimationApiClient(
     html: String,
     base: String,
   ): AnimationItem {
+    // fix199: identity proof. When the pageUrl (or a numeric
+    // rawId) carries the video id and flashvars reports one too,
+    // they must agree; otherwise this page is a different video
+    // (wrong/cached page) and fetchKvsPage refetches once, then
+    // errors. Sources whose URL is slug-only (rule34.tube) have
+    // no numeric id to check and skip this, as before.
+    val expectedId =
+      Regex("/videos?/([0-9]+)(?:/|$)")
+        .find(item.pageUrl)?.groupValues?.getOrNull(1)
+        ?: item.rawId.trim().takeIf { raw ->
+          raw.isNotEmpty() && raw.all { ch -> ch.isDigit() }
+        }
+    val pageId = flashvarsVideoId(html)
+    if (expectedId != null && pageId != null && expectedId != pageId) {
+      throw KvsVideoMismatchException()
+    }
     val doc = Jsoup.parse(html, base)
+    // fix199: tags come ONLY from this video's flashvars
+    // (video_categories + video_tags), shared by every KVS
+    // source (rule34video / rule34.tube / rulevid). The old
+    // page-global a[href*=/categories/], a[href*=/tags/] sweep
+    // also collected trending/related cards' tags (live
+    // 2026-12-10: 32 unrelated tags on a video with 5 real
+    // ones), which polluted details and could blacklist-block
+    // or genre-prove an item on another video's tags. When
+    // flashvars carries neither field, keep the card's own tags
+    // rather than scraping the page.
     val tags = LinkedHashSet<String>()
     for (field in listOf("video_categories", "video_tags")) {
       flashvarsValue(html, field)
@@ -1828,16 +2170,27 @@ class AnimationApiClient(
         ?.filter { it.isNotBlank() }
         ?.let { tags.addAll(it) }
     }
-    for (link in doc.select("a[href*=/categories/], a[href*=/tags/]")) {
-      val text = link.text().trim()
-      if (text.isNotBlank() && text.length <= 60) tags.add(text)
-    }
+    if (tags.isEmpty()) tags.addAll(item.tags)
     // 1.0.84: RAW detail tags checked BEFORE cleanTags strips
     // blocked ones; the old post-clean check could never fire.
     // Applies to rule34video/rulevid too — the intended
     // blacklist behavior, now real. Blocked answers NotFound
     // via mapFailure.
     if (AnimationBlacklist.isBlockedTags(tags.toList())) {
+      throw AnimationBlockedException()
+    }
+    // fix199: the real page title replaces the card title
+    // (flashvars video_title first, then h1.title_video).
+    // Before, details kept the possibly weak/truncated card
+    // title forever, and title strengthening could never
+    // improve a KVS card. A blocked page title blocks the item
+    // here too, so the links path is covered as well.
+    val pageTitle =
+      firstNonBlank(
+        flashvarsValue(html, "video_title"),
+        doc.selectFirst("h1.title_video")?.text(),
+      )?.let { cleanTitle(it) }?.takeIf { it.isNotBlank() }
+    if (pageTitle != null && AnimationBlacklist.isBlockedText(pageTitle)) {
       throw AnimationBlockedException()
     }
     val description =
@@ -1856,6 +2209,7 @@ class AnimationApiClient(
         ?: flashvarsValue(html, "video_duration")?.toIntOrNull()
         ?: item.durationSeconds
     return item.copy(
+      title = pageTitle ?: item.title,
       posterUrl = poster?.takeIf { it.startsWith("http") } ?: item.posterUrl,
       durationSeconds = duration,
       tags = AnimationBlacklist.cleanTags(tags.toList()),
@@ -1867,8 +2221,15 @@ class AnimationApiClient(
     item: AnimationItem,
     base: String,
   ): List<StreamLink> {
-    val html = fetchHtmlRetry(item.pageUrl, "$base/")
-    val details = parseKvsDetails(item, html, base)
+    // fix199: fetch the page FRESH on every play (cache-buster,
+    // same as rule34.tube): the v-acctoken in the stream URLs is
+    // bound to the exit IP that fetched the page (live
+    // 2026-12-10: only the quality minted through the current
+    // worker answered 206, the rest 403; switching worker
+    // invalidates earlier links). A cached page would hand out
+    // tokens for a previous exit.
+    val (html, details) =
+      fetchKvsPage(item, base, kvsFreshUrl(item.pageUrl))
     if (AnimationBlacklist.isBlockedTags(details.tags)) {
       throw AnimationBlockedException()
     }
@@ -1896,19 +2257,23 @@ class AnimationApiClient(
           audioType = StreamAudioType.PERSIAN_SUB,
           source = item.source,
           headers = adultHeaders(item.pageUrl),
-          matchedTitle = item.title,
+          matchedTitle = details.title,
           downloadUrl = url,
         ),
       )
     }
-    return links
+    // fix199: highest quality first (within the 720p cap applied
+    // above and again in resolveStreams), so the first link is
+    // always the best playable one.
+    return links.sortedByDescending { qualityHeight(it.qualityLabel) ?: 0 }
   }
 
   private suspend fun rule34TubeDetails(
     item: AnimationItem,
   ): AnimationDetails {
-    val html = fetchHtmlRetry(item.pageUrl, "$RULE34TUBE_BASE/")
-    return AnimationDetails(parseKvsDetails(item, html, RULE34TUBE_BASE))
+    return AnimationDetails(
+      fetchKvsPage(item, RULE34TUBE_BASE, item.pageUrl).second,
+    )
   }
 
   /**
@@ -1922,12 +2287,11 @@ class AnimationApiClient(
    * alt fields are read anyway and the 720p cap still applies.
    */
   private suspend fun rule34TubeLinks(item: AnimationItem): List<StreamLink> {
-    val separator = if ("?" in item.pageUrl) "&" else "?"
-    val freshUrl =
-      item.pageUrl + separator + "cb=" + System.currentTimeMillis()
-    val html = fetchHtmlRetry(freshUrl, "$RULE34TUBE_BASE/")
-    // Raw detail-tag blacklist check (throws when blocked).
-    parseKvsDetails(item, html, RULE34TUBE_BASE)
+    // Raw detail-tag/title blacklist check inside
+    // parseKvsDetails (throws when blocked); fix199 also proves
+    // identity there and refetches once on a mismatch.
+    val (html, details) =
+      fetchKvsPage(item, RULE34TUBE_BASE, kvsFreshUrl(item.pageUrl))
     val licenseCode = flashvarsValue(html, "license_code").orEmpty()
     val fields =
       listOf(
@@ -1955,12 +2319,15 @@ class AnimationApiClient(
           audioType = StreamAudioType.PERSIAN_SUB,
           source = item.source,
           headers = adultHeaders(item.pageUrl),
-          matchedTitle = item.title,
+          matchedTitle = details.title,
           downloadUrl = url,
         ),
       )
     }
-    return links
+    // fix199: highest quality first (within the 720p cap applied
+    // above and again in resolveStreams), so the first link is
+    // always the best playable one.
+    return links.sortedByDescending { qualityHeight(it.qualityLabel) ?: 0 }
   }
 
   /**
@@ -2290,6 +2657,9 @@ class AnimationApiClient(
 
   private class AnimationBlockedException : Exception()
 
+  /** fix199: flashvars video_id disagrees with the pageUrl id. */
+  private class KvsVideoMismatchException : Exception()
+
   // ------------------------------------------------------------------
   // Helpers
   // ------------------------------------------------------------------
@@ -2474,14 +2844,30 @@ class AnimationApiClient(
   }
 
   private fun flashvarsValue(html: String, field: String): String? {
+    // fix199: an escaped quote inside the value (a title with an
+    // apostrophe) must not truncate it, and the field name needs
+    // a word boundary so e.g. video_url never matches the tail
+    // of a longer field name.
     val single =
-      Regex(field + "\\s*:\\s*'([^']*)'")
+      Regex("(?<![A-Za-z0-9_])" + field + "\\s*:\\s*'((?:\\\\.|[^'\\\\])*)'")
         .find(html)?.groupValues?.getOrNull(1)
-    if (!single.isNullOrBlank()) return single.replace("\\/","/")
+    if (!single.isNullOrBlank()) return unescapeFlashvars(single)
     val double =
-      Regex(field + "\\s*:\\s*\"([^\"]*)\"")
+      Regex("(?<![A-Za-z0-9_])" + field + "\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
         .find(html)?.groupValues?.getOrNull(1)
-    return double?.replace("\\/","/")?.takeIf { it.isNotBlank() }
+    return double?.let { unescapeFlashvars(it) }?.takeIf { it.isNotBlank() }
+  }
+
+  private fun unescapeFlashvars(value: String): String =
+    value.replace("\\/", "/").replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\")
+
+  /** fix199: flashvars video_id, quoted or bare numeric. */
+  private fun flashvarsVideoId(html: String): String? {
+    flashvarsValue(html, "video_id")?.trim()
+      ?.takeIf { raw -> raw.isNotEmpty() && raw.all { ch -> ch.isDigit() } }
+      ?.let { return it }
+    return Regex("(?<![A-Za-z0-9_])video_id\\s*:\\s*([0-9]+)")
+      .find(html)?.groupValues?.getOrNull(1)
   }
 
   private fun jsonLdString(html: String, field: String): String? =
@@ -2507,6 +2893,7 @@ class AnimationApiClient(
   private fun mapFailure(e: Exception): NetworkFailure =
     when (e) {
       is AnimationBlockedException -> NetworkFailure.NotFound(e)
+      is KvsVideoMismatchException -> NetworkFailure.ParsingError(e)
       is UnknownHostException -> NetworkFailure.NoInternet(e)
       is SocketTimeoutException -> NetworkFailure.Timeout(e)
       is HttpStatusException ->
