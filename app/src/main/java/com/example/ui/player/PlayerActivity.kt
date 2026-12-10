@@ -49,7 +49,7 @@ import com.example.data.download.detectContainerOf
 import com.example.data.download.extractPersianSidecar
 import com.example.data.download.findSubtitleSidecar
 import com.example.data.local.db.dao.DownloadDao
-import com.example.data.remote.common.AdultProxyHosts
+import com.example.data.remote.common.AdultHosts
 import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.isAdultSource
 import com.example.data.remote.adult.AnimationApiClient
@@ -399,9 +399,9 @@ class PlayerActivity : ComponentActivity() {
     // uses. fix194: media bytes get a copy of that client with NO call
     // timeout. The shared 60 s call cap is right for resolve calls, but
     // a progressive MP4 is ONE call: a 123 MB file through the adult
-    // proxy cannot finish inside 60 s, so OkHttp killed healthy media
+    // worker cannot finish inside 60 s, so OkHttp killed healthy media
     // calls mid-load and the player spun through every quality.
-    // newBuilder keeps the same AdultProxySelector + authenticator, so
+    // newBuilder keeps the same worker interceptor, so
     // resolve and media take the identical route and IP-bound media
     // tokens stay valid; connect/read timeouts and the buffer watchdog
     // still bound a dead stream.
@@ -1688,7 +1688,7 @@ class PlayerActivity : ComponentActivity() {
     // 1.0.10: a source-level re-resolve is already running — give it
     // another window instead of acting on the stale (exhausted) qualities.
     // fix194: but only up to a hard deadline. Before, this re-armed
-    // forever, so a hung re-resolve (dead proxy chain, stalled source)
+    // forever, so a hung re-resolve (dead worker list, stalled source)
     // spun the loading UI with no end and no error. Past the deadline
     // the chain is abandoned (generation bump makes its late result a
     // no-op) and the honest error card shows with its retry button.
@@ -1885,7 +1885,7 @@ class PlayerActivity : ComponentActivity() {
         // fix194: FIRST one fresh resolve of the SAME source, once per
         // episode attempt. Adult media tokens are IP-bound (Eporner
         // animation proven live): if resolve and media left through
-        // different exits (VPN bypass flipping, a dead proxy failing
+        // different exits (VPN bypass flipping, a dead worker failing
         // over to a public backup), every link of the first resolve is
         // rejected or stalls, and excluding the source can never help —
         // for animation it returns SourceUnavailable at once. A fresh
@@ -1995,17 +1995,17 @@ class PlayerActivity : ComponentActivity() {
     val option = qualityOptions.getOrNull(index) ?: return
     errorMessageState = null
     isBufferingState = true
-    // 1.0.41: adult playback bytes can come from hosts the static proxy
+    // 1.0.41: adult playback bytes can come from hosts the static worker
     // list does not know (embed-page MP4 hosts, rotated CDNs) — remember
-    // this adult stream's host so the selector routes it through the
-    // proxy. Gated on the current source: normal anime never lands here.
+    // this adult stream's host so the interceptor routes it through
+    // the worker. Gated on the current source: normal anime never lands here.
     if (currentSource?.isAdultSource == true) {
-      AdultProxyHosts.rememberStreamHost(option.url)
+      AdultHosts.rememberStreamHost(option.url, currentSource)
       // 1.0.60: the separate subtitle lives on its own host (HStream
       // .ass / Oppai .vtt) — register it too, so the subtitle
       // download in openWithExternalPlayer is routed through the
-      // adult proxy like the stream itself.
-      AdultProxyHosts.rememberStreamHost(option.subtitleUrl)
+      // adult worker like the stream itself.
+      AdultHosts.rememberStreamHost(option.subtitleUrl, currentSource)
     }
     // 1.0.4: a new load is a new buffering episode — restart the watchdog
     // clock for it (placed after the null return: no media, no watchdog).
