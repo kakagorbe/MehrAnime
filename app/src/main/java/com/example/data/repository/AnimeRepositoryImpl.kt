@@ -1446,6 +1446,12 @@ class AnimeRepositoryImpl(
     return adultResolver?.borrowSexVideoPoster(animeId)
   }
 
+  override suspend fun enrichSexVideoDetails(animeId: Int): Anime? {
+    // fix209 workB: details-page only, sex videos only.
+    if (SourceIds.kindOf(animeId) != SourceIds.SourceKind.SEXVIDEO) return null
+    return adultResolver?.enrichSexVideoDetails(animeId)
+  }
+
   override suspend fun getSexVideoThumbs(domainIds: Collection<Int>): Map<Int, String> {
     if (domainIds.isEmpty()) return emptyMap()
     return adultResolver?.sexVideoThumbs(domainIds) ?: emptyMap()
