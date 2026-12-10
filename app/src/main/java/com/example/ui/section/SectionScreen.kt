@@ -271,9 +271,9 @@ fun SectionScreen(
               // the full title (the poster grid cut it to 2 lines).
               itemsIndexed(
                 items = uiState.items,
-                key = { _, anime -> "section_wide_${anime.id}" },
+                key = { _, anime -> "section_wide_${viewModel.kind.name}_${anime.id}" },
               ) { _, anime ->
-                val sharedKey = "section_poster_${anime.id}"
+                val sharedKey = "section_${viewModel.kind.name}_poster_${anime.id}"
                 AnimationWideCard(
                   anime = anime,
                   sharedKey = sharedKey,
@@ -287,14 +287,14 @@ fun SectionScreen(
             val rows = uiState.items.chunked(3)
             itemsIndexed(
               items = rows,
-              key = { _, row -> "section_grid_${row.first().id}_${row.sumOf { it.id }}" },
+              key = { _, row -> "section_grid_${viewModel.kind.name}_" + row.joinToString("_") { it.id.toString() } },
             ) { _, rowItems ->
               Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
               ) {
                 rowItems.forEach { anime ->
-                  val sharedKey = "section_poster_${anime.id}"
+                  val sharedKey = "section_${viewModel.kind.name}_poster_${anime.id}"
                   AnimePosterGridCard(
                     anime = anime,
                     showEpisodeBadge = false,
