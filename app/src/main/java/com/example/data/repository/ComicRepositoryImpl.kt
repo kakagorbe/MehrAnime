@@ -5,6 +5,7 @@ import com.example.data.local.db.dao.ComicContinueReadingDao
 import com.example.data.local.db.entity.ComicChapterProgressEntity
 import com.example.data.local.db.entity.ComicContinueReadingEntity
 import com.example.data.remote.comic.ComicSourceClient
+import com.example.data.remote.comic.ComicVocabulary
 import com.example.data.remote.comic.parseComicId
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
@@ -16,7 +17,9 @@ import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicListPage
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.repository.ComicRepository
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +31,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 1.0.71: merged comics catalogue + local reading progress.
@@ -45,6 +50,7 @@ class ComicRepositoryImpl(
   private val clients: List<ComicSourceClient>,
   private val continueReadingDao: ComicContinueReadingDao,
   private val chapterProgressDao: ComicChapterProgressDao,
+  private val vocabularyCacheDir: File? = null,
 ) : ComicRepository {
 
   // 1.0.88: speed. Fifteen sources answered in parallel but
@@ -64,11 +70,13 @@ class ComicRepositoryImpl(
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val prefetching = HashSet<String>()
   private var genreOptionsCache: List<ComicGenreOption>? = null
+  private var genreOptionsCacheAtMs: Long = 0L
+  private var vocabularyRefreshing = false
 
   private fun pageCacheKey(filters: ComicFilters, page: Int): String =
     filters.query.trim().lowercase() + "|" +
       (filters.type?.name ?: "") + "|" +
-      filters.genres.map { it.label }.sorted().joinToString(",") + "|" +
+      filters.genres.map { it.key }.sorted().joinToString(",") + "|" +
       (filters.country?.name ?: "") + "|" +
       (filters.status?.name ?: "") + "|" +
       (filters.language?.name ?: "") + "|" +
@@ -328,12 +336,113 @@ class ComicRepositoryImpl(
     )
   }
 
+  /**
+   * The merged comic vocabulary (tag / parody / character /
+   * artist / group), on the animation pattern: fixed popular
+   * chips instantly, the full vocabulary cached on disk for a
+   * week, refreshed in the background when stale — a filter
+   * opening never waits on the refresh, and the blacklist is
+   * applied to the whole vocabulary before it is cached or
+   * shown.
+   */
+  override fun popularVocabulary(): List<ComicGenreOption> =
+    ComicVocabulary.popularOptions
+
+  override suspend fun searchVocabulary(
+    query: String,
+  ): List<ComicGenreOption> {
+    val vocabulary = cachedVocabulary()
+    kickVocabularyRefreshIfStale()
+    return ComicVocabulary.search(vocabulary, query)
+  }
+
+  override suspend fun suggestVocabulary(
+    query: String,
+  ): List<ComicGenreOption> {
+    if (query.isBlank()) return emptyList()
+    val results =
+      coroutineScope {
+        clients.map { client ->
+          async {
+            withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+              client.suggestVocabulary(query)
+            } ?: NetworkResult.Success(emptyList())
+          }
+        }.map { it.await() }
+      }
+    val suggested =
+      results
+        .filterIsInstance<NetworkResult.Success<List<ComicGenreOption>>>()
+        .flatMap { it.data }
+        .map { ComicVocabulary.completeSlugs(it) }
+    return ComicVocabulary.merge(emptyList(), suggested)
+      .sortedByDescending { it.count }
+  }
+
   override suspend fun getGenreOptions(): NetworkResult<List<ComicGenreOption>> {
-    // 1.0.88: the merged vocabulary is process-cached after the
-    // first success; each source is capped so one hung client
-    // cannot hold the filter sheet (completeness still wins
-    // over the straggler cut here — no cut, only the cap).
-    genreOptionsCache?.let { return NetworkResult.Success(it) }
+    val cached = cachedVocabularyOrNull()
+    if (cached != null) {
+      kickVocabularyRefreshIfStale()
+      return NetworkResult.Success(cached)
+    }
+    val fetched = fetchVocabulary()
+    if (fetched.isEmpty()) {
+      return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+    }
+    storeVocabulary(fetched)
+    return NetworkResult.Success(fetched)
+  }
+
+  /** Memory cache, else disk cache loaded once, else popular. */
+  private fun cachedVocabulary(): List<ComicGenreOption> =
+    cachedVocabularyOrNull() ?: ComicVocabulary.popularOptions
+
+  private fun cachedVocabularyOrNull(): List<ComicGenreOption>? {
+    genreOptionsCache?.let { return it }
+    val disk = loadVocabularyDiskCache() ?: return null
+    genreOptionsCache = disk.first
+    genreOptionsCacheAtMs = disk.second
+    return disk.first
+  }
+
+  @Synchronized
+  private fun kickVocabularyRefreshIfStale() {
+    val fresh =
+      genreOptionsCache != null &&
+        System.currentTimeMillis() - genreOptionsCacheAtMs <
+          VOCABULARY_CACHE_TTL_MS
+    if (fresh || vocabularyRefreshing) return
+    vocabularyRefreshing = true
+    prefetchScope.launch {
+      try {
+        val fetched = fetchVocabulary()
+        if (fetched.size >= MIN_USEFUL_VOCABULARY) {
+          storeVocabulary(fetched)
+        }
+      } catch (_: Exception) {
+        // Stale cache stays usable; next opening retries.
+      } finally {
+        synchronized(this@ComicRepositoryImpl) {
+          vocabularyRefreshing = false
+        }
+      }
+    }
+  }
+
+  private fun storeVocabulary(options: List<ComicGenreOption>) {
+    genreOptionsCache = options
+    genreOptionsCacheAtMs = System.currentTimeMillis()
+    saveVocabularyDiskCache(options)
+  }
+
+  /**
+   * One vocabulary fetch: every source's dimension indexes in
+   * parallel (capped, partial success kept), merged by
+   * canonical group+label with every serving key retained,
+   * slug-completed for the mirrors, blacklist-filtered inside
+   * the merge, popular chips folded in so their rank survives.
+   */
+  private suspend fun fetchVocabulary(): List<ComicGenreOption> {
     val results =
       coroutineScope {
         clients.map { client ->
@@ -341,75 +450,134 @@ class ComicRepositoryImpl(
             withTimeoutOrNull(SOURCE_TIMEOUT_MS) { client.genreOptions() }
               ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
           }
-        }
-          .map { it.await() }
+        }.map { it.await() }
       }
     val successes =
       results.filterIsInstance<NetworkResult.Success<List<ComicGenreOption>>>()
-    if (successes.isEmpty()) {
-      val failure =
-        results.filterIsInstance<NetworkResult.Error>().firstOrNull()?.failure
-          ?: NetworkFailure.Unknown()
-      return NetworkResult.Error(failure)
+    if (successes.isEmpty()) return emptyList()
+    var merged = ComicVocabulary.popularOptions
+    for (result in successes) {
+      merged =
+        ComicVocabulary.merge(
+          merged,
+          result.data.map { ComicVocabulary.completeSlugs(it) },
+        )
     }
-    // One option per genre: a genre several sources know carries
-    // every source key, so picking it searches all of them. Labels
-    // are normalised for the merge only (e-hentai namespaces and
-    // 3hentai's "(female)"/"(male)" suffixes name the same genre
-    // the other sources list plainly); the shown label stays the
-    // first source's own wording.
-    val byLabel = LinkedHashMap<String, ComicGenreOption>()
-    for (option in successes.flatMap { it.data }) {
-      val key = genreMergeKey(option.label)
-      val existing = byLabel[key]
-      byLabel[key] =
-        if (existing == null) {
-          option
-        } else {
-          existing.copy(
-            nhentaiTagId = existing.nhentaiTagId ?: option.nhentaiTagId,
-            nhentaiTagName = existing.nhentaiTagName ?: option.nhentaiTagName,
-            manhwaSlug = existing.manhwaSlug ?: option.manhwaSlug,
-            ehentaiTag = existing.ehentaiTag ?: option.ehentaiTag,
-            threeHentaiSlug = existing.threeHentaiSlug ?: option.threeHentaiSlug,
-            hentaiFoxSlug = existing.hentaiFoxSlug ?: option.hentaiFoxSlug,
-            mangaDistrictSlug =
-              existing.mangaDistrictSlug ?: option.mangaDistrictSlug,
-            doujinsTagId = existing.doujinsTagId ?: option.doujinsTagId,
-            imhentaiSlug = existing.imhentaiSlug ?: option.imhentaiSlug,
-            nhentaiToSlug = existing.nhentaiToSlug ?: option.nhentaiToSlug,
-            nhentaiXxxSlug = existing.nhentaiXxxSlug ?: option.nhentaiXxxSlug,
-            hentaiEraSlug = existing.hentaiEraSlug ?: option.hentaiEraSlug,
-            multpornSlug = existing.multpornSlug ?: option.multpornSlug,
-            hentaiReadSlug =
-              existing.hentaiReadSlug ?: option.hentaiReadSlug,
-            threeHentaiToSlug =
-              existing.threeHentaiToSlug ?: option.threeHentaiToSlug,
-            hdPornComicsSlug =
-              existing.hdPornComicsSlug ?: option.hdPornComicsSlug,
-          )
-        }
+    return merged.sortedWith(
+      compareBy<ComicGenreOption> { it.popularRank ?: Int.MAX_VALUE }
+        .thenByDescending { it.count }
+        .thenBy { it.label.lowercase() }
+    )
+  }
+
+  private fun loadVocabularyDiskCache(): Pair<List<ComicGenreOption>, Long>? {
+    val dir = vocabularyCacheDir ?: return null
+    return try {
+      val file = File(dir, VOCABULARY_CACHE_FILE)
+      if (!file.isFile) return null
+      val root = JSONObject(file.readText(Charsets.UTF_8))
+      val savedAt = root.optLong("savedAtMs", 0L)
+      val array = root.optJSONArray("options") ?: return null
+      val options = ArrayList<ComicGenreOption>(array.length())
+      for (i in 0 until array.length()) {
+        val obj = array.optJSONObject(i) ?: continue
+        val option = vocabularyOptionFromJson(obj) ?: continue
+        // The blacklist runs again on load: a cache written
+        // before a list change never shows a blocked item.
+        if (!ComicVocabulary.isBlocked(option)) options.add(option)
+      }
+      if (options.isEmpty()) null else options to savedAt
+    } catch (_: Exception) {
+      null
     }
-    // imhentai.to and nhentai.to publish no popular-tags page, so
-    // their clients return no vocabulary of their own; both use
-    // the standard nhentai tag slugs, so an option merged from
-    // the other sources gets their slug by slugifying the label.
-    // 1.0.74: 3hentai.to and hentairead share that tag-slug
-    // vocabulary. A slug that does not exist there simply
-    // returns an empty page from that source — the merge never
-    // fakes a match.
-    val completed = byLabel.values.map { option ->
-      val slug = genreSlugOf(option.label)
-      option.copy(
-        imhentaiSlug = option.imhentaiSlug ?: slug,
-        nhentaiToSlug = option.nhentaiToSlug ?: slug,
-        threeHentaiToSlug = option.threeHentaiToSlug ?: slug,
-        hentaiReadSlug = option.hentaiReadSlug ?: slug,
-      )
+  }
+
+  private fun saveVocabularyDiskCache(options: List<ComicGenreOption>) {
+    val dir = vocabularyCacheDir ?: return
+    try {
+      dir.mkdirs()
+      val array = JSONArray()
+      options.forEach { array.put(vocabularyOptionToJson(it)) }
+      val root =
+        JSONObject()
+          .put("savedAtMs", System.currentTimeMillis())
+          .put("options", array)
+      File(dir, VOCABULARY_CACHE_FILE).writeText(root.toString(), Charsets.UTF_8)
+    } catch (_: Exception) {
+      // A failed cache write only means the next opening
+      // refreshes again; vocabulary still answers from memory.
     }
-    val sorted = completed.sortedBy { it.label.lowercase() }
-    genreOptionsCache = sorted
-    return NetworkResult.Success(sorted)
+  }
+
+  private fun vocabularyOptionToJson(option: ComicGenreOption): JSONObject =
+    JSONObject()
+      .put("key", option.key)
+      .put("label", option.label)
+      .put("group", option.group.name)
+      .put("count", option.count)
+      .put("aliases", JSONArray(option.aliases))
+      .put("popularRank", option.popularRank ?: JSONObject.NULL)
+      .put("nhentaiTagId", option.nhentaiTagId ?: JSONObject.NULL)
+      .put("nhentaiTagName", option.nhentaiTagName ?: JSONObject.NULL)
+      .put("manhwaSlug", option.manhwaSlug ?: JSONObject.NULL)
+      .put("ehentaiTag", option.ehentaiTag ?: JSONObject.NULL)
+      .put("threeHentaiSlug", option.threeHentaiSlug ?: JSONObject.NULL)
+      .put("hentaiFoxSlug", option.hentaiFoxSlug ?: JSONObject.NULL)
+      .put("mangaDistrictSlug", option.mangaDistrictSlug ?: JSONObject.NULL)
+      .put("doujinsTagId", option.doujinsTagId ?: JSONObject.NULL)
+      .put("imhentaiSlug", option.imhentaiSlug ?: JSONObject.NULL)
+      .put("nhentaiToSlug", option.nhentaiToSlug ?: JSONObject.NULL)
+      .put("nhentaiXxxSlug", option.nhentaiXxxSlug ?: JSONObject.NULL)
+      .put("hentaiEraSlug", option.hentaiEraSlug ?: JSONObject.NULL)
+      .put("multpornSlug", option.multpornSlug ?: JSONObject.NULL)
+      .put("hentaiReadSlug", option.hentaiReadSlug ?: JSONObject.NULL)
+      .put("threeHentaiToSlug", option.threeHentaiToSlug ?: JSONObject.NULL)
+      .put("hdPornComicsSlug", option.hdPornComicsSlug ?: JSONObject.NULL)
+
+  private fun vocabularyOptionFromJson(
+    obj: JSONObject,
+  ): ComicGenreOption? {
+    val key = obj.optString("key").trim()
+    val label = obj.optString("label").trim()
+    if (key.isBlank() || label.isBlank()) return null
+    val aliases = ArrayList<String>()
+    val aliasArray = obj.optJSONArray("aliases")
+    if (aliasArray != null) {
+      for (i in 0 until aliasArray.length()) {
+        aliasArray.optString(i).trim()
+          .takeIf { it.isNotBlank() }
+          ?.let { aliases.add(it) }
+      }
+    }
+    fun nullableString(name: String): String? =
+      obj.optString(name).trim().takeIf { it.isNotBlank() && it != "null" }
+    return ComicGenreOption(
+      key = key,
+      label = label,
+      nhentaiTagId = obj.optInt("nhentaiTagId", -1).takeIf { it > 0 },
+      nhentaiTagName = nullableString("nhentaiTagName"),
+      manhwaSlug = nullableString("manhwaSlug"),
+      ehentaiTag = nullableString("ehentaiTag"),
+      threeHentaiSlug = nullableString("threeHentaiSlug"),
+      hentaiFoxSlug = nullableString("hentaiFoxSlug"),
+      mangaDistrictSlug = nullableString("mangaDistrictSlug"),
+      doujinsTagId = obj.optInt("doujinsTagId", -1).takeIf { it > 0 },
+      imhentaiSlug = nullableString("imhentaiSlug"),
+      nhentaiToSlug = nullableString("nhentaiToSlug"),
+      nhentaiXxxSlug = nullableString("nhentaiXxxSlug"),
+      hentaiEraSlug = nullableString("hentaiEraSlug"),
+      multpornSlug = nullableString("multpornSlug"),
+      hentaiReadSlug = nullableString("hentaiReadSlug"),
+      threeHentaiToSlug = nullableString("threeHentaiToSlug"),
+      hdPornComicsSlug = nullableString("hdPornComicsSlug"),
+      group =
+        runCatching {
+          ComicTagGroup.valueOf(obj.optString("group"))
+        }.getOrDefault(ComicTagGroup.TAG),
+      count = obj.optLong("count", 0L),
+      aliases = aliases,
+      popularRank = obj.optInt("popularRank", -1).takeIf { it >= 0 },
+    )
   }
 
   override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
@@ -418,7 +586,16 @@ class ComicRepositoryImpl(
     val client =
       clients.firstOrNull { it.kind == kind }
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    return client.details(sourceKey)
+    val result = client.details(sourceKey)
+    // Identity guard: a details payload whose own id is not the
+    // requested comic id must never render under this card.
+    if (
+      result is NetworkResult.Success &&
+        result.data.summary.id != comicId
+    ) {
+      return NetworkResult.Error(NetworkFailure.NotFound())
+    }
+    return result
   }
 
   override suspend fun getChapter(
@@ -430,7 +607,14 @@ class ComicRepositoryImpl(
     val client =
       clients.firstOrNull { it.kind == kind }
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    return client.chapter(sourceKey, chapterId)
+    val result = client.chapter(sourceKey, chapterId)
+    if (
+      result is NetworkResult.Success &&
+        result.data.comicId != comicId
+    ) {
+      return NetworkResult.Error(NetworkFailure.NotFound())
+    }
+    return result
   }
 
   override fun observeContinueReading(
@@ -516,30 +700,6 @@ class ComicRepositoryImpl(
   }
 
   /**
-   * Merge key for one genre label: lowercased, e-hentai namespace
-   * prefix ("female:", "male:", "other:", …) and 3hentai's
-   * trailing "(female)"/"(male)" stripped, so the same genre from
-   * different vocabularies lands on one filter chip.
-   */
-  private fun genreMergeKey(label: String): String {
-    var key = label.trim().lowercase()
-    val colon = key.indexOf(':')
-    if (colon in 1..12) key = key.substring(colon + 1).trim()
-    for (suffix in listOf(" (female)", " (male)")) {
-      if (key.endsWith(suffix)) key = key.dropLast(suffix.length).trim()
-    }
-    return key
-  }
-
-  /** Label -> nhentai-style tag slug ("Big Breasts" -> "big-breasts"). */
-  private fun genreSlugOf(label: String): String? {
-    val slug = genreMergeKey(label)
-      .replace(Regex("[^a-z0-9]+"), "-")
-      .trim('-')
-    return slug.takeIf { it.isNotBlank() }
-  }
-
-  /**
    * Cross-source duplicate key for one title: bracketed segments
    * (artist credits, [English], [Digital], parody in parentheses)
    * and punctuation are dropped, so the same gallery listed by
@@ -572,6 +732,9 @@ class ComicRepositoryImpl(
     const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
     const val MAX_CACHED_PAGES = 24
     const val PREFETCH_DELAY_MS = 1_500L
+    const val VOCABULARY_CACHE_FILE = "comic_vocabulary.json"
+    const val VOCABULARY_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+    const val MIN_USEFUL_VOCABULARY = 200
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
