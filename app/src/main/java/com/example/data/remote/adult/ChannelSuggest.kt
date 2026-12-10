@@ -57,6 +57,15 @@ private object ChannelIndexGrowth {
 
   @Synchronized
   fun mark(key: String): Boolean = started.add(key)
+
+  // fix209: a finished growth run unmarks itself, so after
+  // the grown tail expires (TTL) the next vocabulary fetch
+  // regrows it instead of the tail being lost for the
+  // whole process.
+  @Synchronized
+  fun unmark(key: String) {
+    started.remove(key)
+  }
 }
 
 /** Kick the sex-video index growth once per session. */
@@ -125,6 +134,7 @@ internal fun SexVideoApiClient.startSexChannelIndexGrowth() {
         delay(1_200L)
       }
     }
+    ChannelIndexGrowth.unmark("sex")
   }
 }
 
@@ -178,6 +188,7 @@ internal fun startAnimationChannelIndexGrowth(
         delay(1_200L)
       }
     }
+    ChannelIndexGrowth.unmark("animation")
   }
 }
 
@@ -195,9 +206,10 @@ suspend fun SexVideoApiClient.suggestChannels(
   // fix205: each source streams in as it lands; the slowest
   // source no longer holds every faster answer hostage.
   fun part(
+    timeoutMs: Long = 12_000L,
     block: suspend () -> List<AdultChannelOption>,
   ): suspend () -> List<AdultChannelOption> = {
-    val options = suggestPart(block)
+    val options = suggestPart(timeoutMs, block)
     if (options.isNotEmpty()) {
       onPart?.invoke(AdultChannels.clean(options))
     }
@@ -206,7 +218,12 @@ suspend fun SexVideoApiClient.suggestChannels(
   val jobs =
     coroutineScope {
       listOf(
-        async { part { suggestPornhubChannels(query, slug) }() },
+        // fix207: Pornhub profile pages are huge and often
+        // truncated/lite; it gets a longer streaming budget
+        // while every other source shows meanwhile.
+        async {
+          part(25_000L) { suggestPornhubChannels(query, slug) }()
+        },
         async { part { suggestTube8Channels(slug) }() },
         async { part { suggestTnaFlixChannels(slug) }() },
         async { part { suggestRedTubeChannels(query) }() },
@@ -249,9 +266,10 @@ internal suspend fun suggestAnimationChannels(
       )
     }
   fun part(
+    timeoutMs: Long = 12_000L,
     block: suspend () -> List<AdultChannelOption>,
   ): suspend () -> List<AdultChannelOption> = {
-    val options = suggestPart(block)
+    val options = suggestPart(timeoutMs, block)
     if (options.isNotEmpty()) {
       onPart?.invoke(AdultChannels.clean(options))
     }
@@ -285,7 +303,7 @@ internal suspend fun suggestAnimationChannels(
         // animation options; their listings still prove
         // animation from detail tags, like Pornhub in fix203.
         async {
-          part {
+          part(25_000L) {
             sexVideo?.suggestPornhubChannels(query, slug)
               ?.asAnimation() ?: emptyList()
           }()
@@ -350,12 +368,14 @@ internal suspend fun suggestAnimationChannels(
 }
 
 private suspend fun suggestPart(
+  timeoutMs: Long = 12_000L,
   block: suspend () -> List<AdultChannelOption>,
 ): List<AdultChannelOption> =
   try {
     // fix205: a suggestion source gets 12s, not the 20s
     // listing cap; streaming shows the rest meanwhile.
-    withTimeoutOrNull(12_000L) { block() } ?: emptyList()
+    // fix207: Pornhub passes 25s (see callers).
+    withTimeoutOrNull(timeoutMs) { block() } ?: emptyList()
   } catch (e: CancellationException) {
     throw e
   } catch (_: Exception) {
@@ -415,7 +435,9 @@ internal suspend fun SexVideoApiClient.fetchPornhubText(
   var notFound = 0
   repeat(attempts) {
     try {
-      val html = fetchText(url)
+      // fix207: keep truncated bodies — the partial page
+      // already carries canonical/h1/viewkeys.
+      val html = fetchTextTolerant(url)
       val gated =
         "js-ageDisclaimerModal" in html ||
           "ageDisclaimer" in html && "pcVideoListItem" !in html
@@ -437,7 +459,28 @@ internal suspend fun SexVideoApiClient.fetchPornhubText(
             "mostRecentVideosSection" in html ||
             "showAllChanelVideos" in html ||
             "videoSearchResult" in html)
-      if (html.length > 20_000 && (proof || (!gated && !lite))) {
+      // fix207: the lite profile variant (bare "Pornhub"
+      // title, zero viewkeys, live-probed on Pussy NTR4)
+      // still proves itself by its canonical profile path
+      // plus an h1 — existence and label are all a
+      // suggestion needs. A missing model canonicalizes to
+      // /pornstars, never to /model/<slug>.
+      val liteProof =
+        (canonicalSlug(html, "model") != null ||
+          canonicalSlug(html, "channels") != null) &&
+          "<h1" in html
+      // fix207: a bounce to the home page (canonical root,
+      // live-probed on both the model and the search URL)
+      // is a bot response, never an answer: retry instead
+      // of accepting it and finding no uploader.
+      val homeBounce =
+        Jsoup.parse(html)
+          .selectFirst("link[rel=canonical]")
+          ?.attr("href")?.trimEnd('/')
+          .equals("https://www.pornhub.com")
+      if (!homeBounce && html.length > 20_000 &&
+        (proof || liteProof || (!gated && !lite))
+      ) {
         return html
       }
     } catch (e: CancellationException) {
@@ -456,33 +499,50 @@ internal suspend fun SexVideoApiClient.suggestPornhubChannels(
   slug: String,
 ): List<AdultChannelOption> {
   return coroutineScope {
-    // fix206: each guess keeps its own budget inside the
-    // part cap, so a slow alternate form or a gated search
-    // page can no longer cancel an exact-slug success that
-    // already landed (awaitAll + outer timeout discarded it).
-    val guesses =
-      slugCandidates(slug).flatMap { candidate ->
-        listOf(
-          async {
-            withTimeoutOrNull(11_000L) {
-              guessPornhubProfile("model", slug, candidate)
-            }
-          },
-          async {
-            withTimeoutOrNull(11_000L) {
-              guessPornhubProfile("channels", slug, candidate)
-            }
-          },
-        )
+    // fix207: exact slug first, alone with the uploader
+    // search. The old shape fired seven parallel Pornhub
+    // fetches (three slug forms x model/channel + search),
+    // each retrying huge pages inside an 11s budget — the
+    // hammering itself fed the lite/truncated responses
+    // and the exact model (NTR Anime) starved. Alternate
+    // forms only run when the exact wave found nothing.
+    val exactModel = async {
+      withTimeoutOrNull(22_000L) {
+        guessPornhubProfile("model", slug, slug)
       }
+    }
+    val exactChannel = async {
+      withTimeoutOrNull(22_000L) {
+        guessPornhubProfile("channels", slug, slug)
+      }
+    }
     val uploaders = async {
-      withTimeoutOrNull(11_000L) {
+      withTimeoutOrNull(22_000L) {
         pornhubSearchUploaders(query)
       } ?: emptyList()
     }
-    AdultChannels.clean(
-      guesses.awaitAll().filterNotNull() + uploaders.await(),
+    val firstWave = AdultChannels.clean(
+      listOfNotNull(exactModel.await(), exactChannel.await()) +
+        uploaders.await(),
     )
+    if (firstWave.isNotEmpty()) return@coroutineScope firstWave
+    val alternates =
+      slugCandidates(slug).filter { it != slug }
+        .flatMap { candidate ->
+          listOf(
+            async {
+              withTimeoutOrNull(11_000L) {
+                guessPornhubProfile("model", slug, candidate)
+              }
+            },
+            async {
+              withTimeoutOrNull(11_000L) {
+                guessPornhubProfile("channels", slug, candidate)
+              }
+            },
+          )
+        }
+    AdultChannels.clean(alternates.awaitAll().filterNotNull())
   }
 }
 
@@ -540,7 +600,10 @@ private suspend fun SexVideoApiClient.pornhubSearchUploaders(
   val html =
     fetchPornhubText(
       "https://www.pornhub.com/video/search?search=" +
-        encode(query.trim().lowercase()),
+        encode(
+          AdultChannels.transliterateFa(query)
+            .trim().lowercase()
+        ),
       attempts = 5,
     ) ?: return emptyList()
   val tokens =
@@ -577,8 +640,11 @@ private suspend fun SexVideoApiClient.pornhubSearchUploaders(
     val words =
       AdultChannels.searchWords(label) +
         AdultChannels.searchWords(slug)
+    // fix209: one transposed letter still keeps the real
+    // uploader (the search page itself is the bound, so
+    // this cannot flood the sheet).
     if (!tokens.all {
-        AdultChannels.tokenMatches(it, words)
+        AdultChannels.tokenMatchesFuzzy(it, words)
       }
     ) {
       continue
@@ -602,7 +668,8 @@ private suspend fun SexVideoApiClient.fetchAyloText(
 ): String? {
   repeat(3) {
     try {
-      val html = fetchText(url)
+      // fix207: partial bodies prove profiles too.
+      val html = fetchTextTolerant(url)
       if (html.length > 30_000) return html
     } catch (e: CancellationException) {
       throw e
@@ -685,9 +752,16 @@ internal suspend fun SexVideoApiClient.suggestTnaFlixChannels(
  * name. A missing slug (404, redirect to the index, or a
  * generic page without the name) yields nothing.
  */
-/** Hyphenated, underscored and joined slug forms. */
+/** Hyphenated, underscored, dotted and joined slug forms. */
 private fun slugCandidates(slug: String): List<String> =
-  listOf(slug, slug.replace('-', '_'), slug.replace("-", ""))
+  listOf(
+    slug,
+    slug.replace('-', '_'),
+    // fix208: some models live under a dotted slug
+    // ("first.last") that no hyphen form ever proves.
+    slug.replace('-', '.'),
+    slug.replace("-", ""),
+  )
     .filter { it.length >= 2 }
     .distinct()
 
@@ -706,7 +780,9 @@ private fun canonicalSlug(html: String, segment: String): String? {
       .lowercase()
   return slug.takeIf {
     it.isNotBlank() &&
-      it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' }
+      it.all { c ->
+        c.isLetterOrDigit() || c == '-' || c == '_' || c == '.'
+      }
   }
 }
 
@@ -721,7 +797,12 @@ private fun pageLabel(html: String, slug: String): String {
   val tokens = slug.split('-').filter { it.isNotBlank() }
   fun carries(text: String): Boolean {
     val words = AdultChannels.searchWords(text)
-    return tokens.all { AdultChannels.tokenMatches(it, words) }
+    // fix209: fuzzy, so a proven profile reached through a
+    // transposed-letter slug shows its real h1 label, not
+    // the prettified typo.
+    return tokens.all {
+      AdultChannels.tokenMatchesFuzzy(it, words)
+    }
   }
   val heading =
     doc.selectFirst("h1")?.text()?.trim().orEmpty()
@@ -771,7 +852,8 @@ private suspend fun SexVideoApiClient.guessProfiles(
           withTimeoutOrNull(11_000L) {
           val html =
             try {
-              fetchText(url(segment, candidate))
+              // fix207: partial bodies prove profiles too.
+              fetchTextTolerant(url(segment, candidate))
             } catch (e: CancellationException) {
               throw e
             } catch (_: Exception) {
@@ -927,7 +1009,7 @@ internal suspend fun SexVideoApiClient.suggestRedTubeChannels(
   query: String,
 ): List<AdultChannelOption> {
   val slug =
-    query.trim().lowercase()
+    AdultChannels.transliterateFa(query).trim().lowercase()
       .replace(Regex("[^a-z0-9.]+"), "+")
       .trim('+')
   if (slug.length < 2) return emptyList()
@@ -1004,26 +1086,47 @@ internal fun SexVideoApiClient.parseRedTubeStarCards(
   return byUrl.values.toList()
 }
 
-/** YouJizz alphabetical index, cached per letter for the session. */
+/**
+ * YouJizz alphabetical index, cached per letter.
+ * fix209: same 6 h TTL as the channel vocabulary — the
+ * letter page used to be cached for the whole process,
+ * so renamed/removed models never refreshed.
+ */
 private object YouJizzLetterCache {
   private val byLetter =
-    HashMap<Char, List<AdultChannelOption>>()
+    HashMap<Char, Pair<Long, List<AdultChannelOption>>>()
 
   @Synchronized
-  fun get(letter: Char): List<AdultChannelOption>? = byLetter[letter]
+  fun get(letter: Char): List<AdultChannelOption>? {
+    val entry = byLetter[letter] ?: return null
+    if (System.currentTimeMillis() - entry.first >=
+      AdultChannelVocabularyCache.TTL_MS
+    ) {
+      byLetter.remove(letter)
+      return null
+    }
+    return entry.second
+  }
 
   @Synchronized
   fun put(letter: Char, options: List<AdultChannelOption>) {
-    if (options.isNotEmpty()) byLetter[letter] = options
+    if (options.isNotEmpty()) {
+      byLetter[letter] = System.currentTimeMillis() to options
+    }
   }
 }
 
 internal suspend fun SexVideoApiClient.suggestYouJizzChannels(
   query: String,
 ): List<AdultChannelOption> {
+  // fix208: the first LATIN letter, not the first character
+  // — "ntr" with a leading bracket, "123 ntr" still find the N index.
+  // fix209: transliterate first, so a Persian keyboard
+  // ("انیمه" -> "anime") reaches the A index too.
+  val latinQuery = AdultChannels.transliterateFa(query)
   val letter =
-    query.trim().firstOrNull()?.uppercaseChar()
-      ?.takeIf { it in 'A'..'Z' } ?: return emptyList()
+    latinQuery.firstOrNull { it in 'a'..'z' || it in 'A'..'Z' }
+      ?.uppercaseChar() ?: return emptyList()
   val cached = YouJizzLetterCache.get(letter)
   val letterOptions =
     cached ?: run {
@@ -1056,7 +1159,7 @@ internal suspend fun SexVideoApiClient.suggestYouJizzChannels(
       YouJizzLetterCache.put(letter, options)
       options
     }
-  return AdultChannels.search(letterOptions, query)
+  return AdultChannels.search(letterOptions, latinQuery)
 }
 
 /**
