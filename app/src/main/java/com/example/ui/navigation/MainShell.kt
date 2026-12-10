@@ -30,7 +30,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,18 +56,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.local.SettingsDataStoreRepository
 import com.example.data.local.db.MehrAnimeDatabase
-import com.example.data.remote.common.AdultProxyConfigHolder
-import com.example.data.remote.common.AdultProxyState
+import com.example.data.remote.common.AdultProxyBackup
+import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.ConnectivityProbe
 import com.example.data.remote.common.NetworkModule
-import com.example.data.remote.common.ProxyEndpoint
 import com.example.data.remote.common.VpnDetector
-import com.example.data.remote.common.ZeusProxyList
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.AnimationApiClient
-import com.example.data.remote.adult.AdultWebViewProxy
 import com.example.data.remote.adult.HanimeApiClient
 import com.example.data.remote.adult.HanimeWebSigner
 import com.example.data.remote.adult.HStreamApiClient
@@ -166,53 +160,19 @@ fun MainShell(
     }
   }
 
-  // 1.0.43: VPN bypass — when the detector flips it, the WebView
-  // override below must be re-applied (cleared while bypassed), so
-  // the bypass is a key of the proxy effect.
-  val proxyBypassActive by AdultProxyConfigHolder.bypassActiveFlow.collectAsState()
+  // Adult traffic via Worker: on entry, refresh the worker list
+  // (cached list + random pick already applied in MehrAnimeApp) and
+  // run the IP-country check — a non-Iranian IP (VPN on) turns the
+  // worker off and adult traffic goes direct through the VPN.
+  LaunchedEffect(Unit) {
+    launch { VpnDetector.refreshIfStale() }
+    launch { AdultWorkerManager.refreshList() }
+  }
 
-  // 1.0.41: adult proxy — push the live Settings into the proxy
-  // holder (and the WebView override) whenever the toggle/address/
-  // country/selection changes. The OkHttp selector reads the holder
-  // per request, so a flip applies to the next adult request with
-  // no restart. An unparsable address degrades to proxy OFF, never
-  // a crash. The cached ZEUS list for the saved country is loaded
-  // here too (no network), so the fallback chain works even when
-  // Settings is never opened.
-  // 1.0.43: also pushes the auto-detect flag and runs the IP-country
-  // check (non-blocking — the first check takes up to ~3 s and must
-  // not delay the cached ZEUS list load below). Turning auto-detect
-  // OFF clears the bypass at once (plain 1.0.41 behaviour).
-  LaunchedEffect(
-    settings.adultProxyEnabled,
-    settings.adultProxyAddress,
-    settings.backupProxyCountry,
-    settings.backupProxySelection,
-    settings.autoDetectVpn,
-    proxyBypassActive,
-  ) {
-    val state =
-      AdultProxyState(
-        enabled = settings.adultProxyEnabled,
-        primary = ProxyEndpoint.parse(settings.adultProxyAddress),
-        country = settings.backupProxyCountry,
-        selectedBackup = ProxyEndpoint.parse(settings.backupProxySelection),
-        countryProxies = AdultProxyConfigHolder.current.countryProxies,
-      )
-    NetworkModule.updateAdultProxyState(state)
-    AdultProxyConfigHolder.updateAutoDetect(settings.autoDetectVpn)
-    if (!settings.autoDetectVpn) {
-      AdultProxyConfigHolder.updateBypass(false)
-    } else {
-      launch { VpnDetector.refreshIfStale() }
-    }
-    // webViewEndpoint() is bypass-aware (null while bypassed), so a
-    // bypass flip clears the override here, and a flip back applies it.
-    AdultWebViewProxy.ensureForSign(state.webViewEndpoint())
-    withContext(Dispatchers.IO) {
-      val cached = ZeusProxyList.loadCached(appContext, settings.backupProxyCountry)
-      if (cached != null) NetworkModule.updateBackupProxies(cached)
-    }
+  // Private-proxy backup (four Cloudflare-blocked sources only):
+  // push the saved address; the selector reads it per request.
+  LaunchedEffect(settings.adultProxyAddress) {
+    AdultProxyBackup.updateAddress(settings.adultProxyAddress)
   }
 
   // 1.0.43: a network change (VPN on/off, WiFi/mobile switch) only
@@ -367,7 +327,7 @@ fun MainShell(
     }
 
   // 1.0.71: comics repository — comic clients on the shared
-  // streaming client (adult-proxy selector routes them), progress
+  // streaming client (worker interceptor routes them), progress
   // in its own Room tables. A later source is one more client in
   // this list (1.0.72 added e-hentai, 3hentai, hentaifox and
   // mangadistrict; 1.0.73 added doujins and the four mirrors;
