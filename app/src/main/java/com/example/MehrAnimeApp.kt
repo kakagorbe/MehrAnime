@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import com.example.data.remote.common.AdultProxyBackup
 import com.example.data.remote.common.AdultProxyBackupJvmAuthenticator
 import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.DiagLogger
@@ -25,8 +26,12 @@ class MehrAnimeApp : Application() {
     // Adult traffic via Cloudflare Worker: load the cached worker
     // list, pick one at random, re-read the repo file in background.
     AdultWorkerManager.init(this)
-    // SOCKS5 login for the private-proxy backup, if its saved
-    // address carries credentials (no-op otherwise).
+    // Proxy backup for the four Cloudflare-blocked sources: load
+    // the cached ZEUS lists + last healthy backup. The private
+    // proxy stays first; recovery only runs if it dies.
+    AdultProxyBackup.init(this)
+    // SOCKS5 login for the proxy chain, if an endpoint carries
+    // credentials (no-op otherwise).
     AdultProxyBackupJvmAuthenticator.install()
   }
 }
