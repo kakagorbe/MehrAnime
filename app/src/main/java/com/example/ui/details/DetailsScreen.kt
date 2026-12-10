@@ -554,6 +554,56 @@ fun DetailsScreen(
             }
           }
 
+          // fix209 workB: sex-video enrich row — trailer/premium
+          // label, uploader, upload date. Only what is known
+          // shows; nothing is guessed.
+          if (
+            anime.isTrailer || anime.isPremium ||
+            !anime.uploaderName.isNullOrBlank() ||
+            anime.publishedAtUnix != null
+          ) {
+            item(key = "details_sexvideo_meta") {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                if (anime.isTrailer || anime.isPremium) {
+                  Text(
+                    text = stringResource(
+                      if (anime.isPremium) {
+                        R.string.details_premium_label
+                      } else {
+                        R.string.details_trailer_label
+                      },
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+                anime.uploaderName?.takeIf { it.isNotBlank() }?.let {
+                  Text(
+                    text = stringResource(
+                      R.string.details_uploader_label, it,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                  )
+                }
+                anime.publishedAtUnix?.let { unix ->
+                  val dateText =
+                    java.text.SimpleDateFormat(
+                      "yyyy/MM/dd", java.util.Locale.US,
+                    ).format(java.util.Date(unix * 1000L))
+                  Text(
+                    text = stringResource(
+                      R.string.details_upload_date_label, dateText,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                  )
+                }
+              }
+            }
+          }
+
 
           // 1.0.29: season selection, under the hero. The chips are the
           // in-page selector (one per season of THIS anime, shown only
