@@ -45,12 +45,6 @@ jsoup = "1.18.3"
 workRuntime = "2.10.0"
 lottieCompose = "6.6.2"
 paletteKtx = "1.0.0"
-# 1.0.41: androidx.webkit for the adult-proxy WebView override
-# (ProxyController — the Hanime signer loads vendor.js in a WebView,
-# which ignores OkHttp's proxy). 1.8.0 is the long-stable release;
-# ProxyController needs only the device's system WebView, and the code
-# guards with WebViewFeature.isFeatureSupported(PROXY_OVERRIDE).
-webkit = "1.8.0"
 # 1.0.20 (Glass — true blur): Haze 1.5.4 is the last stable Haze built
 # against Compose 1.7 (CMP 1.7.3 / Jetpack Compose 1.7.8 / Kotlin 2.1.0).
 # Later Haze needs Compose 1.8+ and would crash at runtime on this
@@ -118,7 +112,6 @@ androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.re
 jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntime" }
 lottie-compose = { group = "com.airbnb.android", name = "lottie-compose", version.ref = "lottieCompose" }
-androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
 androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
 haze = { group = "dev.chrisbanes.haze", name = "haze", version.ref = "haze" }
 
