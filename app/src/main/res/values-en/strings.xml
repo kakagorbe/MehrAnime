@@ -261,54 +261,30 @@
     <string name="settings_crash_log_title">Share crash report</string>
     <string name="settings_crash_log_subtitle">Send the latest crash report file for review</string>
 
-    <!-- 1.0.41: in-app proxy for the Adults section only. -->
-    <string name="settings_section_adult_proxy">Adult section proxy</string>
-    <string name="settings_adult_proxy_title">Adult proxy</string>
-    <string name="settings_adult_proxy_subtitle">Adults section only — normal anime stays direct; with it off, the Adults section needs a VPN again</string>
-    <string name="settings_adult_proxy_address_label">Proxy address</string>
-    <string name="settings_adult_proxy_address_hint">Example: 103.237.102.191:11111</string>
-    <string name="settings_adult_proxy_address_invalid">Invalid address — use the \"host:port\" form</string>
+    <!-- Adult traffic via worker: status + IP + VPN + switch only. -->
+    <string name="settings_section_adult_traffic">Adult traffic</string>
+    <string name="settings_adult_traffic_connected">Connected via worker</string>
+    <string name="settings_adult_traffic_direct">Direct (no worker)</string>
+    <string name="settings_adult_traffic_unavailable">Worker connection unavailable</string>
+    <string name="settings_adult_traffic_ip">IP: %1$s</string>
+    <string name="settings_adult_traffic_ip_unknown">IP unknown</string>
+    <string name="settings_adult_traffic_vpn_on">VPN is on</string>
+    <string name="settings_adult_traffic_vpn_off">VPN is off</string>
+    <string name="settings_adult_traffic_vpn_unknown">VPN status unknown</string>
+    <string name="settings_adult_traffic_switch">Switch worker</string>
+    <string name="settings_adult_traffic_switching">Switching…</string>
+    <string name="settings_adult_traffic_switched">Worker switched</string>
+    <string name="settings_adult_traffic_switch_failed">No other worker found</string>
 
-    <!-- 1.0.45: proxy save button, single-proxy test, live status. -->
-    <string name="settings_adult_proxy_save_button">Save</string>
-    <string name="settings_adult_proxy_saved">Saved</string>
-    <string name="settings_adult_proxy_address_saved">Proxy address saved</string>
-    <string name="settings_proxy_test_single_button">Test this proxy</string>
-    <string name="settings_proxy_test_single_ok">Proxy works — %1$s (%2$dms)</string>
-    <string name="settings_proxy_test_single_failed">Proxy failed — %1$s (%2$s)</string>
-    <string name="settings_proxy_status_off">Proxy is off</string>
-    <string name="settings_proxy_status_on">IP: %1$s — proxy is on</string>
-    <string name="settings_proxy_status_bypass">IP: %1$s — proxy is off (VPN on)</string>
-    <string name="settings_proxy_status_unknown">IP unknown — proxy is on</string>
 
     <!-- 1.0.43: automatic VPN detection. -->
-    <string name="settings_auto_detect_vpn_title">Auto-detect VPN</string>
-    <string name="settings_auto_detect_vpn_subtitle">When a VPN is on, the in-app proxy turns off and the Adults section connects directly</string>
 
-    <!-- 1.0.41: ZEUS backup proxies + best-proxy test. -->
-    <string name="settings_backup_country_label">Backup proxy country</string>
-    <string name="settings_backup_public_note">Backup proxies are public and shared; they can be slow or stop working</string>
-    <string name="settings_backup_list_title">Backup proxy</string>
-    <string name="settings_backup_auto">Auto — your proxy first</string>
-    <string name="settings_backup_loading">Loading list…</string>
-    <string name="settings_backup_empty">No list for this country</string>
-    <string name="settings_backup_error">Could not fetch the list — showing the saved one</string>
-    <string name="settings_backup_refresh">Refresh list</string>
-    <string name="settings_backup_test_button">Best proxy</string>
-    <string name="settings_backup_testing">Testing proxies…</string>
-    <string name="settings_backup_test_best">Best proxy selected — %1$s, %2$dms</string>
-    <string name="settings_backup_test_primary">Your own proxy is still the fastest — %1$dms</string>
-    <string name="settings_backup_test_none">No healthy proxy found — try another country or check your own proxy</string>
-    <string name="settings_backup_top_title">Fastest proxies</string>
-    <string name="settings_backup_top_hint">Tap one to apply it</string>
-    <string name="settings_backup_test_top">Fastest backup from %1$s — %2$dms; pick one from the list below</string>
-    <string name="settings_backup_applied">Applied — %1$s (%2$dms)</string>
     <string name="settings_crash_log_empty">No crash report recorded yet</string>
     <string name="settings_crash_log_enabled_title">Record crash reports</string>
     <string name="settings_crash_log_enabled_subtitle">Turn on only for troubleshooting — after a crash, the report is created in Downloads</string>
-    <!-- 1.0.46: diagnostics log (proxy / images / feeds) -->
+    <!-- 1.0.46: diagnostics log (worker / images / feeds) -->
     <string name="settings_diag_log_enabled_title">Record diagnostics log</string>
-    <string name="settings_diag_log_enabled_subtitle">Turn on only for troubleshooting — proxy, photos and lists are recorded</string>
+    <string name="settings_diag_log_enabled_subtitle">Turn on only for troubleshooting — adult traffic, photos and lists are recorded</string>
     <string name="settings_diag_log_save_title">Save diagnostics log</string>
     <string name="settings_diag_log_save_subtitle">Save the recorded log to Downloads</string>
     <string name="settings_diag_log_title">Share diagnostics log</string>
@@ -660,8 +636,8 @@
     <string name="adults_hint_idle">Tap refresh to load the list</string>
     <string name="adults_vpn_message">Turn on the VPN</string>
     <!-- 1.0.43: one adult side failed while the other loaded. -->
-    <string name="adults_hanime_load_failed">Hentai failed to load — the proxy may be slow</string>
-    <string name="adults_sexvideo_load_failed">18+ movies failed to load — the proxy may be slow</string>
+    <string name="adults_hanime_load_failed">Hentai failed to load — the connection may be slow</string>
+    <string name="adults_sexvideo_load_failed">18+ movies failed to load — the connection may be slow</string>
     <string name="adults_password_title_enter">Enter password</string>
     <string name="adults_password_hint">Password</string>
     <string name="adults_password_wrong">Wrong password</string>
