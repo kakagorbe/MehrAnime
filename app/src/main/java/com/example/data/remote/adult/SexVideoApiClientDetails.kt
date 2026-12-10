@@ -161,7 +161,7 @@ internal fun SexVideoApiClient.parseVideoDetails(
     doc.selectFirst("meta[property=og:description]")
       ?.attr("content").orEmpty()
   val uploader =
-    Regex("uploaderLink[\\s\\S]{0,300}?title=\\"([^\\"]+)\\"")
+    Regex("uploaderLink[\\s\\S]{0,300}?title=\"([^\"]+)\"")
       .find(html)?.groupValues?.getOrNull(1)?.trim()
       ?.takeIf { it.isNotBlank() }
       ?: Regex("Uploaded by ([A-Za-z0-9_.-]{2,40})")
