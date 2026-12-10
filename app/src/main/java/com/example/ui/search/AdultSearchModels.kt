@@ -49,6 +49,21 @@ enum class AdultSearchTab {
  * genres and countries; switching tabs re-runs the search for the
  * newly shown side.
  */
+/**
+ * fix209 workA: why a search ended with nothing to show, so the
+ * screen never calls a dead source / banned channel "no results".
+ * UNREACHABLE = the old VPN hint; ALL_SOURCES_FAILED = every
+ * picked sex-video source errored or timed out;
+ * CHANNEL_UNAVAILABLE = every picked channel listing failed
+ * (banned / removed / unreachable — indistinguishable, said so).
+ */
+enum class AdultSearchErrorKind {
+  NONE,
+  UNREACHABLE,
+  ALL_SOURCES_FAILED,
+  CHANNEL_UNAVAILABLE,
+}
+
 data class AdultSearchUiState(
   val query: String = "",
   val selectedGenres: Set<String> = emptySet(),
@@ -61,6 +76,7 @@ data class AdultSearchUiState(
   val hasMoreResults: Boolean = false,
   val genreCounts: List<AdultGenreCount> = emptyList(),
   val isUnreachable: Boolean = false,
+  val errorKind: AdultSearchErrorKind = AdultSearchErrorKind.NONE,
   // 1.0.35: sex-video tab state.
   val tab: AdultSearchTab = AdultSearchTab.HENTAI,
   val selectedCountries: Set<String> = emptySet(),
