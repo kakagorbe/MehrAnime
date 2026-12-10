@@ -1,8 +1,6 @@
 package com.example.data.remote.common
 
-import java.net.ProxySelector
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 
@@ -41,19 +39,17 @@ object NetworkModule {
       .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
       .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
       .callTimeout(60, TimeUnit.SECONDS)
-      // 1.0.41: the adult proxy lives here, as the shared client's
-      // ProxySelector — adult hosts go through the fallback chain
-      // (see AdultProxy.kt), everything else goes DIRECT. The
-      // selector reads the live state per request, so a Settings
-      // change needs no rebuild. newBuilder() copies keep the
-      // selector (download worker, Coil, ZEUS list fetch).
-      // proxyAuthenticator answers 407s for HTTP proxies with
-      // credentials (SOCKS5 auth goes through the JVM authenticator
-      // instead — OkHttp never asks this one for SOCKS).
-      .proxySelector(AdultProxySelector())
-      .proxyAuthenticator(AdultProxyAuthenticator())
-      // 1.0.46: diagnostics — adult-host failures + first success per
-      // host (route included). Normal anime hosts are never logged.
+      // Adult traffic: most hosts go through a Cloudflare Worker
+      // (this application interceptor rewrites worker-host URLs to
+      // the current worker, fallback to the next on failure); the
+      // four Cloudflare-blocked sources (XVideos/XNXX/Eporner/
+      // xHamster + CDNs) go through the private-proxy backup via
+      // this ProxySelector. The routes are mutually exclusive per
+      // host. Normal anime stays direct. newBuilder() copies keep
+      // both (download worker, Coil, player media client).
+      .proxySelector(AdultProxyBackupSelector())
+      .proxyAuthenticator(AdultProxyBackupAuthenticator())
+      .addInterceptor(AdultWorkerInterceptor())
       .addNetworkInterceptor(DiagAdultNetworkInterceptor())
       .build()
   }
@@ -62,13 +58,13 @@ object NetworkModule {
 
   /**
    * 1.0.45: images get their OWN client, built from the shared one
-   * (same proxy selector + authenticator, so routing and the VPN
+   * (same worker interceptor + proxy selector, so routing and the VPN
    * bypass are unchanged). The shared client was starving them:
    * ONE Dispatcher (5/host) served the feed fetches, the 4.5 MB
    * Hanime catalog AND every poster at once, and the 60 s call
    * timeout — which starts at enqueue, so queued requests burn
    * it while waiting — killed the queued posters on a slow phone
-   * leg (proxy or VPN), leaving black placeholders. Images are
+   * leg (worker or VPN), leaving black placeholders. Images are
    * bulk, feeds are latency-sensitive: separate lanes. 16/host
    * lets a row of same-host thumbs start together instead of
    * queueing; 120 s call timeout gives a slow leg room to finish
@@ -97,36 +93,4 @@ object NetworkModule {
 
   fun provideImageOkHttpClient(): OkHttpClient = imageOkHttpClientInstance
 
-  /**
-   * 1.0.41: pushes a new adult-proxy state into the holder the
-   * selector reads (called from MainShell whenever the Settings
-   * toggle/address/country/selection changes). Applies to the next
-   * adult request.
-   */
-  fun updateAdultProxyState(state: AdultProxyState) {
-    AdultProxyConfigHolder.update(state)
-  }
-
-  /**
-   * 1.0.41: pushes a freshly fetched (or cached) ZEUS country list
-   * into the holder (called from the Settings screen and from
-   * MainShell's cache load). Applies to the next adult request.
-   */
-  fun updateBackupProxies(proxies: List<ProxyEndpoint>) {
-    AdultProxyConfigHolder.updateCountryProxies(proxies)
-  }
-
-  private val defaultSelectorInstalled = AtomicBoolean(false)
-
-  /**
-   * 1.0.41: installs the same selector as the JVM default, so
-   * HttpURLConnection users (HanimeWebSigner's homepage fetch) also
-   * route adult hosts through the proxy. Non-adult hosts still get
-   * DIRECT from this selector, so nothing else changes. Idempotent;
-   * called once from MehrAnimeApp.onCreate.
-   */
-  fun installDefaultProxySelector() {
-    if (!defaultSelectorInstalled.compareAndSet(false, true)) return
-    runCatching { ProxySelector.setDefault(AdultProxySelector()) }
-  }
 }
