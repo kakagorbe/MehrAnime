@@ -295,6 +295,10 @@ data class SexVideoLink(
 data class SexVideoFeeds(
   val trending: List<SexVideoItem>,
   val newest: List<SexVideoItem>,
+  // fix212: false when a source was cut at the soft deadline —
+  // the page cache then keeps this only briefly (60 s), so the
+  // cut source's newest items are not hidden for 5 minutes.
+  val complete: Boolean = true,
   /** 1.0.40: "full video 18+" row — FreePornVideos latest feed, "Full Video"-marked cards only. */
   val fullVideo: List<SexVideoItem> = emptyList(),
   /** 1.0.42: "Brazzers" studio row — FreePornVideos ONLY, its /networks/brazzers-com/ feed (all full-length studio videos). */
@@ -315,6 +319,8 @@ data class SexVideoFeeds(
 data class SexVideoPage(
   val items: List<SexVideoItem>,
   val hasMore: Boolean,
+  // fix212: see SexVideoFeeds.complete.
+  val complete: Boolean = true,
 )
 
 class SexVideoApiClient(
@@ -340,7 +346,7 @@ class SexVideoApiClient(
     // sources or FIRST_SNAPSHOT_MS beat it — the page never
     // waits for the slowest source to show anything.
     onSnapshot: ((List<List<SexVideoItem>>) -> Unit)? = null,
-  ): List<List<SexVideoItem>> {
+  ): Pair<List<List<SexVideoItem>>, Boolean> {
     val startedAtMs = System.currentTimeMillis()
     var emittedDone = 0
     while (true) {
@@ -380,6 +386,9 @@ class SexVideoApiClient(
       }
       delay(DEADLINE_POLL_MS)
     }
+    // fix212: complete = every source answered before the cut.
+    val complete =
+      deferreds.all { it.isCompleted && !it.isCancelled }
     deferreds.forEach { if (!it.isCompleted) it.cancel() }
     return deferreds.map { deferred ->
       if (deferred.isCompleted && !deferred.isCancelled) {
@@ -387,7 +396,7 @@ class SexVideoApiClient(
       } else {
         emptyList()
       }
-    }
+    } to complete
   }
 
 
@@ -704,7 +713,7 @@ class SexVideoApiClient(
       // counts as answered — one answered source keeps the
       // honest empty state.
       val failedSources = AtomicInteger(0)
-      val rawPerSource =
+      val (rawPerSource, sourcesComplete) =
         coroutineScope {
           val jobs = activeSources.map { source ->
             async {
@@ -809,6 +818,7 @@ class SexVideoApiClient(
       NetworkResult.Success(
         mergedPage.copy(
           items = strengthenTitles(mergedPage.items, onTitlesUpdated),
+          complete = sourcesComplete && failedSources.get() == 0,
         ),
       )
     } catch (e: CancellationException) {
@@ -964,7 +974,7 @@ class SexVideoApiClient(
     return try {
       // One parallel round: each source page is fetched exactly once
       // and shared by the trending + newest derivations below.
-      val pages =
+      val (pages, feedsComplete) =
         coroutineScope {
           val phMv = async { cappedFeedFetch("PORNHUB-MV") { pornhubFeed(orderingMostViewed = true) } }
           val phNew = async { cappedFeedFetch("PORNHUB-NEW") { pornhubFeed(orderingMostViewed = false) } }
@@ -1019,6 +1029,7 @@ class SexVideoApiClient(
           SexVideoFeeds(
             trending = row(feeds.trending),
             newest = row(feeds.newest),
+            complete = feedsComplete,
             fullVideo = row(feeds.fullVideo),
             brazzers = row(feeds.brazzers),
           ),
@@ -1048,7 +1059,7 @@ class SexVideoApiClient(
     onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
   ): NetworkResult<SexVideoPage> {
     return try {
-      val rawLists =
+      val (rawLists, feedComplete) =
         coroutineScope {
           val jobs =
             if (trending) {
@@ -1099,6 +1110,7 @@ class SexVideoApiClient(
       NetworkResult.Success(
         mergedPage.copy(
           items = strengthenTitles(mergedPage.items, onTitlesUpdated),
+          complete = feedComplete,
         ),
       )
     } catch (e: CancellationException) {
