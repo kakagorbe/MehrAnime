@@ -1966,12 +1966,15 @@ class AnimationApiClient(
   /**
    * KVS kt_player scrambles the first 32 chars of the get_file
    * hash with the page license_code (standard algorithm, proven
-   * live on rule34.tube 2026-12-07). Anything unexpected returns
-   * the URL unchanged rather than a guessed decode.
+   * live on rule34.tube 2026-12-07). fix198: the token grew from
+   * 40 to 42 hex chars (live 2026-12-10: raw scrambled URL 404s,
+   * decoded 302s to the CDN) — accept 32+ and keep the suffix
+   * after char 32 untouched. Anything unexpected returns the URL
+   * unchanged rather than a guessed decode.
    */
   private fun decodeKvsGetFileUrl(url: String, licenseCode: String): String {
     val match =
-      Regex("(get_file/[0-9]+/)([0-9a-fA-F]{40})(/)").find(url)
+      Regex("(get_file/[0-9]+/)([0-9a-fA-F]{32,})(/)").find(url)
         ?: return url
     val digits = licenseCode.filter { it.isDigit() }
     if (digits.length < 8) return url
