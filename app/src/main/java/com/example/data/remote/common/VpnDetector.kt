@@ -1,6 +1,5 @@
 package com.example.data.remote.common
 
-import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,33 +10,29 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
- * 1.0.43: automatic VPN detection for the adult proxy.
+ * 1.0.43: automatic VPN detection for the adult worker.
  *
  * The problem (Amin, 2026-12-04): with his phone VPN ON, adult
- * traffic still went through the in-app proxy — a double hop that
+ * traffic still went through the worker — a double hop that
  * fails, and the app showed the "use a VPN" message even though a
  * VPN was already on. The fix: detect the device's public IP
- * country. Iranian IP → the in-app proxy stays on (as in 1.0.41).
- * Non-Iranian IP (a VPN is on) → the proxy is BYPASSED and adult
+ * country. Iranian IP → the worker stays on.
+ * Non-Iranian IP (a VPN is on) → the worker is BYPASSED and adult
  * traffic goes direct through the VPN.
  *
  * The check is a tiny GET to Cloudflare's trace endpoint
  * (`https://www.cloudflare.com/cdn-cgi/trace`, ~300 bytes, returns a
  * `loc=XX` line — verified live from the VM 2026-12-04: 200 in
  * 0.44 s, `loc=US` for the VM's own IP). It runs on a DEDICATED
- * client with [Proxy.NO_PROXY] — never through the in-app proxy, or
- * the answer would always look proxied. 3 s timeouts; the result
+ * direct client — never through the worker, or
+ * the answer would always look routed. 3 s timeouts; the result
  * is cached for [CACHE_TTL_MS] and re-checked on app start, on
  * entering the Adults section, and after a network change
  * (which only invalidates the cache — see [invalidate]).
  *
  * Failure of the check itself (no internet, endpoint down, no
  * `loc=` line) keeps the previous answer; with no previous answer
- * the safe default is "Iranian" (proxy ON). The master proxy
- * toggle still wins: when it is OFF, [AdultProxyConfigHolder]
- * never bypasses anything — and when auto-detection itself is
- * OFF ([AdultProxyConfigHolder.autoDetectVpn]), this object does
- * nothing and the bypass stays off (plain 1.0.41 behaviour).
+ * the safe default is "Iranian" (worker ON).
  *
  * 1.0.44: the last known country code is also exposed on
  * [countryCodeFlow] — the home top bar shows it as a tiny flag.
@@ -52,12 +47,11 @@ object VpnDetector {
   /** Session cache TTL: re-check at most once per 10 minutes. */
   const val CACHE_TTL_MS = 10L * 60L * 1000L
 
-  // Dedicated direct client: the shared streaming client would
-  // route adult hosts through the proxy selector, and this check
-  // must NEVER go through the proxy.
+  // Dedicated direct client: this check must NEVER go through
+  // the worker (cloudflare.com is not an adult host, but the
+  // dedicated client keeps that guarantee structural).
   private val directClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
-      .proxy(Proxy.NO_PROXY)
       .connectTimeout(CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .readTimeout(CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
       .callTimeout(CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -65,14 +59,14 @@ object VpnDetector {
   }
 
   @Volatile private var lastCheckAtMs: Long = 0L
-  // Safe default: assume Iranian (proxy ON) until a check proves otherwise.
+  // Safe default: assume Iranian (worker ON) until a check proves otherwise.
   @Volatile private var lastIranian: Boolean = true
   /**
    * 1.0.45: when the last check FAILED (no country code yet). A
    * failed check used to advance lastCheckAtMs and back off for
    * the full 10 min TTL, so one failed first check (e.g. at
    * startup, before the VPN tunnel was up) left the bypass off —
-   * and the proxy on — for 10 minutes even with the VPN on. A
+   * and the worker on — for 10 minutes even with the VPN on. A
    * failure now backs off only [FAILURE_BACKOFF_MS].
    */
   @Volatile private var lastFailureAtMs: Long = 0L
@@ -96,14 +90,17 @@ object VpnDetector {
    */
   val countryCodeFlow: StateFlow<String?> = _countryCodeFlow.asStateFlow()
 
+  private val _ipFlow = MutableStateFlow<String?>(null)
+
+  /** Last known public IP (Settings adult-traffic section), null until known. */
+  val ipFlow: StateFlow<String?> = _ipFlow.asStateFlow()
+
   /**
    * Re-checks the IP country when the cached answer is older than
    * [CACHE_TTL_MS] (or [force] is true) and applies the bypass.
-   * No-op when auto-detection is off, or when the cache is fresh.
-   * Never throws.
+   * No-op when the cache is fresh. Never throws.
    */
   suspend fun refreshIfStale(force: Boolean = false) {
-    if (!AdultProxyConfigHolder.autoDetectVpn) return
     val now = System.currentTimeMillis()
     if (!force && now - lastCheckAtMs < CACHE_TTL_MS) return
     // 1.0.45: after a FAILED check with no answer yet, retry after
@@ -112,9 +109,10 @@ object VpnDetector {
     if (!force && lastCountryCode == null && now - lastFailureAtMs < FAILURE_BACKOFF_MS) return
     // 1.0.46: time the check for the diagnostics log.
     val checkStartMs = System.currentTimeMillis()
-    val countryCode = detectCountryCode()
+    val detected = detectCountryCode()
+    val countryCode = detected?.first
     val checkMs = System.currentTimeMillis() - checkStartMs
-    // A failed check keeps the previous answer (proxy ON on the very
+    // A failed check keeps the previous answer (worker ON on the very
     // first check) and backs off briefly, so a dead endpoint does
     // not add a 3 s delay to every Adults entry — but the next
     // entry retries instead of waiting out the 10 min TTL.
@@ -129,8 +127,9 @@ object VpnDetector {
     lastCheckAtMs = now
     lastCountryCode = countryCode
     _countryCodeFlow.value = countryCode
+    detected.second?.let { _ipFlow.value = it }
     lastIranian = countryCode == "IR"
-    AdultProxyConfigHolder.updateBypass(!lastIranian)
+    AdultWorkerManager.updateBypass(!lastIranian)
     DiagLogger.log(
       "VPN",
       "check country=$countryCode bypass=${!lastIranian} ms=$checkMs",
@@ -146,8 +145,8 @@ object VpnDetector {
     DiagLogger.log("VPN", "invalidate (network changed, cache cleared)")
   }
 
-  /** The public IP country code ("IR", "DE", …), null on any failure. */
-  private suspend fun detectCountryCode(): String? =
+  /** (country code, public IP) from the trace, null on any failure. */
+  private suspend fun detectCountryCode(): Pair<String, String?> =
     withContext(Dispatchers.IO) {
       try {
         val request =
@@ -167,13 +166,19 @@ object VpnDetector {
               ?.removePrefix("loc=")
               ?.trim()
               ?.uppercase()
+          val ip =
+            body.lineSequence()
+              .firstOrNull { it.startsWith("ip=") }
+              ?.removePrefix("ip=")
+              ?.trim()
+              ?.takeIf { it.isNotBlank() }
           val result = when {
             loc.isNullOrBlank() -> null
             loc.length == 2 && loc.all { it in 'A'..'Z' } -> loc
             else -> null
           }
           if (result == null) lastFailureName = "no-loc"
-          result
+          result?.let { it to ip }
         }
       } catch (e: Exception) {
         lastFailureName = e::class.simpleName
