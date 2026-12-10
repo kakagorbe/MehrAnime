@@ -7,11 +7,11 @@ import com.example.data.local.db.entity.BrokenLinkReportEntity
 import kotlinx.coroutines.flow.Flow
 
 /**
- * 1.0.2: "broken link" reports (table `broken_link_reports`).
- * Reports are stored locally only — there is no server and no admin view
- * yet. The read/delete methods exist so a future management/export screen
- * (or a future sync) can use them; today only [insert] is called, from
- * [com.example.domain.repository.AnimeRepository.reportBrokenLink].
+ * "Broken link" reports (table `broken_link_reports`): the local
+ * record of every report; delivery to Amin on Telegram is queued
+ * separately by ReportSender. Only [insert] is called today, from
+ * [com.example.domain.repository.AnimeRepository.reportBrokenLink];
+ * the read/delete methods exist for a future management screen.
  */
 @Dao
 interface BrokenLinkReportDao {
