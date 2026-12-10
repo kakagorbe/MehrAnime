@@ -72,6 +72,7 @@ class DetailsViewModel(
   private var cachedSeasonTabs: List<SeasonTabOption> = emptyList()
   private var detailsJob: Job? = null
   private var borrowPosterJob: Job? = null
+  private var enrichDetailsJob: Job? = null
   private var libraryObserverJob: Job? = null
   private var resolveStreamJob: Job? = null
 
@@ -208,6 +209,7 @@ class DetailsViewModel(
               )
             observeLibraryForAnime(anime.id)
             maybeBorrowPoster(anime)
+            maybeEnrichDetails(anime)
           }
         }
       }
@@ -247,6 +249,56 @@ class DetailsViewModel(
                     current.anime.episodes.map { episode ->
                       episode.copy(thumbnailUrl = episode.thumbnailUrl ?: borrowed)
                     },
+                ),
+            )
+          } else {
+            current
+          }
+        }
+      }
+  }
+
+  // fix209 workB: details enrich (description/tags/uploader/
+  // date/trailer/premium) for an incomplete sex-video card.
+  // Details already emitted above — this never delays them,
+  // exactly like maybeBorrowPoster. A stale result (another
+  // anime opened meanwhile) is dropped by the id guard.
+  private fun maybeEnrichDetails(anime: Anime) {
+    enrichDetailsJob?.cancel()
+    if (SourceIds.kindOf(anime.id) != SourceIds.SourceKind.SEXVIDEO) return
+    val incomplete =
+      anime.description.isNullOrBlank() ||
+        anime.genres.isEmpty() ||
+        anime.uploaderName.isNullOrBlank() ||
+        anime.publishedAtUnix == null
+    if (!incomplete) return
+    enrichDetailsJob =
+      viewModelScope.launch {
+        val enriched =
+          try {
+            animeRepository.enrichSexVideoDetails(anime.id)
+          } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            null
+          } ?: return@launch
+        _uiState.update { current ->
+          if (current is DetailsUiState.Success && current.anime.id == anime.id) {
+            current.copy(
+              anime =
+                current.anime.copy(
+                  displayTitle = enriched.displayTitle,
+                  romajiTitle = enriched.romajiTitle,
+                  description = enriched.description
+                    ?: current.anime.description,
+                  genres = enriched.genres.ifEmpty {
+                    current.anime.genres
+                  },
+                  uploaderName = enriched.uploaderName
+                    ?: current.anime.uploaderName,
+                  publishedAtUnix = enriched.publishedAtUnix
+                    ?: current.anime.publishedAtUnix,
+                  isTrailer = enriched.isTrailer,
+                  isPremium = enriched.isPremium,
                 ),
             )
           } else {
