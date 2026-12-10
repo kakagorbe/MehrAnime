@@ -2,7 +2,7 @@ package com.example.data.remote.adult
 
 import android.util.Base64
 import com.example.data.remote.common.AdultContentBlacklist
-import com.example.data.remote.common.AdultProxyHosts
+import com.example.data.remote.common.AdultHosts
 import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
@@ -109,15 +109,15 @@ internal object AnimationBlacklist {
  * 1.0.84: Eporner (animation-tag feed only, xhr player path)
  * and rule34.tube (dedicated KVS source, license_code hash
  * decode) join — both playback paths proved live through the
- * proxy 2026-12-07. Eporner keeps its real-film identity
+ * old route 2026-12-07. Eporner keeps its real-film identity
  * (StreamingSource.EPORNER) with the same separate-mode
  * isolation as XVideos/xHamster; rule34.tube is RULE34TUBE.
  *
  * Every source is failure-isolated and time-capped; one dead
  * source contributes nothing instead of failing the row/search.
- * All traffic uses the shared streaming client, whose proxy
- * selector routes the registered adult hosts through the adult
- * proxy chain — there is no direct fallback here.
+ * All traffic uses the shared streaming client, whose worker
+ * interceptor routes the registered adult hosts through the
+ * worker — there is no direct fallback here.
  */
 class AnimationApiClient(
   private val okHttpClient: OkHttpClient,
@@ -465,7 +465,7 @@ class AnimationApiClient(
   // EVERY still-weak title on the shown page — no per-page
   // cap — gets a details fetch in the background: display
   // order first (visible cards first), a shared semaphore
-  // bounds the proxy traffic, each fetch is timed out, and
+  // bounds the worker traffic, each fetch is timed out, and
   // results (negative too) are cached for the session. The
   // page returns at once; strengthened cards stream back
   // through onTitlesUpdated in small batches, so loading
@@ -1775,7 +1775,7 @@ class AnimationApiClient(
       if (capped.isEmpty()) {
         NetworkResult.Error(NetworkFailure.SourceUnavailable())
       } else {
-        capped.forEach { AdultProxyHosts.rememberStreamHost(it.url) }
+        capped.forEach { AdultHosts.rememberStreamHost(it.url, item.source) }
         NetworkResult.Success(capped)
       }
     } catch (e: CancellationException) {
@@ -1912,9 +1912,9 @@ class AnimationApiClient(
   }
 
   /**
-   * 1.0.84: rule34.tube playback (proven live through the proxy
+   * 1.0.84: rule34.tube playback (proven live through the worker
    * 2026-12-07). The video page is fetched FRESH from the same
-   * proxy exit on every play (cache-buster): the get_file token
+   * worker exit on every play (cache-buster): the get_file token
    * is IP-bound and a cached page answers 410. The raw
    * flashvars URL is function/0/-prefixed with a scrambled hash
    * (raw = 404); after [decodeKvsGetFileUrl] it 302s to
@@ -2320,7 +2320,7 @@ class AnimationApiClient(
   }
 
   /**
-   * KVS pages occasionally arrive truncated through the proxy.
+   * KVS pages occasionally arrive truncated through the worker.
    * One retry when the body is implausibly short; a real 404
    * still surfaces from the first attempt.
    */
@@ -2551,7 +2551,7 @@ class AnimationApiClient(
     // Staged loading + title strengthening: no per-page
     // cap — every weak title is fetched — but at most this
     // many details pages at once across all pages, so the
-    // proxy is never flooded. The session cache holds whole
+    // worker is never flooded. The session cache holds whole
     // pages of results (negative too), so a re-shown page
     // costs no new requests.
     const val FIRST_SNAPSHOT_MS = 2_500L
