@@ -71,6 +71,15 @@ class ComicBrowseViewModel(
   private val dimensionGenerations = HashMap<ComicTagGroup, Int>()
   private var generation = 0
   private var started = false
+  // fix212: when page 1 last loaded — start() used to be a
+  // one-shot for the whole process, so returning to the comic
+  // tab hours later showed the same list forever.
+  private var lastLoadedAtMs = 0L
+
+  private companion object {
+    // fix212: return-to-tab staleness guard (page cache TTL).
+    const val STALE_REFRESH_MS = 5L * 60L * 1000L
+  }
 
   /**
    * First load, called by the screen when it actually shows.
@@ -79,9 +88,20 @@ class ComicBrowseViewModel(
    * while the section is still locked.
    */
   fun start() {
-    if (started) return
-    started = true
-    refresh()
+    if (!started) {
+      started = true
+      refresh()
+      return
+    }
+    // fix212: stale return — keep the shown list, refresh
+    // page 1 behind it (the merged cache is expired by then,
+    // so this is a real reload, not a repaint).
+    if (System.currentTimeMillis() - lastLoadedAtMs >=
+      STALE_REFRESH_MS &&
+      !_uiState.value.isLoading
+    ) {
+      refresh(silent = true)
+    }
   }
 
   fun onQueryChange(query: String) {
@@ -250,18 +270,30 @@ class ComicBrowseViewModel(
       }
   }
 
-  fun refresh() {
+  fun refresh(
+    forceRefresh: Boolean = false,
+    silent: Boolean = false,
+  ) {
     val gen = ++generation
     page = 1
     searchJob?.cancel()
-    _uiState.update {
-      it.copy(isLoading = true, isLoadingMore = false, isUnreachable = false)
+    if (!silent) {
+      _uiState.update {
+        it.copy(isLoading = true, isLoadingMore = false, isUnreachable = false)
+      }
     }
     searchJob =
       viewModelScope.launch {
-        when (val result = comicRepository.search(_uiState.value.filters, page = 1)) {
+        when (
+          val result = comicRepository.search(
+            _uiState.value.filters,
+            page = 1,
+            forceRefresh = forceRefresh,
+          )
+        ) {
           is NetworkResult.Success -> {
             if (gen != generation) return@launch
+            lastLoadedAtMs = System.currentTimeMillis()
             _uiState.update {
               it.copy(
                 items = result.data.items,
@@ -273,6 +305,11 @@ class ComicBrowseViewModel(
           }
           is NetworkResult.Error -> {
             if (gen != generation) return@launch
+            // fix212: a silent refresh failure keeps the shown
+            // list instead of replacing it with the error state.
+            if (silent && _uiState.value.items.isNotEmpty()) {
+              return@launch
+            }
             _uiState.update {
               it.copy(
                 items = emptyList(),
