@@ -83,44 +83,96 @@ object AdultChannels {
     incoming: List<AdultChannelOption>,
   ): List<AdultChannelOption> = clean(base + incoming)
 
+  /** Words of a name/query: separators fold to spaces. */
+  fun searchWords(text: String): List<String> =
+    text.lowercase()
+      .map { if (it.isLetterOrDigit()) it else ' ' }
+      .joinToString("")
+      .split(' ')
+      .filter { it.isNotBlank() }
+
+  /**
+   * One token against a name's words. Short tokens must start
+   * a word ("ntr" must not match country/entry/control);
+   * longer tokens may also match inside a word, so partial
+   * long names stay findable.
+   */
+  fun tokenMatches(token: String, words: List<String>): Boolean =
+    words.any { it.startsWith(token) } ||
+      (token.length >= 4 && words.any { token in it })
+
   /**
    * Ranked local search over a channel vocabulary, no result
-   * cap: exact and prefix label matches first, then token
-   * prefixes, then the vocabulary's own order. A blank query
-   * returns the vocabulary unchanged (popular head first).
+   * cap. fix205: matching is word-prefix based (raw substring
+   * flooded the sheet with unrelated names from the ~25k
+   * cached vocabulary), the site name is not searchable text
+   * (typing a site name returned its whole index), and live
+   * suggestions rank ahead of equal cached matches so a typed
+   * exact name is never buried behind the cache. A blank
+   * query returns the vocabulary unchanged.
    */
   fun search(
     options: List<AdultChannelOption>,
     query: String,
+    liveKeys: Set<String> = emptySet(),
   ): List<AdultChannelOption> {
-    val normalized = query.trim().lowercase()
-    if (normalized.isBlank()) return options
-    val tokens =
-      normalized.split(' ').filter { it.isNotBlank() }
+    val tokens = searchWords(query)
+    if (tokens.isEmpty()) return options
+    val normalized = tokens.joinToString(" ")
+    val slugForm = tokens.joinToString("-")
     return options
       .mapIndexedNotNull { index, option ->
-        val haystack =
-          (option.label + " " + option.sourceLabel + " " +
-            option.slug.replace('-', ' ').replace('+', ' '))
-            .lowercase()
-        if (!tokens.all { it in haystack }) {
+        val words =
+          searchWords(option.label) + searchWords(option.slug)
+        if (!tokens.all { tokenMatches(it, words) }) {
           return@mapIndexedNotNull null
         }
-        val label = option.label.lowercase()
+        val label = searchWords(option.label).joinToString(" ")
         val score =
           when {
-            label == normalized -> 0
+            label == normalized ||
+              option.slug.lowercase() == slugForm -> 0
             label.startsWith(normalized) -> 1
             tokens.all { token ->
-              haystack.split(' ').any { it.startsWith(token) }
+              words.any { it.startsWith(token) }
             } -> 2
             else -> 3
           }
-        Triple(score, index, option)
+        val liveRank = if (option.key in liveKeys) 0 else 1
+        // Section-native creators (rule34 models, Hanime
+        // brands, Oppai studios) ahead of cross-section
+        // names at equal score.
+        val nativeRank =
+          if (option.key.startsWith("ANIM:RULE34") ||
+            option.key.startsWith("BRAND:") ||
+            option.key.startsWith("STUDIO:")
+          ) {
+            0
+          } else {
+            1
+          }
+        RankedChannel(
+          score, liveRank, nativeRank,
+          -(option.count ?: -1), index, option,
+        )
       }
-      .sortedWith(compareBy({ it.first }, { it.second }))
-      .map { it.third }
+      .sortedWith(
+        compareBy(
+          { it.score }, { it.liveRank }, { it.nativeRank },
+          { it.negCount }, { it.index },
+        )
+      )
+      .map { it.option }
   }
+
+  private data class RankedChannel(
+    val score: Int,
+    val liveRank: Int,
+    val nativeRank: Int,
+    val negCount: Int,
+    val index: Int,
+    val option: AdultChannelOption,
+  )
 
   fun sexOption(
     source: SexVideoSource,
