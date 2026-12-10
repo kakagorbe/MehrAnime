@@ -1441,9 +1441,8 @@ class SexVideoApiClient(
           rawId = videoId,
           title = title,
           pageUrl = url,
-          // 1.0.47: validated — Pornhub's pix-cdn77 /plain/ thumbs
-          // all 403 (verified live; the API carries no other thumb
-          // field, so these become the neutral placeholder).
+          // 1.0.47 validated; fix211 keeps the signed /plain/
+          // thumbs the API ships today (200 live-probed).
           thumbUrl = validThumbUrl(obj.optString("default_thumb").takeIf { it.isNotBlank() }),
           durationSeconds = parseDuration(obj.optString("duration")),
           views = obj.optLong("views", 0L),
@@ -2531,12 +2530,14 @@ class SexVideoApiClient(
    *   (`.../videos//original/...`) — the API's template for videos
    *   whose thumbs were never generated (frame 0 returns 200 +
    *   14-byte text/html, frames 1+ 410; verified live 2026-12-04).
-   * - Pornhub `pix-cdn77` `/plain/` transformation URLs (`.mov` /
-   *   `.mp4` / `.png` / `.jpg` alike — all 403, verified live; the
-   *   bare originals 403 too, and the API carries no other thumb
-   *   field: `thumb` == `default_thumb`, `thumbs[]` is 16 copies of
-   *   the same URL — placeholder-only for Pornhub until the API
-   *   changes).
+   * - Pornhub `/plain/` transformation URLs WITHOUT a signature
+   *   (unsigned ones 403, verified live). fix211: signed ones
+   *   (`hash=` / `hdnea=` in the query, what the API and the
+   *   channel/model listing cards ship today) serve 200
+   *   image/jpeg — live-probed 2026-12-11 on the ntr-anime model
+   *   page and the webmasters API — so they are kept; Coil sends
+   *   a pornhub Referer for phncdn hosts, which pix-cdn77
+   *   requires.
    * Protocol-relative (`//host/path`) URLs are normalized to
    * `https:` so Coil can fetch them. A bare video file (`.mov` /
    * `.mp4`) is never an image. Applied to the FINAL thumbUrl of
@@ -2556,7 +2557,10 @@ class SexVideoApiClient(
     // reject an otherwise good URL.
     val path = absolute.substringBefore('?').substringBefore('#')
     if ("//" in path.substringAfter("://")) return null
-    if ("/plain/" in path) return null
+    if ("/plain/" in path) {
+      val query = absolute.substringAfter('?', "")
+      if ("hash=" !in query && "hdnea=" !in query) return null
+    }
     val lower = path.lowercase()
     if (lower.endsWith(".mov") || lower.endsWith(".mp4")) return null
     return absolute
