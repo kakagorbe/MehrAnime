@@ -186,7 +186,6 @@ class HentaiFoxComicClient(
             hentaiFoxSlug = slug,
           )
         )
-        if (options.size >= MAX_GENRE_OPTIONS) break
       }
       genreCache = Cached(options, System.currentTimeMillis())
       NetworkResult.Success(options)
@@ -406,7 +405,6 @@ class HentaiFoxComicClient(
   companion object {
     const val GALLERY_CHAPTER_ID = "gallery"
     private const val BASE = "https://hentaifox.com"
-    private const val MAX_GENRE_OPTIONS = 120
     private const val CACHE_TTL_MS = 5L * 60L * 1000L
     private const val GENRE_CACHE_TTL_MS = 30L * 60L * 1000L
     private const val CACHE_MAX_ENTRIES = 24
