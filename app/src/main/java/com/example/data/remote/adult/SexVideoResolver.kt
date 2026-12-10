@@ -377,6 +377,10 @@ class SexVideoResolver(
     }
   }
 
+  /** fix199 work8: sex-video channel vocabulary. */
+  suspend fun channelVocabulary(): List<AdultChannelOption> =
+    apiClient.fetchChannelVocabulary()
+
   suspend fun fetchFeeds(
     forceRefresh: Boolean = false,
     // Staged loading: home rows as each source lands.
@@ -437,6 +441,7 @@ class SexVideoResolver(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
@@ -446,6 +451,7 @@ class SexVideoResolver(
       countries,
       page = 1,
       sources = sources,
+      channels = channels,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
     )
@@ -461,6 +467,7 @@ class SexVideoResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> =
@@ -470,6 +477,7 @@ class SexVideoResolver(
       countries,
       page,
       sources,
+      channels,
       true,
       onPartial,
       onTitlesUpdated,
@@ -481,6 +489,7 @@ class SexVideoResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource>,
+    channels: Set<AdultChannelOption>,
     prefetchNext: Boolean,
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
@@ -489,12 +498,15 @@ class SexVideoResolver(
       "search|" + query.trim().lowercase() + "|" +
         genres.sorted().joinToString(",") + "|" +
         countries.sorted().joinToString(",") + "|" +
-        sources.map { it.name }.sorted().joinToString(",") + "|" + page
+        sources.map { it.name }.sorted().joinToString(",") + "|" +
+        channels.map { it.key }.sorted().joinToString(",") +
+        "|" + page
     cachedPage<SexVideoSearchOutcome>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
           searchPageInternal(
-            query, genres, countries, page + 1, sources, false,
+            query, genres, countries, page + 1, sources,
+            channels, false,
           )
         }
       }
@@ -514,6 +526,7 @@ class SexVideoResolver(
             countries = countries,
             page = page,
             sources = sources,
+            channels = channels,
             onPartial =
               if (onPartial == null) {
                 null
@@ -548,7 +561,8 @@ class SexVideoResolver(
           if (prefetchNext && outcome.hasMore) {
             prefetch(cacheKey + "|next") {
               searchPageInternal(
-                query, genres, countries, page + 1, sources, false,
+                query, genres, countries, page + 1, sources,
+                channels, false,
               )
             }
           }
@@ -785,7 +799,10 @@ class SexVideoResolver(
         val seen = synchronized(lastSeenLock) { lastSeenAnime[domainId] }
         seen?.let { rebuildFromAnime(it) }
       } ?: return NetworkResult.Error(NetworkFailure.NotFound())
-      NetworkResult.Success(item.toAnime())
+      // Keep the REQUESTED id: item.toAnime() alone re-mints the
+      // base hash id, which differs after a collision nudge and
+      // would key history/progress to another video's id.
+      NetworkResult.Success(item.toAnime(domainId))
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -814,6 +831,7 @@ class SexVideoResolver(
   fun registryCardsFor(domainIds: Collection<Int>): Map<Int, Anime> {
     val out = LinkedHashMap<Int, Anime>()
     for (domainId in domainIds) {
+      if (!SourceIds.isSexVideoId(domainId)) continue
       lookup(domainId)?.let { out[domainId] = it.toAnime(domainId) }
     }
     return out
@@ -1242,15 +1260,31 @@ class SexVideoResolver(
     return out
   }
 
-  private fun register(item: SexVideoItem): RegisteredVideo {
+  private fun register(item: SexVideoItem): RegisteredVideo =
+    synchronized(registryLock) { registerLocked(item) }
+
+  private fun registerLocked(item: SexVideoItem): RegisteredVideo {
+    // Disk first (see AdultResolver): minting before the persisted
+    // registry loads lets a new video take a persisted video's id.
+    loadRegistryFromDisk()
+    // Stable identity: same pageUrl keeps its first handed id
+    // (see AdultResolver.registerFallbackLocked).
+    val stableId =
+      registry.entries.firstOrNull { it.value.pageUrl == item.pageUrl }?.key
     val baseId = SourceIds.sexVideoDomainId(item.source, item.rawId)
-    var domainId = baseId
-    // Hash collision with a DIFFERENT video: nudge down inside the
-    // range until the id is free (or already this video). Bounded:
-    // the range holds ~6M ids and a list holds hundreds.
+    var domainId = stableId ?: baseId
+    // Hash collision with a DIFFERENT video: nudge inside the
+    // sex-video range only (never into the hentai range) until
+    // the id is free (or already this video). Bounded: the range
+    // holds ~6M ids and a list holds hundreds.
     var guard = 0
     while (registry[domainId]?.pageUrl != null && registry[domainId]?.pageUrl != item.pageUrl && guard < 10_000) {
-      domainId--
+      domainId =
+        SourceIds.nudgedId(
+          domainId,
+          SourceIds.SEXVIDEO_BASE,
+          SourceIds.SEXVIDEO_RANGE,
+        )
       guard++
     }
     // 1.0.49 (Fix 1b): a fresh item with NO thumb must never clobber
