@@ -1081,6 +1081,17 @@ class AdultResolver(
     }
   }
 
+  /** fix209 workB: details enrich (see [SexVideoResolver.enrichDetails]). */
+  suspend fun enrichSexVideoDetails(domainId: Int): Anime? {
+    return try {
+      sexVideo?.enrichDetails(domainId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   /** 1.0.48: details-page-only poster borrow (see [SexVideoResolver.borrowPoster]). */
   suspend fun borrowSexVideoPoster(domainId: Int): String? {
     return try {
