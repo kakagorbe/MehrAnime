@@ -1,11 +1,13 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 import org.jsoup.Jsoup
 
 /**
@@ -410,8 +412,20 @@ private fun SexVideoApiClient.parsePornhubChannelCards(
           .substringBefore('&')
           .substringBefore('#')
           .trim()
+    // fix208: the real title lives on the titled viewkey
+    // link first, then span.title, then the thumb alt — the
+    // first viewkey link is often the thumb (no title, empty
+    // text), which dropped or weakened real cards.
     val title =
-      link.attr("title").trim().takeIf { it.isNotBlank() }
+      card.selectFirst("a[href*=viewkey=][title]")
+        ?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+        ?: card.selectFirst("span.title a")?.let { titleLink ->
+          titleLink.attr("title").trim()
+            .ifBlank { titleLink.text().trim() }
+        }?.takeIf { it.isNotBlank() }
+        ?: card.selectFirst("img[alt]")?.attr("alt")?.trim()
+          ?.takeIf { it.isNotBlank() }
+        ?: link.attr("title").trim().takeIf { it.isNotBlank() }
         ?: link.text().trim()
     if (viewkey.isBlank() || title.isBlank()) continue
     val pageUrl =
@@ -421,6 +435,15 @@ private fun SexVideoApiClient.parsePornhubChannelCards(
     val viewsText =
       card.selectFirst("span.views var")?.text()
         ?: card.selectFirst("span.views")?.text().orEmpty()
+    // fix208: relative age + uploader, when the card carries
+    // them (var.added / .usernameWrap a). The uploader rides
+    // in tags — the item has no uploader field, and the name
+    // then also matches the client-side query filter.
+    val addedText =
+      card.selectFirst("var.added")?.text().orEmpty()
+    val uploader =
+      card.selectFirst(".usernameWrap a")?.text()?.trim()
+        ?.takeIf { it.isNotBlank() }
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
         source = SexVideoSource.PORNHUB,
@@ -431,8 +454,8 @@ private fun SexVideoApiClient.parsePornhubChannelCards(
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = null,
-        publishedAtUnix = null,
-        tags = emptyList(),
+        publishedAtUnix = parsePornhubAdded(addedText),
+        tags = listOfNotNull(uploader),
       )
     }
   }
@@ -469,6 +492,10 @@ suspend fun SexVideoApiClient.searchChannelVideos(
     }
     val genreList =
       genres.mapNotNull { SexVideoGenres.GENRE_BY_KEY[it] }
+    // fix209 workA: count listing failures (404/403/timeout =
+    // banned, removed or unreachable channel). They used to
+    // read as an empty channel, i.e. "no results".
+    val failedChannels = AtomicInteger(0)
     val rawPerChannel =
       coroutineScope {
         picked.map { channel ->
@@ -478,15 +505,30 @@ suspend fun SexVideoApiClient.searchChannelVideos(
                 SexVideoApiClient.SOURCE_TIMEOUT_MS,
               ) {
                 fetchChannelPage(channel, page)
-              } ?: emptyList()
+              } ?: run {
+                failedChannels.incrementAndGet()
+                emptyList()
+              }
             } catch (e: CancellationException) {
               throw e
             } catch (_: Exception) {
+              failedChannels.incrementAndGet()
               emptyList()
             }
           }
         }.awaitAll()
       }
+    // Every picked channel failed and no raw card landed:
+    // honest channel-unavailable error, not an empty success.
+    // A listing that loads with zero cards stays an honest
+    // empty (the UI words it as a channel empty state).
+    if (rawPerChannel.all { it.isEmpty() } &&
+      failedChannels.get() >= picked.size
+    ) {
+      return NetworkResult.Error(
+        NetworkFailure.SourceUnavailable(),
+      )
+    }
     val merged =
       mergeChannelPage(rawPerChannel, query, genreList, countries)
     onPartial?.invoke(merged)
@@ -535,4 +577,25 @@ private fun SexVideoApiClient.mergeChannelPage(
     items = cheapTitles(merged, kept.map { it.title }),
     hasMore = hasMore,
   )
+}
+
+/** "2 days ago" / "1 week ago" / "just now" -> unix seconds. */
+private fun parsePornhubAdded(raw: String): Long? {
+  val text = raw.trim().lowercase()
+  if (text.isBlank()) return null
+  val now = System.currentTimeMillis() / 1000L
+  if ("just now" in text || "moments ago" in text) return now
+  val amount =
+    text.split(' ').firstOrNull()?.toLongOrNull() ?: return null
+  val unitSeconds =
+    when {
+      "minute" in text -> 60L
+      "hour" in text -> 3_600L
+      "day" in text -> 86_400L
+      "week" in text -> 604_800L
+      "month" in text -> 2_592_000L
+      "year" in text -> 31_536_000L
+      else -> return null
+    }
+  return now - amount * unitSeconds
 }
