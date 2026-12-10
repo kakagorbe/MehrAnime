@@ -235,7 +235,12 @@ class AnimationApiClient(
               sexVideo?.fetchChannelVocabulary()
                 ?.filter {
                   it.sexVideoSource == SexVideoSource.XHAMSTER ||
-                    it.sexVideoSource == SexVideoSource.EPORNER
+                    it.sexVideoSource == SexVideoSource.EPORNER ||
+                    // fix203: Pornhub channels/models join the
+                    // animation vocabulary; their listings prove
+                    // animation from detail tags like the other
+                    // cross-section channels.
+                    it.sexVideoSource == SexVideoSource.PORNHUB
                 }
                 ?.map {
                   AdultChannels.animationOption(
@@ -253,8 +258,24 @@ class AnimationApiClient(
       }
     val options = AdultChannels.clean(lists.flatten())
     AdultChannelVocabularyCache.put("animation", options)
-    return options
+    // fix203: rule34 model indexes keep growing in the
+    // background (305 + 74 pages), never blocking the sheet.
+    startAnimationChannelIndexGrowth(
+      fetch = { url, referer -> fetchText(url, referer) },
+      parse = { html, sourceName, sourceLabel ->
+        parseModelIndex(html, sourceName, sourceLabel)
+      },
+    )
+    return AdultChannelVocabularyCache.get("animation") ?: options
   }
+
+  /** fix203: live model/channel suggestions for the filter. */
+  suspend fun suggestChannels(
+    query: String,
+  ): List<AdultChannelOption> =
+    suggestAnimationChannels(query, sexVideo) { url, referer ->
+      fetchText(url, referer)
+    }
 
   private suspend fun channelVocabPart(
     block: suspend () -> List<AdultChannelOption>,
@@ -268,7 +289,7 @@ class AnimationApiClient(
       emptyList()
     }
 
-  private fun parseModelIndex(
+  internal fun parseModelIndex(
     html: String,
     sourceName: String,
     sourceLabel: String,
@@ -334,7 +355,7 @@ class AnimationApiClient(
         rule34VideoPage(query, selected, page, channel.slug)
       "RULE34TUBE" ->
         rule34TubePage(query, selected, page, channel.slug)
-      "XHAMSTER", "EPORNER" -> {
+      "XHAMSTER", "EPORNER", "PORNHUB" -> {
         val client = sexVideo
           ?: return SourcePage(emptyList(), 0, false, failed = true)
         val raw =
