@@ -107,6 +107,14 @@
     <string name="filter_current_season">فصل جاری</string>
     <string name="search_empty_title">نتیجه‌ای یافت نشد</string>
     <string name="search_empty_subtitle">عبارت دیگری را امتحان کنید یا فیلتر فعال را تغییر دهید.</string>
+    <string name="adult_search_animation_channel_empty_title">برای این چنل محتوای انیمیشنی پیدا نشد</string>
+    <string name="adult_search_animation_channel_empty_subtitle">این چنل ممکن است فقط فیلم واقعی داشته باشد؛ فیلتر چنل را بردارید یا چنل دیگری انتخاب کنید.</string>
+    <string name="adult_search_all_sources_failed_title">منبع‌ها جواب نمی‌دهند</string>
+    <string name="adult_search_all_sources_failed_subtitle">همه منبع‌های فیلم ۱۸+ خطا دادند یا دیر جواب دادند؛ اینترنت یا فیلترشکن را چک کنید و دوباره تلاش کنید.</string>
+    <string name="adult_search_channel_unavailable_title">این چنل در دسترس نیست</string>
+    <string name="adult_search_channel_unavailable_subtitle">چنل انتخابی ممکن است بن یا حذف شده باشد، یا منبعش جواب نمی‌دهد؛ چنل دیگری انتخاب کنید یا دوباره تلاش کنید.</string>
+    <string name="adult_search_channel_empty_title">برای این چنل ویدیویی پیدا نشد</string>
+    <string name="adult_search_channel_empty_subtitle">این چنل با فیلترهای فعلی ویدیویی ندارد؛ فیلتر چنل را بردارید یا چنل دیگری انتخاب کنید.</string>
     <string name="search_results_count">%1$s انیمه یافت شد</string>
     <string name="search_trending_suggestion_title">پیشنهادهای محبوب برای کشف</string>
 
@@ -613,6 +621,10 @@
     <string name="details_character_background">پس‌زمینه</string>
     <string name="details_character_voice_actor">صداپیشه: %1$s</string>
     <string name="details_studio_label">استودیو</string>
+    <string name="details_trailer_label">تریلر</string>
+    <string name="details_premium_label">پریمیوم</string>
+    <string name="details_uploader_label">آپلودر: %1$s</string>
+    <string name="details_upload_date_label">تاریخ آپلود: %1$s</string>
     <string name="settings_section_playback_sources">منابع پخش</string>
 
     <!-- 1.0.18: download location (where finished downloads go) -->
@@ -671,6 +683,8 @@
     <string name="adult_search_filter_channel_hint">جستجوی چنل…</string>
     <string name="adult_search_no_channels">چنلی پیدا نشد</string>
     <string name="adult_search_channels_loading">در حال بارگذاری چنل‌ها…</string>
+    <string name="adult_search_channel_select_all">انتخاب همه نتایج</string>
+    <string name="adult_search_channel_clear">پاک‌کردن چنل‌ها</string>
     <string name="adult_search_no_countries">کشوری پیدا نشد</string>
     <string name="comics_title">کمیک هنتای</string>
     <string name="comic_search_hint">جستجوی کمیک…</string>
