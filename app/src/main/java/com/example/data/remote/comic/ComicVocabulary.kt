@@ -179,14 +179,14 @@ object ComicVocabulary {
 
   /**
    * Local vocabulary search, the animation ranking: exact and
-   * prefix matches first, then by real source count. At most
-   * [limit] chips ever reach the filter sheet, however large
-   * the cached vocabulary is.
+   * prefix matches first, then by real source count. fix203:
+   * no artificial result cap — rendering is incremental in
+   * the filter sheet, searching reaches the whole vocabulary.
    */
   fun search(
     vocabulary: List<ComicGenreOption>,
     query: String,
-    limit: Int = 80,
+    limit: Int = Int.MAX_VALUE,
   ): List<ComicGenreOption> {
     val normalizedQuery = AdultContentBlacklist.normalize(query)
     if (normalizedQuery.isBlank()) {
