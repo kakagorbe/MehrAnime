@@ -45,6 +45,20 @@ interface ComicSourceClient {
   /** This source's live genre/tag vocabulary for the filter sheet. */
   suspend fun genreOptions(): NetworkResult<List<ComicGenreOption>>
 
+  /**
+   * Live vocabulary suggestions for a typed fragment (the comic
+   * twin of the animation live suggestions): the long tail no
+   * cached index page carries — a parody with a hundred
+   * galleries is on no popular page, but autocomplete finds it.
+   * Sources without an autocomplete keep the empty default; the
+   * repository merges what answers and completes the slug fields
+   * of the mirrors from the label.
+   */
+  suspend fun suggestVocabulary(
+    query: String,
+  ): NetworkResult<List<ComicGenreOption>> =
+    NetworkResult.Success(emptyList())
+
   suspend fun details(sourceKey: String): NetworkResult<ComicDetails>
 
   suspend fun chapter(
