@@ -62,14 +62,9 @@ class SettingsDataStoreRepository(private val context: Context) : SettingsReposi
     val DOWNLOAD_LOCATION = stringPreferencesKey("download_location")
     // 1.0.18: SAF tree URI of the user-picked download folder, if any.
     val CUSTOM_DOWNLOAD_FOLDER_URI = stringPreferencesKey("custom_download_folder_uri")
-    // 1.0.41: adult proxy (Adults section only) — toggle + address.
-    val ADULT_PROXY_ENABLED = booleanPreferencesKey("adult_proxy_enabled")
+    // Private-proxy backup address (four Cloudflare-blocked sources
+    // only); same key older versions used, so a saved address lives.
     val ADULT_PROXY_ADDRESS = stringPreferencesKey("adult_proxy_address")
-    // 1.0.41: ZEUS backup proxies — country + pinned backup ("" = Auto).
-    val BACKUP_PROXY_COUNTRY = stringPreferencesKey("backup_proxy_country")
-    val BACKUP_PROXY_SELECTION = stringPreferencesKey("backup_proxy_selection")
-    // 1.0.43: automatic VPN detection (default ON).
-    val AUTO_DETECT_VPN = booleanPreferencesKey("auto_detect_vpn")
   }
 
   override val settingsFlow: Flow<UserSettings> =
@@ -108,14 +103,7 @@ class SettingsDataStoreRepository(private val context: Context) : SettingsReposi
           maxLineDurationMs = (prefs[Keys.SUBTITLE_MAX_LINE_MS] ?: 5_000L).coerceIn(2_000L, 8_000L),
           downloadLocation = DownloadLocation.fromStorageKey(prefs[Keys.DOWNLOAD_LOCATION]),
           customDownloadFolderUri = prefs[Keys.CUSTOM_DOWNLOAD_FOLDER_URI],
-          // 1.0.41: adult proxy — default ON, default is Amin's proxy.
-          adultProxyEnabled = prefs[Keys.ADULT_PROXY_ENABLED] ?: true,
           adultProxyAddress = prefs[Keys.ADULT_PROXY_ADDRESS] ?: "103.237.102.191:11111",
-          // 1.0.41: ZEUS backup proxies — default DE, Auto (no pin).
-          backupProxyCountry = prefs[Keys.BACKUP_PROXY_COUNTRY] ?: "DE",
-          backupProxySelection = prefs[Keys.BACKUP_PROXY_SELECTION] ?: "",
-          // 1.0.43: automatic VPN detection — default ON.
-          autoDetectVpn = prefs[Keys.AUTO_DETECT_VPN] ?: true,
         )
       }
 
@@ -237,39 +225,4 @@ class SettingsDataStoreRepository(private val context: Context) : SettingsReposi
     }
   }
 
-  // 1.0.41: adult proxy toggle (Adults section only).
-  override suspend fun updateAdultProxyEnabled(enabled: Boolean) {
-    context.settingsDataStore.edit { prefs -> prefs[Keys.ADULT_PROXY_ENABLED] = enabled }
-  }
-
-  // 1.0.41: adult proxy address (host:port, or a full proxy URL).
-  // The Settings screen validates before saving; a blank/invalid
-  // value parses to null in MainShell, so the chain is empty and
-  // adult traffic goes direct (filtered) — never to a broken proxy.
-  override suspend fun updateAdultProxyAddress(address: String) {
-    context.settingsDataStore.edit { prefs ->
-      prefs[Keys.ADULT_PROXY_ADDRESS] = address.trim()
-    }
-  }
-
-  // 1.0.41: ZEUS backup proxy country (uppercased, e.g. "DE").
-  override suspend fun updateBackupProxyCountry(country: String) {
-    context.settingsDataStore.edit { prefs ->
-      prefs[Keys.BACKUP_PROXY_COUNTRY] = country.trim().uppercase()
-    }
-  }
-
-  // 1.0.41: pinned backup proxy URL ("" = Auto). The URL may carry
-  // credentials — it is stored only in private preferences, never
-  // displayed unmasked and never logged.
-  override suspend fun updateBackupProxySelection(selection: String) {
-    context.settingsDataStore.edit { prefs ->
-      prefs[Keys.BACKUP_PROXY_SELECTION] = selection.trim()
-    }
-  }
-
-  // 1.0.43: automatic VPN detection toggle.
-  override suspend fun updateAutoDetectVpn(enabled: Boolean) {
-    context.settingsDataStore.edit { prefs -> prefs[Keys.AUTO_DETECT_VPN] = enabled }
-  }
 }
