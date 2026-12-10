@@ -74,7 +74,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.CrashLogger
@@ -83,6 +82,7 @@ import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.ConnectivityProbe
 import com.example.data.remote.common.ConnectivityProbeResult
 import com.example.data.remote.common.DiagLogger
+import com.example.data.remote.common.ReportSender
 import com.example.data.remote.common.ProbeErrorKind
 import com.example.data.remote.common.VpnDetector
 import com.example.domain.model.AppAudioLanguage
@@ -105,7 +105,6 @@ import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.themePreviewAccent
 import com.example.ui.theme.themePreviewSecondary
 import com.example.ui.theme.toFontFamily
-import java.io.File
 
 private enum class SettingsLegalDialog {
   ABOUT_US,
@@ -175,47 +174,38 @@ fun SettingsScreen(
       }
     }
 
-  // 1.0.30: share the latest crash log so Amin can send the stack
-  // trace without Developer options. CrashLogger writes it to the
-  // public Downloads folder at crash time (timestamped file, since
-  // 1.0.30); the MediaStore Uri is shared directly when one exists.
-  // Otherwise the internal latest log is copied into the FileProvider
-  // downloads/ dir and shared from there. No log yet -> toast, no
-  // chooser. Never throws.
-  fun shareCrashLog() {
-    val shared =
+  // The app itself sends the latest crash log to Amin on Telegram
+  // (ReportSender -> subscription Worker); no share chooser and no
+  // manual file sending by the user. The report is queued on-device
+  // first, so being offline only delays it. The Downloads copy stays
+  // as a backup. No log yet -> toast. Never throws.
+  fun sendCrashLog() {
+    val text =
       runCatching {
-        val publicUri = CrashLogger.latestPublicLogUri(context)
-        if (publicUri != null) {
-          val intent =
-            Intent(Intent.ACTION_SEND).apply {
-              type = "text/plain"
-              putExtra(Intent.EXTRA_STREAM, publicUri)
-              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-          context.startActivity(
-            Intent.createChooser(intent, context.getString(R.string.settings_crash_log_title))
-          )
-          return@runCatching true
+        val internal = CrashLogger.logFile(context)
+        if (internal.exists()) {
+          internal.readText()
+        } else {
+          val publicUri = CrashLogger.latestPublicLogUri(context)
+          publicUri?.let { uri ->
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+          }.orEmpty()
         }
-        val source = CrashLogger.logFile(context).takeIf { it.exists() } ?: return@runCatching false
-        val dir = File(context.filesDir, "downloads").apply { mkdirs() }
-        val copy = File(dir, CrashLogger.FILE_NAME)
-        source.copyTo(copy, overwrite = true)
-        val uri =
-          FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copy)
-        val intent =
-          Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          }
-        context.startActivity(
-          Intent.createChooser(intent, context.getString(R.string.settings_crash_log_title))
+      }.getOrDefault("")
+    val queued =
+      text.isNotBlank() &&
+        ReportSender.enqueueLog(
+          kind = "crash",
+          section = "تنظیمات — ارسال گزارش کرش",
+          detail = text,
         )
-        true
-      }.getOrDefault(false)
-    if (!shared) toastState.show(crashLogEmptyMsg)
+    toastState.show(
+      if (queued) {
+        context.getString(R.string.settings_report_send_queued)
+      } else {
+        crashLogEmptyMsg
+      }
+    )
   }
 
   // 1.0.46: writes the buffered diagnostics events to Downloads
@@ -229,43 +219,38 @@ fun SettingsScreen(
     }
   }
 
-  // 1.0.46: share the latest diagnostics log (public Downloads file
-  // first, internal latest copy as fallback) — same shape as the
-  // crash-log share above.
-  fun shareDiagLog() {
-    val shared =
+  // Same direct-send shape as the crash log above: flush the current
+  // buffer to the internal file first, then queue its text for
+  // delivery to Amin on Telegram. No chooser, nothing for the user
+  // to send by hand.
+  fun sendDiagLog() {
+    runCatching { DiagLogger.saveToDownloads(context) }
+    val text =
       runCatching {
-        val publicUri = DiagLogger.latestPublicLogUri(context)
-        if (publicUri != null) {
-          val intent =
-            Intent(Intent.ACTION_SEND).apply {
-              type = "text/plain"
-              putExtra(Intent.EXTRA_STREAM, publicUri)
-              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-          context.startActivity(
-            Intent.createChooser(intent, context.getString(R.string.settings_diag_log_title))
-          )
-          return@runCatching true
+        val internal = DiagLogger.logFile(context)
+        if (internal.exists()) {
+          internal.readText()
+        } else {
+          val publicUri = DiagLogger.latestPublicLogUri(context)
+          publicUri?.let { uri ->
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
+          }.orEmpty()
         }
-        val source = DiagLogger.logFile(context).takeIf { it.exists() } ?: return@runCatching false
-        val dir = File(context.filesDir, "downloads").apply { mkdirs() }
-        val copy = File(dir, DiagLogger.FILE_NAME)
-        source.copyTo(copy, overwrite = true)
-        val uri =
-          FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copy)
-        val intent =
-          Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          }
-        context.startActivity(
-          Intent.createChooser(intent, context.getString(R.string.settings_diag_log_title))
+      }.getOrDefault("")
+    val queued =
+      text.isNotBlank() &&
+        ReportSender.enqueueLog(
+          kind = "diag",
+          section = "تنظیمات — ارسال لاگ تشخیص شبکه",
+          detail = text,
         )
-        true
-      }.getOrDefault(false)
-    if (!shared) toastState.show(diagLogEmptyMsg)
+    toastState.show(
+      if (queued) {
+        context.getString(R.string.settings_report_send_queued)
+      } else {
+        diagLogEmptyMsg
+      }
+    )
   }
 
   LaunchedEffect(Unit) {
@@ -792,12 +777,12 @@ fun SettingsScreen(
 
               SettingsGroupDivider()
 
-              // 1.0.30: share the latest crash log.
+              // Send the latest crash log to Amin (direct, in-app).
               SettingsActionRow(
                 icon = Icons.Outlined.BugReport,
                 title = stringResource(R.string.settings_crash_log_title),
                 subtitle = stringResource(R.string.settings_crash_log_subtitle),
-                onClick = { shareCrashLog() },
+                onClick = { sendCrashLog() },
                 testTag = "settings_action_crash_log",
               )
 
@@ -832,12 +817,12 @@ fun SettingsScreen(
 
               SettingsGroupDivider()
 
-              // 1.0.46: share the latest saved diagnostics log.
+              // Send the diagnostics log to Amin (direct, in-app).
               SettingsActionRow(
                 icon = Icons.Outlined.BugReport,
                 title = stringResource(R.string.settings_diag_log_title),
                 subtitle = stringResource(R.string.settings_diag_log_subtitle),
-                onClick = { shareDiagLog() },
+                onClick = { sendDiagLog() },
                 testTag = "settings_action_diag_log",
               )
             }
