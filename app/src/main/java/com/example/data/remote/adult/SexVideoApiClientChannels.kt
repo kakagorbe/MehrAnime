@@ -43,13 +43,28 @@ import org.jsoup.Jsoup
  * picked channels union (OR), across sources too.
  */
 
-private data class ChannelIndex(
+internal data class ChannelIndex(
   val source: SexVideoSource,
   val kind: String,
   val indexUrl: String,
   val hrefMarker: String,
   val sourceLabel: String,
 )
+
+// fix203: named so the background index growth (ChannelSuggest)
+// pages the same indexes with the same parser. Declared before
+// CHANNEL_INDEXES: top-level vals initialize in file order.
+internal val TUBE8_INDEX =
+  ChannelIndex(
+    SexVideoSource.TUBE8, "pornstar",
+    "https://www.tube8.com/pornstars/", "/pornstar/", "Tube8",
+  )
+
+internal val TNAFLIX_INDEX =
+  ChannelIndex(
+    SexVideoSource.TNAFLIX, "channel",
+    "https://www.tnaflix.com/channels", "/channel/", "TNAFlix",
+  )
 
 private val CHANNEL_INDEXES =
   listOf(
@@ -76,14 +91,8 @@ private val CHANNEL_INDEXES =
       "https://www.thumbzilla.com/channels/", "/channel/",
       "Thumbzilla",
     ),
-    ChannelIndex(
-      SexVideoSource.TUBE8, "pornstar",
-      "https://www.tube8.com/pornstars/", "/pornstar/", "Tube8",
-    ),
-    ChannelIndex(
-      SexVideoSource.TNAFLIX, "channel",
-      "https://www.tnaflix.com/channels", "/channel/", "TNAFlix",
-    ),
+    TUBE8_INDEX,
+    TNAFLIX_INDEX,
   )
 
 /** Whole sex-video channel vocabulary (cached, parallel). */
@@ -122,15 +131,33 @@ suspend fun SexVideoApiClient.fetchChannelVocabulary():
             } catch (_: Exception) {
               emptyList()
             }
+          } +
+          // fix203: RedTube's whole star vocabulary in one
+          // Stars-API fetch (23.5k names), searched locally.
+          async {
+            try {
+              withTimeoutOrNull(
+                SexVideoApiClient.SOURCE_TIMEOUT_MS,
+              ) {
+                fetchRedTubeStars()
+              } ?: emptyList()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
           }
       jobs.awaitAll()
     }
   val options = AdultChannels.clean(lists.flatten())
   AdultChannelVocabularyCache.put("sex", options)
-  return options
+  // fix203: the paginated indexes (Tube8/TNAFlix) keep growing
+  // in the background; the sheet never waits on them.
+  startSexChannelIndexGrowth()
+  return AdultChannelVocabularyCache.get("sex") ?: options
 }
 
-private fun parseChannelIndex(
+internal fun parseChannelIndex(
   index: ChannelIndex,
   html: String,
 ): List<AdultChannelOption> {
@@ -219,10 +246,29 @@ suspend fun SexVideoApiClient.fetchChannelPage(
   val safePage = page.coerceAtLeast(1)
   return when (option.sexVideoSource) {
     SexVideoSource.PORNHUB ->
-      parsePornhubChannelCards(
-        fetchText(
+      // fix203: model profiles list at /model/<slug>/videos,
+      // channels at /channels/<slug>/videos; the gate/302/lite
+      // bot responses retry instead of reading as empty.
+      fetchPornhubText(
+        if (option.kind == "model") {
+          "https://www.pornhub.com/model/$slug/videos" +
+            "?page=$safePage"
+        } else {
           "https://www.pornhub.com/channels/$slug/videos" +
-            "?page=$safePage",
+            "?page=$safePage"
+        },
+      )?.let { parsePornhubChannelCards(it) } ?: emptyList()
+    SexVideoSource.REDTUBE ->
+      parseRedTubeStarCards(
+        fetchText(
+          "https://www.redtube.com/pornstar/$slug" +
+            if (safePage > 1) "?page=$safePage" else "",
+        ),
+      )
+    SexVideoSource.YOUJIZZ ->
+      parseYouJizzCards(
+        fetchText(
+          "https://www.youjizz.com/search/$slug-$safePage.html",
         ),
       )
     SexVideoSource.EPORNER ->
@@ -292,34 +338,46 @@ suspend fun SexVideoApiClient.fetchChannelPage(
 }
 
 /**
- * Pornhub channel listing cards: `div.title a` carries the
- * viewkey + title, `.duration .time` and `.views` sit in the
- * same under-thumb block. Thumbs stay null (the /plain/
- * transforms 403, same rule as the API parser).
+ * Pornhub channel/model listing cards (fix203, live-probed
+ * 2026-12-10): `li.pcVideoListItem[data-video-vkey]` inside the
+ * scoped container (`ul#showAllChanelVideos` channel,
+ * `ul#mostRecentVideosSection` model — header menus carry
+ * unrelated premium cards, so the scope matters). The old
+ * `div.title a` pattern matches zero cards on today's markup.
+ * Thumbs stay null (the /plain/ transforms 403, same rule as
+ * the API parser).
  */
 private fun SexVideoApiClient.parsePornhubChannelCards(
   html: String,
 ): List<SexVideoItem> {
   val doc = Jsoup.parse(html)
+  val scope =
+    doc.selectFirst(
+      "ul#showAllChanelVideos, ul#mostRecentVideosSection, " +
+        "ul#modelMostRecentVideosSection, ul#videoSearchResult",
+    ) ?: doc.body()
   val byUrl = LinkedHashMap<String, SexVideoItem>()
-  for (link in doc.select("div.title a[href]")) {
+  for (card in scope.select("li.pcVideoListItem")) {
+    val link =
+      card.selectFirst("a[href*=viewkey=]") ?: continue
     val href = link.attr("href").trim()
     val viewkey =
-      href.substringAfter("viewkey=", "")
-        .substringBefore('&')
-        .substringBefore('#')
-        .trim()
-    val title = link.text().trim()
+      card.attr("data-video-vkey").trim().takeIf { it.isNotBlank() }
+        ?: href.substringAfter("viewkey=", "")
+          .substringBefore('&')
+          .substringBefore('#')
+          .trim()
+    val title =
+      link.attr("title").trim().takeIf { it.isNotBlank() }
+        ?: link.text().trim()
     if (viewkey.isBlank() || title.isBlank()) continue
     val pageUrl =
       "https://www.pornhub.com/view_video.php?viewkey=$viewkey"
-    val block = link.parents().firstOrNull {
-      it.selectFirst(".duration .time") != null ||
-        it.selectFirst(".views") != null
-    }
     val durationText =
-      block?.selectFirst(".duration .time")?.text().orEmpty()
-    val viewsText = block?.selectFirst(".views")?.text().orEmpty()
+      card.selectFirst("var.duration")?.text().orEmpty()
+    val viewsText =
+      card.selectFirst("span.views var")?.text()
+        ?: card.selectFirst("span.views")?.text().orEmpty()
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
         source = SexVideoSource.PORNHUB,
