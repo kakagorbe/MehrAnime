@@ -164,7 +164,7 @@ fun ComicSearchSection(
       scrollStateKey = "comic_search_scroll",
       uiState = uiState,
       onLoadMore = viewModel::loadMore,
-      onRetry = viewModel::refresh,
+      onRetry = { viewModel.refresh(forceRefresh = true) },
       onClearFilters = viewModel::clearFilters,
       onOpenComicDetails = onOpenComicDetails,
       modifier = Modifier.weight(1f),
