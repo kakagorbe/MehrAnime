@@ -1,16 +1,22 @@
 package com.example.ui.search
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultChannelOption
+import com.example.data.remote.adult.AdultChannelVocabularyCache
 import com.example.data.remote.adult.AdultChannels
 import com.example.data.remote.adult.AdultGenreCount
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.AnimationVocabulary
+import com.example.data.remote.adult.AnimationVocabularyGroup
 import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.adult.SexVideoSource
+import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.domain.model.Anime
 import com.example.domain.repository.AnimeRepository
@@ -25,6 +31,13 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * fix209: most channels "select all results" may pick at
+ * once. Past this the button disables (narrow the search
+ * first) instead of building hundreds of chips.
+ */
+internal const val MAX_SELECT_ALL_CHANNELS = 200
 
 /**
  * 1.0.23: adults search — name search + genre filter over the live
@@ -68,16 +81,31 @@ import kotlinx.coroutines.launch
 class AdultSearchViewModel(
   private val animeRepository: AnimeRepository,
   private val adultPasswordStore: AdultPasswordStore,
+  // fix209 workA: process-death restore of query/tab/applied
+  // filters. Default keeps non-navigation callers compiling;
+  // the Factory passes the real handle from CreationExtras.
+  private val savedStateHandle: SavedStateHandle =
+    SavedStateHandle(),
 ) : ViewModel() {
 
-  private val _uiState = MutableStateFlow(AdultSearchUiState())
+  private val _uiState =
+    MutableStateFlow(restoredUiState())
   val uiState: StateFlow<AdultSearchUiState> = _uiState.asStateFlow()
 
   private val _isUnlocked =
     MutableStateFlow(adultPasswordStore.isUnlockedThisSession)
   val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
 
-  private val searchQueryFlow = MutableStateFlow("")
+  // fix209 workA: set when the subscription ran out mid-session
+  // so the screen can reopen the dialog with the honest
+  // subscription error instead of silently locking.
+  private val _subscriptionExpired = MutableStateFlow(false)
+  val subscriptionExpired: StateFlow<Boolean> =
+    _subscriptionExpired.asStateFlow()
+  private var expiryJob: Job? = null
+
+  private val searchQueryFlow =
+    MutableStateFlow(_uiState.value.query)
   private var searchJob: Job? = null
   // 1.0.23: search generation — typing (debounced) and filter
   // applies launch separate searches; a stale one finishing late
@@ -116,6 +144,21 @@ class AdultSearchViewModel(
   // same guard shape as the animation vocabulary.
   private var channelJob: Job? = null
   private var channelGeneration = 0
+  // fix209: channel-vocabulary loads in flight, per tab. The
+  // load itself is slot-correct (each tab has its own
+  // vocabulary field), so it is never cancelled on a tab
+  // switch; what raced was the single shared loading flag —
+  // opening the filter on the new tab saw the old tab's load
+  // and never started its own, leaving an empty sheet.
+  private val channelVocabularyInFlight =
+    mutableSetOf<AdultSearchTab>()
+  // fix209: when each tab's channel vocabulary was loaded.
+  // It used to load once per process (needsLoad was only
+  // "is empty"), so renamed/removed channels kept stale
+  // names in the sheet even after the data-layer cache
+  // expired; now it reloads on the same 6 h TTL.
+  private val channelVocabularyLoadedAt =
+    HashMap<AdultSearchTab, Long>()
 
   // Loaded results are kept per adult tab, together with the visible
   // window and paging state. Switching tabs used to clear the list and
@@ -224,6 +267,222 @@ class AdultSearchViewModel(
 
   init {
     observeDebouncedSearch()
+    // fix209 workA: persist query/tab/applied filters on every
+    // change (small fields only — never results, never unlock).
+    viewModelScope.launch {
+      _uiState.collect { persistUiState(it) }
+    }
+    scheduleSubscriptionExpiry()
+  }
+
+  // ---- fix209 workA: SavedState (process death) ----
+  // Restored: query, tab, applied + per-tab saved filters
+  // (genres/countries/sources/channels/animation options).
+  // Deliberately NOT restored: the unlock (session-only rule —
+  // after a kill the password dialog shows, then unlock()
+  // re-runs the restored search) and results/drafts/popup.
+
+  private fun restoredUiState(): AdultSearchUiState {
+    fun strings(key: String): Set<String> =
+      savedStateHandle.get<ArrayList<String>>(key)
+        ?.toSet() ?: emptySet()
+    fun channels(key: String): Set<AdultChannelOption> =
+      strings(key).mapNotNull { decodeChannel(it) }.toSet()
+    fun sources(key: String): Set<SexVideoSource> =
+      strings(key).mapNotNull { name ->
+        SexVideoSource.entries.firstOrNull { it.name == name }
+      }.toSet()
+    fun options(
+      key: String,
+    ): Map<String, AnimationVocabularyOption> =
+      strings(key).mapNotNull { decodeAnimationOption(it) }
+        .associateBy { it.key }
+    val tab = savedStateHandle.get<String>(KEY_TAB)
+      ?.let { name ->
+        AdultSearchTab.entries.firstOrNull { it.name == name }
+      } ?: AdultSearchTab.HENTAI
+    return AdultSearchUiState(
+      query = savedStateHandle.get<String>(KEY_QUERY) ?: "",
+      tab = tab,
+      selectedGenres = strings(KEY_GENRES),
+      selectedCountries = strings(KEY_COUNTRIES),
+      selectedSources = sources(KEY_SOURCES),
+      selectedChannels = channels(KEY_CHANNELS),
+      selectedAnimationOptions = options(KEY_ANIM_OPTIONS),
+      savedHentaiGenres = strings(KEY_SAVED_HENTAI_GENRES),
+      savedSexVideoGenres = strings(KEY_SAVED_SEX_GENRES),
+      savedSexVideoCountries = strings(KEY_SAVED_SEX_COUNTRIES),
+      savedSexVideoSources = sources(KEY_SAVED_SEX_SOURCES),
+      savedAnimationGenres = strings(KEY_SAVED_ANIM_GENRES),
+      savedAnimationOptions = options(KEY_SAVED_ANIM_OPTIONS),
+      savedHentaiChannels = channels(KEY_SAVED_HENTAI_CHANNELS),
+      savedSexVideoChannels = channels(KEY_SAVED_SEX_CHANNELS),
+      savedAnimationChannels =
+        channels(KEY_SAVED_ANIM_CHANNELS),
+    )
+  }
+
+  private fun persistUiState(state: AdultSearchUiState) {
+    fun put(key: String, values: Collection<String>) {
+      savedStateHandle[key] = ArrayList(values)
+    }
+    savedStateHandle[KEY_QUERY] = state.query
+    savedStateHandle[KEY_TAB] = state.tab.name
+    put(KEY_GENRES, state.selectedGenres)
+    put(KEY_COUNTRIES, state.selectedCountries)
+    put(KEY_SOURCES, state.selectedSources.map { it.name })
+    put(KEY_CHANNELS, state.selectedChannels.map {
+      encodeChannel(it)
+    })
+    put(KEY_ANIM_OPTIONS,
+      state.selectedAnimationOptions.values.map {
+        encodeAnimationOption(it)
+      })
+    put(KEY_SAVED_HENTAI_GENRES, state.savedHentaiGenres)
+    put(KEY_SAVED_SEX_GENRES, state.savedSexVideoGenres)
+    put(KEY_SAVED_SEX_COUNTRIES, state.savedSexVideoCountries)
+    put(KEY_SAVED_SEX_SOURCES,
+      state.savedSexVideoSources.map { it.name })
+    put(KEY_SAVED_ANIM_GENRES, state.savedAnimationGenres)
+    put(KEY_SAVED_ANIM_OPTIONS,
+      state.savedAnimationOptions.values.map {
+        encodeAnimationOption(it)
+      })
+    put(KEY_SAVED_HENTAI_CHANNELS,
+      state.savedHentaiChannels.map { encodeChannel(it) })
+    put(KEY_SAVED_SEX_CHANNELS,
+      state.savedSexVideoChannels.map { encodeChannel(it) })
+    put(KEY_SAVED_ANIM_CHANNELS,
+      state.savedAnimationChannels.map { encodeChannel(it) })
+  }
+
+  private fun encodeChannel(
+    option: AdultChannelOption,
+  ): String =
+    listOf(option.key, option.label, option.sourceLabel)
+      .joinToString(FIELD_SEP)
+
+  private fun decodeChannel(
+    raw: String,
+  ): AdultChannelOption? {
+    val parts = raw.split(FIELD_SEP)
+    if (parts.size < 3 || parts[0].isBlank()) return null
+    return AdultChannelOption(
+      key = parts[0],
+      label = parts[1],
+      sourceLabel = parts[2],
+    )
+  }
+
+  private fun encodeAnimationOption(
+    option: AnimationVocabularyOption,
+  ): String =
+    listOf(
+      option.key,
+      option.label,
+      option.group.name,
+      option.count.toString(),
+      option.aliases.joinToString(ALIAS_SEP),
+      option.popularRank?.toString() ?: "",
+      option.rule34VideoSlug ?: "",
+      option.rule34VideoIsCategory.toString(),
+      option.rule34TubeSlug ?: "",
+      option.rule34TubeIsCategory.toString(),
+      option.epornerCategorySlug ?: "",
+      option.porn3dxTagId?.toString() ?: "",
+      option.porn3dxSlug ?: "",
+      option.hentaigasmGenreSlug ?: "",
+      option.watchHentaiGenreSlug ?: "",
+      option.hentaiMamaGenreSlug ?: "",
+    ).joinToString(FIELD_SEP)
+
+  private fun decodeAnimationOption(
+    raw: String,
+  ): AnimationVocabularyOption? {
+    val p = raw.split(FIELD_SEP)
+    if (p.size < 16 || p[0].isBlank()) return null
+    fun str(i: Int): String? = p[i].takeIf { it.isNotBlank() }
+    return AnimationVocabularyOption(
+      key = p[0],
+      label = p[1],
+      group = AnimationVocabularyGroup.entries
+        .firstOrNull { it.name == p[2] }
+        ?: AnimationVocabularyGroup.OTHER,
+      count = p[3].toLongOrNull() ?: 0L,
+      aliases = p[4].split(ALIAS_SEP)
+        .filter { it.isNotBlank() },
+      popularRank = p[5].toIntOrNull(),
+      rule34VideoSlug = str(6),
+      rule34VideoIsCategory = p[7].toBoolean(),
+      rule34TubeSlug = str(8),
+      rule34TubeIsCategory = p[9].toBoolean(),
+      epornerCategorySlug = str(10),
+      porn3dxTagId = p[11].toLongOrNull(),
+      porn3dxSlug = str(12),
+      hentaigasmGenreSlug = str(13),
+      watchHentaiGenreSlug = str(14),
+      hentaiMamaGenreSlug = str(15),
+    )
+  }
+
+  // ---- fix209 workA: subscription expiry mid-search ----
+
+  private fun scheduleSubscriptionExpiry() {
+    expiryJob?.cancel()
+    val expiresAt = adultPasswordStore.unlockExpiresAtMs
+      ?: return
+    if (!_isUnlocked.value) return
+    expiryJob = viewModelScope.launch {
+      val waitMs = expiresAt - System.currentTimeMillis()
+      if (waitMs > 0) delay(waitMs)
+      if (adultPasswordStore.isSubscriptionExpired()) {
+        lockForSubscriptionExpiry()
+      }
+    }
+  }
+
+  /** True when this call locked the section (expired). */
+  private fun checkSubscriptionExpiry(): Boolean {
+    if (!_isUnlocked.value) return false
+    if (!adultPasswordStore.isSubscriptionExpired()) {
+      return false
+    }
+    lockForSubscriptionExpiry()
+    return true
+  }
+
+  private fun lockForSubscriptionExpiry() {
+    adultPasswordStore.lock()
+    // Invalidate + stop everything in flight: no partial or
+    // late result may land after the lock.
+    searchGeneration += 1
+    channelGeneration += 1
+    vocabularyGeneration += 1
+    searchJob?.cancel(); searchJob = null
+    sexVideoPageJob?.cancel(); sexVideoPageJob = null
+    animationPageJob?.cancel(); animationPageJob = null
+    fallbackJob?.cancel(); fallbackJob = null
+    channelJob?.cancel(); channelJob = null
+    vocabularyJob?.cancel(); vocabularyJob = null
+    tabSnapshots.clear()
+    allResults = emptyList()
+    resetSexVideoPaging()
+    resetAnimationPaging()
+    _isUnlocked.value = false
+    _subscriptionExpired.value = true
+    _uiState.update {
+      it.copy(
+        isLoading = false,
+        isCatalogLoading = false,
+        isUnreachable = false,
+        errorKind = AdultSearchErrorKind.NONE,
+        results = emptyList(),
+        hasMoreResults = false,
+        isFilterPopupOpen = false,
+        channelSuggestions = emptyList(),
+        animationVocabularySuggestions = emptyList(),
+      )
+    }
   }
 
   /**
@@ -324,6 +583,8 @@ class AdultSearchViewModel(
     return when (adultPasswordStore.verifyPasswordOrSubscription(password)) {
       PasswordCheckOutcome.OK -> {
         _isUnlocked.value = true
+        _subscriptionExpired.value = false
+        scheduleSubscriptionExpiry()
         refresh()
         null
       }
@@ -351,6 +612,11 @@ class AdultSearchViewModel(
     // fix203: stale channel suggestions never land on a new tab.
     channelJob?.cancel()
     channelGeneration++
+    // fix209: same for the animation tag vocabulary — cancel
+    // alone is cooperative, a result already past its last
+    // suspension could still publish into the new tab.
+    vocabularyJob?.cancel()
+    vocabularyGeneration++
     saveCurrentTabSnapshot(current)
     val savedHentaiGenres =
       if (current.tab == AdultSearchTab.HENTAI) current.selectedGenres else current.savedHentaiGenres
@@ -455,12 +721,18 @@ class AdultSearchViewModel(
         channelQuery = "",
         channelSuggestions = emptyList(),
         isChannelSuggestLoading = false,
+        // fix209: the spinner belongs to the tab being shown;
+        // a vocabulary load still running for the tab just
+        // left must not spin (or block) this tab's sheet.
+        isChannelVocabularyLoading =
+          tab in channelVocabularyInFlight,
         isFilterPopupOpen = false,
         isLoading =
           restoredSnapshot == null && _isUnlocked.value && tab != AdultSearchTab.COMIC,
         isCatalogLoading =
           if (restoredSnapshot != null) false else it.isCatalogLoading,
         isUnreachable = false,
+        errorKind = AdultSearchErrorKind.NONE,
         results = restoredSnapshot?.visibleResults ?: emptyList(),
         hasMoreResults = restoredSnapshot?.hasMoreResults ?: false,
         genreCounts = restoredSnapshot?.genreCounts ?: it.genreCounts,
@@ -526,6 +798,7 @@ class AdultSearchViewModel(
    * silently and keeps the items, like the section pages.
    */
   fun loadMore() {
+    if (checkSubscriptionExpiry()) return
     if (_uiState.value.tab == AdultSearchTab.SEX_VIDEO) {
       loadMoreSexVideo()
       return
@@ -735,6 +1008,7 @@ class AdultSearchViewModel(
         generation == searchGeneration
     ) {
       val state = _uiState.value
+      val sizeBeforePage = allResults.size
       when (
         val result =
           animeRepository.searchAnimationCatalog(
@@ -764,7 +1038,14 @@ class AdultSearchViewModel(
           if (generation != searchGeneration) return true
           mergeIntoAllResults(result.data.results, animationSeenIds)
           animationNextPage += 1
-          animationHasMore = result.data.hasMore
+          // fix208: a fresh page whose items are ALL already
+          // seen (source repeating a page) ends paging —
+          // otherwise load-more loops on duplicates forever.
+          // An empty filtered page still pages on (1.0.81).
+          animationHasMore =
+            result.data.hasMore &&
+              !(result.data.results.isNotEmpty() &&
+                allResults.size == sizeBeforePage)
           fetched += 1
         }
         is NetworkResult.Error -> {
@@ -812,19 +1093,29 @@ class AdultSearchViewModel(
    */
   private fun loadChannelVocabulary() {
     val state = _uiState.value
+    val loadedAt = channelVocabularyLoadedAt[state.tab] ?: 0L
+    val stale =
+      System.currentTimeMillis() - loadedAt >=
+        AdultChannelVocabularyCache.TTL_MS
     val needsLoad =
       when (state.tab) {
         AdultSearchTab.SEX_VIDEO ->
-          state.sexChannelVocabulary.isEmpty()
+          state.sexChannelVocabulary.isEmpty() || stale
         AdultSearchTab.ANIMATION ->
-          state.animationChannelVocabulary.isEmpty()
+          state.animationChannelVocabulary.isEmpty() || stale
         // fix203: hentai brands ride the catalog, but Oppai
         // studios are fetched once for the merged group.
         AdultSearchTab.HENTAI ->
-          state.oppaiStudioVocabulary.isEmpty()
+          state.oppaiStudioVocabulary.isEmpty() || stale
         else -> false
       }
-    if (!needsLoad || state.isChannelVocabularyLoading) return
+    // fix209: only this tab's own in-flight load blocks a
+    // reload; another tab's load runs beside it (each writes
+    // its own vocabulary slot) instead of starving this tab.
+    if (!needsLoad || state.tab in channelVocabularyInFlight) {
+      return
+    }
+    channelVocabularyInFlight.add(state.tab)
     _uiState.update { it.copy(isChannelVocabularyLoading = true) }
     viewModelScope.launch {
       val options =
@@ -843,29 +1134,73 @@ class AdultSearchViewModel(
         } catch (_: Exception) {
           emptyList()
         }
+      channelVocabularyInFlight.remove(state.tab)
+      // fix209: a failed/empty refresh never wipes a
+      // vocabulary already on screen (stale beats empty,
+      // and the next popup open retries); a fresh one
+      // also re-labels picked channels by key, so a
+      // renamed channel's chip/draft shows its new name
+      // instead of the name it was picked under.
+      if (options.isNotEmpty()) {
+        channelVocabularyLoadedAt[state.tab] =
+          System.currentTimeMillis()
+      }
+      val freshByKey = options.associateBy { it.key }
+      fun relabel(
+        picked: Set<AdultChannelOption>,
+      ): Set<AdultChannelOption> =
+        if (freshByKey.isEmpty()) {
+          picked
+        } else {
+          picked.map { freshByKey[it.key] ?: it }.toSet()
+        }
       _uiState.update {
+        // fix209: the flag follows the tab on screen — this
+        // load finishing must not clear the spinner of a
+        // different tab whose load is still running, nor
+        // leave it spinning after a switch away and back.
+        val loading = it.tab in channelVocabularyInFlight
+        val relabelled = it.copy(
+          selectedChannels = relabel(it.selectedChannels),
+          draftChannels = relabel(it.draftChannels),
+          savedHentaiChannels = relabel(it.savedHentaiChannels),
+          savedSexVideoChannels =
+            relabel(it.savedSexVideoChannels),
+          savedAnimationChannels =
+            relabel(it.savedAnimationChannels),
+        )
         when (state.tab) {
           AdultSearchTab.SEX_VIDEO ->
-            it.copy(
-              sexChannelVocabulary = options,
-              isChannelVocabularyLoading = false,
+            relabelled.copy(
+              sexChannelVocabulary =
+                options.ifEmpty { it.sexChannelVocabulary },
+              isChannelVocabularyLoading = loading,
             )
           AdultSearchTab.ANIMATION ->
-            it.copy(
-              animationChannelVocabulary = options,
-              isChannelVocabularyLoading = false,
+            relabelled.copy(
+              animationChannelVocabulary =
+                options.ifEmpty {
+                  it.animationChannelVocabulary
+                },
+              isChannelVocabularyLoading = loading,
             )
           AdultSearchTab.HENTAI ->
-            it.copy(
-              oppaiStudioVocabulary = options,
-              isChannelVocabularyLoading = false,
+            relabelled.copy(
+              oppaiStudioVocabulary =
+                options.ifEmpty { it.oppaiStudioVocabulary },
+              isChannelVocabularyLoading = loading,
             )
-          else -> it.copy(isChannelVocabularyLoading = false)
+          else ->
+            relabelled.copy(isChannelVocabularyLoading = loading)
         }
       }
       // The grown vocabulary re-ranks the current query
       // locally; live suggestions are not re-fetched for it.
-      if (_uiState.value.tab == state.tab) {
+      // fix209: only while its sheet is still open — a closed
+      // sheet re-runs suggestions on the next open anyway.
+      if (_uiState.value.tab == state.tab &&
+        _uiState.value.isFilterPopupOpen
+      ) {
         val current = _uiState.value
         if (current.channelQuery.isBlank()) {
           loadChannelSuggestions(current.channelQuery)
@@ -915,11 +1250,16 @@ class AdultSearchViewModel(
    * local-only: brands + studios are already complete lists.
    */
   fun setChannelQuery(query: String) {
-    _uiState.update { it.copy(channelQuery = query) }
+    // fix208: a pasted profile URL shows (and searches) its
+    // slug; punctuation-only text stays visible but searches
+    // like blank (effectiveChannelQuery).
+    val display = AdultChannels.pastedUrlSlug(query) ?: query
+    _uiState.update { it.copy(channelQuery = display) }
     loadChannelSuggestions(query)
   }
 
-  private fun loadChannelSuggestions(query: String) {
+  private fun loadChannelSuggestions(rawQuery: String) {
+    val query = AdultChannels.effectiveChannelQuery(rawQuery)
     channelJob?.cancel()
     val generation = ++channelGeneration
     val tab = _uiState.value.tab
@@ -934,12 +1274,16 @@ class AdultSearchViewModel(
           )
         if (generation != channelGeneration) return@launch
         _uiState.update {
-          it.copy(
-            channelSuggestions = cached,
-            isChannelSuggestLoading =
-              query.isNotBlank() &&
-                tab != AdultSearchTab.HENTAI,
-          )
+          if (generation != channelGeneration || it.tab != tab) {
+            it
+          } else {
+            it.copy(
+              channelSuggestions = cached,
+              isChannelSuggestLoading =
+                query.isNotBlank() &&
+                  tab != AdultSearchTab.HENTAI,
+            )
+          }
         }
         if (query.isBlank() || tab == AdultSearchTab.HENTAI ||
           tab == AdultSearchTab.COMIC
@@ -958,19 +1302,32 @@ class AdultSearchViewModel(
               live.addAll(part)
               AdultChannels.clean(live)
             }
-          val freshCached =
-            AdultChannels.search(
-              channelVocabularyOf(_uiState.value), query,
-            )
           _uiState.update {
-            it.copy(
-              channelSuggestions =
+            // fix209: re-check inside the atomic update —
+            // publishLive runs on source threads, so the
+            // generation check above can pass and a tab
+            // switch still land before this write; the old
+            // tab's suggestions must never appear on the new
+            // tab. The cached side is read from the same
+            // state snapshot the write applies to.
+            if (generation != channelGeneration ||
+              it.tab != tab
+            ) {
+              it
+            } else {
+              val freshCached =
                 AdultChannels.search(
-                  AdultChannels.merge(freshCached, all),
-                  query,
-                  liveKeys = all.map { o -> o.key }.toSet(),
-                ),
-            )
+                  channelVocabularyOf(it), query,
+                )
+              it.copy(
+                channelSuggestions =
+                  AdultChannels.search(
+                    AdultChannels.merge(freshCached, all),
+                    query,
+                    liveKeys = all.map { o -> o.key }.toSet(),
+                  ),
+              )
+            }
           }
         }
         val suggested =
@@ -992,31 +1349,42 @@ class AdultSearchViewModel(
             emptyList()
           }
         if (generation != channelGeneration) return@launch
-        val freshCached =
-          AdultChannels.search(
-            channelVocabularyOf(_uiState.value), query,
-          )
         _uiState.update {
-          it.copy(
-            channelSuggestions =
+          if (generation != channelGeneration || it.tab != tab) {
+            it
+          } else {
+            val freshCached =
               AdultChannels.search(
-                AdultChannels.merge(freshCached, suggested),
-                query,
-                liveKeys = suggested.map { o -> o.key }.toSet(),
-              ),
-            isChannelSuggestLoading = false,
-          )
+                channelVocabularyOf(it), query,
+              )
+            it.copy(
+              channelSuggestions =
+                AdultChannels.search(
+                  AdultChannels.merge(freshCached, suggested),
+                  query,
+                  liveKeys = suggested.map { o -> o.key }.toSet(),
+                ),
+              isChannelSuggestLoading = false,
+            )
+          }
         }
       }
   }
 
-  /** Toggle one channel in the popup draft (multi-select). */
+  /**
+   * Toggle one channel in the popup draft (multi-select).
+   * fix208: identity is the key alone — the same channel can
+   * arrive as a cached sample and a live suggestion with a
+   * different label/count, and full-object equality then
+   * added it twice instead of toggling it off.
+   */
   fun toggleDraftChannel(option: AdultChannelOption) {
     _uiState.update {
       it.copy(
         draftChannels =
-          if (option in it.draftChannels) {
-            it.draftChannels - option
+          if (it.draftChannels.any { o -> o.key == option.key }) {
+            it.draftChannels.filter { o -> o.key != option.key }
+              .toSet()
           } else {
             it.draftChannels + option
           },
@@ -1024,11 +1392,51 @@ class AdultSearchViewModel(
     }
   }
 
-  /** Remove one applied channel chip and re-search. */
-  fun removeChannel(option: AdultChannelOption) {
-    if (option !in _uiState.value.selectedChannels) return
+  /**
+   * fix209: select every channel currently shown in the
+   * sheet (the ranked suggestions for the typed query).
+   * The list is re-cleaned here, so a blocked name can
+   * never be selected even if it somehow reached the
+   * sheet, and the cap keeps a blank query (the whole
+   * ~25k vocabulary) from becoming 25k chips and a
+   * search over every channel at once — the button is
+   * disabled past the cap, this guard is the backstop.
+   * Already-picked channels outside the results stay.
+   */
+  fun selectAllDraftChannels() {
+    val shown =
+      AdultChannels.clean(_uiState.value.channelSuggestions)
+    if (shown.isEmpty() ||
+      shown.size > MAX_SELECT_ALL_CHANNELS
+    ) {
+      return
+    }
     _uiState.update {
-      it.copy(selectedChannels = it.selectedChannels - option)
+      it.copy(
+        draftChannels =
+          (it.draftChannels + shown)
+            .distinctBy { o -> o.key }.toSet(),
+      )
+    }
+  }
+
+  /** fix209: clear every picked channel in the draft. */
+  fun clearDraftChannels() {
+    if (_uiState.value.draftChannels.isEmpty()) return
+    _uiState.update { it.copy(draftChannels = emptySet()) }
+  }
+
+  /** Remove one applied channel chip (by key) and re-search. */
+  fun removeChannel(option: AdultChannelOption) {
+    if (_uiState.value.selectedChannels.none { it.key == option.key }) {
+      return
+    }
+    _uiState.update {
+      it.copy(
+        selectedChannels =
+          it.selectedChannels.filter { o -> o.key != option.key }
+            .toSet(),
+      )
     }
     refresh()
   }
@@ -1052,7 +1460,10 @@ class AdultSearchViewModel(
 
   fun setAnimationVocabularyQuery(query: String) {
     _uiState.update { it.copy(animationVocabularyQuery = query) }
-    loadAnimationVocabulary(query)
+    // fix208: punctuation-only behaves like blank.
+    loadAnimationVocabulary(
+      AdultChannels.effectiveChannelQuery(query),
+    )
   }
 
   private fun loadAnimationVocabulary(query: String) {
@@ -1074,10 +1485,17 @@ class AdultSearchViewModel(
         // Show cached results first; live suggestions merge in
         // after, without blanking the sheet meanwhile.
         _uiState.update {
-          it.copy(
-            animationVocabularySuggestions = cached,
-            isAnimationVocabularyLoading = query.isNotBlank(),
-          )
+          // fix209: never publish into another tab's state.
+          if (generation != vocabularyGeneration ||
+            it.tab != AdultSearchTab.ANIMATION
+          ) {
+            it
+          } else {
+            it.copy(
+              animationVocabularySuggestions = cached,
+              isAnimationVocabularyLoading = query.isNotBlank(),
+            )
+          }
         }
         if (query.isBlank()) return@launch
         val suggested =
@@ -1090,21 +1508,44 @@ class AdultSearchViewModel(
           }
         if (generation != vocabularyGeneration) return@launch
         _uiState.update {
-          it.copy(
-            animationVocabularySuggestions =
-              AnimationVocabulary.merge(emptyList(), cached + suggested)
-                .let { merged ->
+          if (generation != vocabularyGeneration ||
+            it.tab != AdultSearchTab.ANIMATION
+          ) {
+            it
+          } else {
+            it.copy(
+              animationVocabularySuggestions =
+                AnimationVocabulary.merge(
+                  emptyList(), cached + suggested,
+                ).let { merged ->
                   AnimationVocabulary.search(merged, query)
                 },
-            isAnimationVocabularyLoading = false,
-          )
+              isAnimationVocabularyLoading = false,
+            )
+          }
         }
       }
   }
 
   /** Close the popup without applying (draft is discarded). */
   fun closeFilterPopup() {
-    _uiState.update { it.copy(isFilterPopupOpen = false) }
+    // fix209: closing invalidates in-flight suggestion work
+    // exactly like a tab switch — a late result must not
+    // repopulate the sheet behind the user's back and flash
+    // stale on the next open (reopening reloads both lists).
+    channelJob?.cancel()
+    channelGeneration++
+    vocabularyJob?.cancel()
+    vocabularyGeneration++
+    _uiState.update {
+      it.copy(
+        isFilterPopupOpen = false,
+        channelSuggestions = emptyList(),
+        isChannelSuggestLoading = false,
+        animationVocabularySuggestions = emptyList(),
+        isAnimationVocabularyLoading = false,
+      )
+    }
   }
 
   /** Toggle one genre in the popup draft (multi-select). */
@@ -1157,7 +1598,10 @@ class AdultSearchViewModel(
         isFilterPopupOpen = false,
         selectedGenres = it.draftGenres,
         selectedCountries = it.draftCountries,
-        selectedChannels = it.draftChannels,
+        // fix208: one entry per channel key, even if the
+        // draft somehow holds two samples of it.
+        selectedChannels =
+          it.draftChannels.distinctBy { o -> o.key }.toSet(),
         // 1.0.40: picking all eight sources is the default (no
         // restriction) — normalise it back to empty, so the badge
         // and the search both treat it as "all".
@@ -1181,7 +1625,9 @@ class AdultSearchViewModel(
       )
     }
     vocabularyJob?.cancel()
+    vocabularyGeneration++
     channelJob?.cancel()
+    channelGeneration++
     refresh()
   }
 
@@ -1302,6 +1748,7 @@ class AdultSearchViewModel(
         generation == searchGeneration
     ) {
       val state = _uiState.value
+      val sizeBeforePage = allResults.size
       when (
         val result =
           animeRepository.searchSexVideoCatalogPage(
@@ -1333,11 +1780,28 @@ class AdultSearchViewModel(
           if (generation != searchGeneration) return true
           mergeIntoAllResults(result.data.results, sexVideoSeenIds)
           sexVideoNextPage += 1
-          sexVideoHasMore = result.data.hasMore
+          // fix208: same duplicate-page stop as animation.
+          sexVideoHasMore =
+            result.data.hasMore &&
+              !(result.data.results.isNotEmpty() &&
+                allResults.size == sizeBeforePage)
           fetched += 1
         }
         is NetworkResult.Error -> {
           sexVideoHasMore = false
+          // fix209 workA: auto-paging died with nothing shown —
+          // record the honest error (runSearch keeps it instead
+          // of overwriting with a plain empty success).
+          if (allResults.isEmpty()) {
+            _uiState.update {
+              it.copy(
+                isUnreachable = true,
+                errorKind = errorKindFor(
+                  result.failure, state,
+                ),
+              )
+            }
+          }
           return false
         }
       }
@@ -1359,6 +1823,8 @@ class AdultSearchViewModel(
    * proven vocabulary, shown without counts.
    */
   private suspend fun runSearch() {
+    if (checkSubscriptionExpiry()) return
+    if (!_isUnlocked.value) return
     val state = _uiState.value
     val generation = ++searchGeneration
     // 1.0.36: a new search drops any in-flight sex-video page fetch;
@@ -1369,7 +1835,13 @@ class AdultSearchViewModel(
     // rows belong to the old query.
     fallbackJob?.cancel()
     fallbackJob = null
-    _uiState.update { it.copy(isLoading = true, isUnreachable = false) }
+    _uiState.update {
+      it.copy(
+        isLoading = true,
+        isUnreachable = false,
+        errorKind = AdultSearchErrorKind.NONE,
+      )
+    }
     if (state.tab == AdultSearchTab.SEX_VIDEO) {
       when (
         val result =
@@ -1386,6 +1858,7 @@ class AdultSearchViewModel(
             onPartial = { partial ->
               if (
                 generation == searchGeneration &&
+                  _isUnlocked.value &&
                   partial.isNotEmpty()
               ) {
                 allResults = keepStrongerTitles(partial, allResults)
@@ -1418,8 +1891,9 @@ class AdultSearchViewModel(
           // raw pages behind it must not dead-end in the empty
           // state — pull further pages until a full window (or
           // the cap) is reached.
+          var autoPageFailed = false
           if (allResults.size < ADULT_SEARCH_PAGE_SIZE && sexVideoHasMore) {
-            fetchSexVideoPagesUntil(
+            autoPageFailed = !fetchSexVideoPagesUntil(
               minCount = ADULT_SEARCH_PAGE_SIZE,
               maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
               generation = generation,
@@ -1432,7 +1906,16 @@ class AdultSearchViewModel(
               isCatalogLoading = false,
               results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
               hasMoreResults = allResults.size > ADULT_SEARCH_PAGE_SIZE || sexVideoHasMore,
-              isUnreachable = false,
+              // fix209 workA: keep the honest error when the
+              // auto-pages all failed and nothing ever landed.
+              isUnreachable =
+                autoPageFailed && allResults.isEmpty(),
+              errorKind =
+                if (autoPageFailed && allResults.isEmpty()) {
+                  it.errorKind
+                } else {
+                  AdultSearchErrorKind.NONE
+                },
             )
           }
         }
@@ -1440,11 +1923,17 @@ class AdultSearchViewModel(
           if (generation != searchGeneration) return
           sexVideoHasMore = false
           sexVideoLoadingMore = false
+          // fix209 workA: drop stale rows from the previous
+          // search — they must not pose as this query's result.
+          allResults = emptyList()
           _uiState.update {
             it.copy(
               isLoading = false,
               isCatalogLoading = false,
               isUnreachable = true,
+              errorKind = errorKindFor(result.failure, state),
+              results = emptyList(),
+              hasMoreResults = false,
             )
           }
         }
@@ -1462,6 +1951,7 @@ class AdultSearchViewModel(
             onPartial = { partial ->
               if (
                 generation == searchGeneration &&
+                  _isUnlocked.value &&
                   partial.isNotEmpty()
               ) {
                 allResults = keepStrongerTitles(partial, allResults)
@@ -1506,6 +1996,7 @@ class AdultSearchViewModel(
               hasMoreResults =
                 allResults.size > ADULT_SEARCH_PAGE_SIZE || animationHasMore,
               isUnreachable = false,
+              errorKind = AdultSearchErrorKind.NONE,
             )
           }
         }
@@ -1513,11 +2004,15 @@ class AdultSearchViewModel(
           if (generation != searchGeneration) return
           animationHasMore = false
           animationLoadingMore = false
+          allResults = emptyList()
           _uiState.update {
             it.copy(
               isLoading = false,
               isCatalogLoading = false,
               isUnreachable = true,
+              errorKind = errorKindFor(result.failure, state),
+              results = emptyList(),
+              hasMoreResults = false,
             )
           }
         }
@@ -1553,6 +2048,7 @@ class AdultSearchViewModel(
             genreCounts = result.data.genreCounts,
             brandCounts = result.data.brandCounts,
             isUnreachable = false,
+            errorKind = AdultSearchErrorKind.NONE,
           )
         }
         // 1.0.59: two-phase search — the Hanime rows are already on
@@ -1598,21 +2094,62 @@ class AdultSearchViewModel(
       }
       is NetworkResult.Error -> {
         if (generation != searchGeneration) return
+        allResults = emptyList()
         _uiState.update {
           it.copy(
             isLoading = false,
             isCatalogLoading = false,
             isUnreachable = true,
+            errorKind = errorKindFor(result.failure, state),
+            results = emptyList(),
+            hasMoreResults = false,
           )
         }
       }
     }
   }
 
+  /**
+   * fix209 workA: SourceUnavailable from the sex-video client
+   * means every picked source/channel failed (see
+   * SexVideoApiClient.searchSexVideos / searchChannelVideos);
+   * anything else keeps the old unreachable/VPN wording.
+   */
+  private fun errorKindFor(
+    failure: NetworkFailure,
+    state: AdultSearchUiState,
+  ): AdultSearchErrorKind =
+    when {
+      failure !is NetworkFailure.SourceUnavailable ->
+        AdultSearchErrorKind.UNREACHABLE
+      state.selectedChannels.isNotEmpty() ->
+        AdultSearchErrorKind.CHANNEL_UNAVAILABLE
+      state.tab == AdultSearchTab.SEX_VIDEO ->
+        AdultSearchErrorKind.ALL_SOURCES_FAILED
+      else -> AdultSearchErrorKind.UNREACHABLE
+    }
+
   class Factory(
     private val animeRepository: AnimeRepository,
     private val adultPasswordStore: AdultPasswordStore,
   ) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(
+      modelClass: Class<T>,
+      extras: CreationExtras,
+    ): T {
+      if (modelClass.isAssignableFrom(AdultSearchViewModel::class.java)) {
+        return AdultSearchViewModel(
+          animeRepository = animeRepository,
+          adultPasswordStore = adultPasswordStore,
+          // fix209 workA: real SavedStateHandle — survives
+          // process death via the nav back-stack entry.
+          savedStateHandle = extras.createSavedStateHandle(),
+        ) as T
+      }
+      throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(AdultSearchViewModel::class.java)) {
@@ -1634,5 +2171,25 @@ class AdultSearchViewModel(
     // 1.0.81: extra pages auto-fetched when a filtered page comes
     // back short/empty but the sources still have raw pages.
     const val SEX_VIDEO_AUTO_PAGE_CAP = 5
+    // fix209 workA: SavedState keys + field separators (unit /
+    // record separators never occur in labels or slugs).
+    const val FIELD_SEP = "\u001F"
+    const val ALIAS_SEP = "\u001E"
+    const val KEY_QUERY = "adult_search_query"
+    const val KEY_TAB = "adult_search_tab"
+    const val KEY_GENRES = "adult_search_genres"
+    const val KEY_COUNTRIES = "adult_search_countries"
+    const val KEY_SOURCES = "adult_search_sources"
+    const val KEY_CHANNELS = "adult_search_channels"
+    const val KEY_ANIM_OPTIONS = "adult_search_anim_options"
+    const val KEY_SAVED_HENTAI_GENRES = "adult_search_saved_hentai_genres"
+    const val KEY_SAVED_SEX_GENRES = "adult_search_saved_sex_genres"
+    const val KEY_SAVED_SEX_COUNTRIES = "adult_search_saved_sex_countries"
+    const val KEY_SAVED_SEX_SOURCES = "adult_search_saved_sex_sources"
+    const val KEY_SAVED_ANIM_GENRES = "adult_search_saved_anim_genres"
+    const val KEY_SAVED_ANIM_OPTIONS = "adult_search_saved_anim_options"
+    const val KEY_SAVED_HENTAI_CHANNELS = "adult_search_saved_hentai_channels"
+    const val KEY_SAVED_SEX_CHANNELS = "adult_search_saved_sex_channels"
+    const val KEY_SAVED_ANIM_CHANNELS = "adult_search_saved_anim_channels"
   }
 }
