@@ -101,8 +101,10 @@ class EpisodeDownloadWorker(
           downloadKind == SourceIds.SourceKind.ANIMATION ||
           downloadKind == SourceIds.SourceKind.SEXVIDEO
       ) {
-        // Cold process (no MainShell): honour the saved private-
-        // proxy backup address before any byte is fetched.
+        // Cold process (no MainShell): load the proxy-backup
+        // cache and honour the saved private-proxy address before
+        // any byte is fetched.
+        AdultProxyBackup.init(applicationContext)
         runCatching {
           val saved =
             SettingsDataStoreRepository(applicationContext).settingsFlow.first()
