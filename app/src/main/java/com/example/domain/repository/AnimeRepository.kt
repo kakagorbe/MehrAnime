@@ -87,6 +87,8 @@ interface AnimeRepository {
     // fix199 work8: picked Hanime brands (the hentai channel
     // group); empty = no brand restriction.
     brands: Set<String> = emptySet(),
+    // fix203: picked Oppai studios, unioned with brand rows.
+    studios: Set<String> = emptySet(),
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome>
 
   /**
@@ -232,6 +234,20 @@ interface AnimeRepository {
 
   /** fix199 work8: animation channel/creator vocabulary. */
   suspend fun animationChannelVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption>
+
+  /** fix203: live sex-video channel/model suggestions. */
+  suspend fun suggestSexVideoChannels(
+    query: String,
+  ): List<com.example.data.remote.adult.AdultChannelOption>
+
+  /** fix203: live animation model/channel suggestions. */
+  suspend fun suggestAnimationChannels(
+    query: String,
+  ): List<com.example.data.remote.adult.AdultChannelOption>
+
+  /** fix203: Oppai studio vocabulary (hentai channel group). */
+  suspend fun hentaiStudioVocabulary():
     List<com.example.data.remote.adult.AdultChannelOption>
 
   /** 1.0.17: true when the adult sources answer from this network. */
