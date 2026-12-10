@@ -120,6 +120,29 @@ suspend fun SexVideoApiClient.fetchAnimationFeed(
           xNxxSearch("animation", emptyList(), safePage)
         SexVideoSource.YOUJIZZ -> youJizzSearch("animation", safePage)
         SexVideoSource.TUBE8 -> tube8Search("animation", safePage)
+        // fix204 (matrix audit, live 2026-12-10): FPV animation
+        // category is pure (24 cards/page, detail sample 12/12
+        // Animation category); Thumbzilla cartoon category
+        // likewise (31/page, 12/12). Category feed is the
+        // server-side proof, like PornTrex hentai.
+        SexVideoSource.FREEPORNVIDEOS ->
+          parseFreePornVideosCards(
+            fetchText(
+              if (safePage <= 1) {
+                "https://www.freepornvideos.xxx/categories/animation/"
+              } else {
+                "https://www.freepornvideos.xxx/categories/" +
+                  "animation/$safePage/"
+              },
+            ),
+          )
+        SexVideoSource.THUMBZILLA ->
+          parseThumbzillaCards(
+            fetchText(
+              "https://www.thumbzilla.com/categories/cartoon/" +
+                "?page=$safePage",
+            ),
+          )
         else -> return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
     NetworkResult.Success(items)
@@ -208,6 +231,24 @@ suspend fun SexVideoApiClient.searchAnimation(
           xNxxSearch(anchored, emptyList(), safePage)
         SexVideoSource.YOUJIZZ -> youJizzSearch(anchored, safePage)
         SexVideoSource.TUBE8 -> tube8Search(anchored, safePage)
+        // fix204: anchored search candidates; caller proves
+        // animation from detail categories (FPV search sample
+        // 8/8, Thumbzilla search weaker — unproven dropped).
+        SexVideoSource.FREEPORNVIDEOS ->
+          parseFreePornVideosCards(
+            fetchText(
+              "https://www.freepornvideos.xxx/search/" +
+                encode(anchored.replace(' ', '-')) +
+                if (safePage > 1) "/$safePage/" else "/",
+            ),
+          )
+        SexVideoSource.THUMBZILLA ->
+          parseThumbzillaCards(
+            fetchText(
+              "https://www.thumbzilla.com/search/?query=" +
+                encode(anchored) + "&page=$safePage",
+            ),
+          )
         SexVideoSource.EPORNER -> {
           // 1.0.84: anchored slug search. The plain search
           // redirects to a tag page anyway, and the proven
