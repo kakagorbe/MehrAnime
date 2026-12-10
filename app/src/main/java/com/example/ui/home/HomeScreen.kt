@@ -219,7 +219,7 @@ fun HomeScreen(
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
       PullToRefreshBox(
         isRefreshing = uiState.isInitialLoading && heroItems.isNotEmpty(),
-        onRefresh = { viewModel.loadHomeFeeds(forceRefresh = true) },
+        onRefresh = { viewModel.pullToRefresh() },
         modifier = Modifier.fillMaxSize(),
       ) {
         LazyColumn(
