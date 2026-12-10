@@ -121,6 +121,15 @@ fun FilterTriggerGroup(
   maxVisibleItems: Int = Int.MAX_VALUE,
   isLoading: Boolean = false,
   loadingText: String? = null,
+  // fix209: optional select-all / clear row inside the
+  // expanded group (channel filter). Null = no row, every
+  // existing caller renders exactly as before.
+  selectAllLabel: String? = null,
+  clearAllLabel: String? = null,
+  onSelectAll: (() -> Unit)? = null,
+  onClearAll: (() -> Unit)? = null,
+  selectAllEnabled: Boolean = true,
+  clearAllEnabled: Boolean = true,
 ) {
   var expanded by rememberSaveable(stateKey) { mutableStateOf(false) }
   var localQuery by remember(stateKey) { mutableStateOf("") }
@@ -364,6 +373,75 @@ fun FilterTriggerGroup(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 4.dp),
           )
+        }
+        if (onSelectAll != null || onClearAll != null) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            if (onSelectAll != null && selectAllLabel != null) {
+              Surface(
+                onClick = {
+                  if (selectAllEnabled) onSelectAll()
+                },
+                shape = RoundedCornerShape(100.dp),
+                color = Color.White.copy(
+                  alpha = if (selectAllEnabled) 0.08f else 0.03f
+                ),
+                border = BorderStroke(
+                  1.dp,
+                  Color.White.copy(
+                    alpha = if (selectAllEnabled) 0.14f else 0.06f
+                  ),
+                ),
+                modifier =
+                  Modifier.testTag("filter_select_all_$stateKey"),
+              ) {
+                Text(
+                  text = selectAllLabel,
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.onSurface
+                    .copy(
+                      alpha = if (selectAllEnabled) 1f else 0.4f
+                    ),
+                  modifier = Modifier.padding(
+                    horizontal = 14.dp, vertical = 8.dp
+                  ),
+                )
+              }
+            }
+            if (onClearAll != null && clearAllLabel != null) {
+              Surface(
+                onClick = {
+                  if (clearAllEnabled) onClearAll()
+                },
+                shape = RoundedCornerShape(100.dp),
+                color = Color.White.copy(
+                  alpha = if (clearAllEnabled) 0.08f else 0.03f
+                ),
+                border = BorderStroke(
+                  1.dp,
+                  Color.White.copy(
+                    alpha = if (clearAllEnabled) 0.14f else 0.06f
+                  ),
+                ),
+                modifier =
+                  Modifier.testTag("filter_clear_all_$stateKey"),
+              ) {
+                Text(
+                  text = clearAllLabel,
+                  style = MaterialTheme.typography.labelLarge,
+                  color = MaterialTheme.colorScheme.onSurface
+                    .copy(
+                      alpha = if (clearAllEnabled) 1f else 0.4f
+                    ),
+                  modifier = Modifier.padding(
+                    horizontal = 14.dp, vertical = 8.dp
+                  ),
+                )
+              }
+            }
+          }
         }
         if (visibleItems.isEmpty() && !isLoading) {
           Text(
