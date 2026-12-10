@@ -37,6 +37,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -517,7 +518,22 @@ class PlayerActivity : ComponentActivity() {
           // only once every quality has failed try another source, and
           // only then show the generic error card.
           // Same fallback path as the buffer watchdog (tryFallbackToNextQuality).
-          if (!tryFallbackToNextQuality()) {
+          // fix199: adult stream tokens are bound to the exit IP
+          // that resolved them (KVS v-acctoken proven live
+          // 2026-12-10: switching worker makes earlier links
+          // answer 403). On an adult 403 every quality from this
+          // resolve shares the stale binding, so cycling them
+          // only delays recovery: go straight to the fix194
+          // chain, whose first step is ONE fresh same-source
+          // re-resolve minting links for the current exit (then
+          // other sources). Non-adult or unknown sources keep
+          // quality cycling — there a 403 can be one file only.
+          if (isHttpForbidden(error) &&
+            currentSource?.isAdultSource == true
+          ) {
+            failedQualityIndices += selectedQualityIndexState
+            startSourceLevelFallback(R.string.player_error_default)
+          } else if (!tryFallbackToNextQuality()) {
             startSourceLevelFallback(R.string.player_error_default)
           }
         }
@@ -1724,6 +1740,20 @@ class PlayerActivity : ComponentActivity() {
       // out of sources too.
       startSourceLevelFallback(R.string.player_buffering_timeout)
     }
+  }
+
+  /** fix199: true when the playback error chain carries HTTP 403. */
+  private fun isHttpForbidden(error: PlaybackException): Boolean {
+    var cause: Throwable? = error
+    while (cause != null) {
+      if (cause is HttpDataSource.InvalidResponseCodeException &&
+        cause.responseCode == 403
+      ) {
+        return true
+      }
+      cause = cause.cause
+    }
+    return false
   }
 
   /**
