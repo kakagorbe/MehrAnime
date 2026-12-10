@@ -9,14 +9,12 @@ import android.provider.MediaStore
 import com.example.BuildConfig
 import java.io.File
 import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
-import okhttp3.Connection
+import okhttp3.Request
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -31,11 +29,11 @@ private const val SLOW_MS = 10_000L
  * The VM proves every thumb URL and CDN is fine, so the failure is on
  * the phone leg — invisible from here. This logger records, on the
  * phone, what the next diagnosis needs: per-image attempts (route,
- * duration, result), VPN-detection outcomes, proxy decisions, and
+ * duration, result), VPN-detection outcomes, worker decisions, and
  * per-source feed outcomes (why a row vanished).
  *
- * Privacy, plainly: the log NEVER contains passwords, tokens, proxy
- * credentials, or full URL query strings (search text and titles can
+ * Privacy, plainly: the log NEVER contains passwords, tokens, worker
+ * addresses, or full URL query strings (search text and titles can
  * hide in queries) — only host + path. The adults-section password
  * and every key stay out of it.
  *
@@ -46,7 +44,7 @@ private const val SLOW_MS = 10_000L
  * it to Downloads first, and the "save" row writes it on demand.
  * Format (one line per event, grep-able):
  * `08:41:02.123 IMG host=img.freepornvideos.xxx path=/93677000/.../1.jpg route=DIRECT ms=1204 result=200`
- * `08:41:02.123 IMG host=... path=... route=proxy.host:11111 ms=60000 result=FAIL err=SocketTimeoutException SLOW`
+ * `08:41:02.123 IMG host=... path=... route=WORKER ms=60000 result=FAIL err=SocketTimeoutException SLOW`
  * `08:41:02.123 FEED source=FPV-BRAZZERS result=TIMEOUT ms=20000`
  * `08:41:02.123 VPN check country=SE bypass=true ms=420`
  */
@@ -124,36 +122,31 @@ object DiagLogger {
     return host to path
   }
 
-  /**
-   * The proxy the selector would pick FIRST for this URL: DIRECT when
-   * the proxy is off, the VPN bypass is on, or the host is not an
-   * adult host — else "host:port" (no credentials; a Proxy never
-   * carries them). The live connection may fall over to the next
-   * proxy in the chain — see [routeOf] for the one actually used.
-   */
+  /** Route a URL would take: PROXY for the four Cloudflare-blocked
+   * sources, WORKER for other adult hosts, DIRECT otherwise
+   * (VPN bypass / normal anime). */
   fun routeDescription(url: String?): String {
-    return try {
-      describeProxy(AdultProxySelector().select(URI(url.orEmpty())).firstOrNull())
-    } catch (_: Exception) {
-      "?"
+    val host = runCatching { URI(url.orEmpty()).host }.getOrNull()
+    return when {
+      AdultWorkerManager.bypassActive -> "DIRECT"
+      AdultHosts.isProxyHost(host) -> "PROXY"
+      AdultHosts.isWorkerHost(host) -> "WORKER"
+      else -> "DIRECT"
     }
   }
 
-  /** The proxy a live connection actually used: DIRECT, host:port, or NO_CONN. */
-  fun routeOf(connection: Connection?): String {
-    if (connection == null) return "NO_CONN"
-    return try {
-      describeProxy(connection.route().proxy)
-    } catch (_: Exception) {
-      "?"
+  /** Route a live request took (tag set by the worker interceptor). */
+  fun routeOf(request: Request): String =
+    when {
+      request.tag(AdultOriginalRequest::class.java) != null -> "WORKER"
+      AdultHosts.isProxyHost(request.url.host) &&
+        !AdultWorkerManager.bypassActive -> "PROXY"
+      else -> "DIRECT"
     }
-  }
 
-  private fun describeProxy(proxy: Proxy?): String {
-    if (proxy == null || proxy == Proxy.NO_PROXY) return "DIRECT"
-    val address = proxy.address() as? InetSocketAddress ?: return proxy.type().name
-    return "${address.hostString}:${address.port}"
-  }
+  /** Original adult URL of a wrapped request, else the request URL. */
+  fun originalUrl(request: Request): String =
+    request.tag(AdultOriginalRequest::class.java)?.url ?: request.url.toString()
 
   fun logFile(context: Context): File = File(context.filesDir, FILE_NAME)
 
@@ -226,8 +219,7 @@ object DiagLogger {
 
   private fun header(context: Context): String {
     val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-    val state = AdultProxyConfigHolder.current
-    val active = state.active?.let { "${it.host}:${it.port}" } ?: "none"
+    val workerStatus = AdultWorkerManager.statusFlow.value
     return buildString {
       appendLine("Mehr Anime diagnostics log")
       appendLine("time: $time")
@@ -235,8 +227,8 @@ object DiagLogger {
       appendLine("android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
       appendLine("device: ${Build.BRAND} ${Build.MODEL}")
       appendLine(
-        "proxy: enabled=${state.enabled} bypass=${AdultProxyConfigHolder.bypassActive} " +
-          "autoDetect=${AdultProxyConfigHolder.autoDetectVpn} active=$active",
+        "worker: hasWorker=${workerStatus.hasWorker} count=${workerStatus.workerCount} " +
+          "bypass=${AdultWorkerManager.bypassActive} proxyBackup=four-sources",
       )
     }
   }
@@ -268,8 +260,8 @@ object DiagLogger {
 
 /**
  * 1.0.46: logs EVERY image attempt on the dedicated image client
- * (NetworkModule): host + path (never the query), the proxy the
- * connection actually used, duration, HTTP code or exception class.
+ * (NetworkModule): host + path (never the query), the route
+ * actually used, duration, HTTP code or exception class.
  * A SLOW flag marks attempts over 10 s — a hung phone leg shows up
  * as SLOW/FAIL lines, not silence. Coil's disk-cache hits never
  * reach the network, so they log nothing (a cached poster is fast
@@ -278,14 +270,14 @@ object DiagLogger {
 class DiagImageNetworkInterceptor : Interceptor {
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
-    val (host, path) = DiagLogger.hostPath(request.url.toString())
+    val (host, path) = DiagLogger.hostPath(DiagLogger.originalUrl(request))
     val startMs = System.currentTimeMillis()
     return try {
       val response = chain.proceed(request)
       val ms = System.currentTimeMillis() - startMs
       DiagLogger.log(
         "IMG",
-        "host=$host path=$path route=${DiagLogger.routeOf(chain.connection())} " +
+        "host=$host path=$path route=${DiagLogger.routeOf(request)} " +
           "ms=$ms result=${response.code}${if (ms > SLOW_MS) " SLOW" else ""}",
       )
       response
@@ -293,7 +285,7 @@ class DiagImageNetworkInterceptor : Interceptor {
       val ms = System.currentTimeMillis() - startMs
       DiagLogger.log(
         "IMG",
-        "host=$host path=$path route=${DiagLogger.routeOf(chain.connection())} " +
+        "host=$host path=$path route=${DiagLogger.routeOf(request)} " +
           "ms=$ms result=FAIL err=${e::class.simpleName}${if (ms > SLOW_MS) " SLOW" else ""}",
       )
       throw e
@@ -302,14 +294,14 @@ class DiagImageNetworkInterceptor : Interceptor {
 }
 
 /**
- * 1.0.46: logs proxy decisions on the shared streaming client — but
+ * 1.0.46: logs worker decisions on the shared streaming client — but
  * ONLY for adult hosts, ONLY failures (HTTP >= 400 or IOException)
  * and the FIRST success per host per session, so the log is not
  * flooded by normal anime traffic. Image URLs are skipped here:
  * their paths end in an image extension and the IMG lines already
  * cover them (the image client inherits this interceptor through
  * newBuilder, so without the skip one failed poster would be two
- * lines). Route is the proxy the connection actually used.
+ * lines). Route is WORKER, PROXY (four blocked sources) or DIRECT (VPN bypass).
  */
 class DiagAdultNetworkInterceptor : Interceptor {
   private val seenHosts = Collections.synchronizedSet(mutableSetOf<String>())
@@ -319,17 +311,17 @@ class DiagAdultNetworkInterceptor : Interceptor {
 
   override fun intercept(chain: Interceptor.Chain): Response {
     val request = chain.request()
-    val host = request.url.host
-    if (!AdultProxyHosts.isAdultHost(host)) return chain.proceed(request)
-    if (imageExtensions.any { request.url.encodedPath.lowercase().endsWith(it) }) {
+    val original = DiagLogger.originalUrl(request)
+    val (h, path) = DiagLogger.hostPath(original)
+    if (!AdultHosts.isAdultHost(h)) return chain.proceed(request)
+    if (imageExtensions.any { path.lowercase().endsWith(it) }) {
       return chain.proceed(request)
     }
-    val (h, path) = DiagLogger.hostPath(request.url.toString())
     val startMs = System.currentTimeMillis()
     return try {
       val response = chain.proceed(request)
       val ms = System.currentTimeMillis() - startMs
-      val route = DiagLogger.routeOf(chain.connection())
+      val route = DiagLogger.routeOf(request)
       val slow = if (ms > SLOW_MS) " SLOW" else ""
       if (response.code >= 400) {
         DiagLogger.log(
@@ -347,7 +339,7 @@ class DiagAdultNetworkInterceptor : Interceptor {
       val ms = System.currentTimeMillis() - startMs
       DiagLogger.log(
         "NET",
-        "host=$h path=$path route=${DiagLogger.routeOf(chain.connection())} " +
+        "host=$h path=$path route=${DiagLogger.routeOf(request)} " +
           "ms=$ms result=FAIL err=${e::class.simpleName}${if (ms > SLOW_MS) " SLOW" else ""}",
       )
       throw e
