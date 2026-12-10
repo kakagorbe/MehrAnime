@@ -375,7 +375,7 @@ fun LibraryScreen(
 
               items(
                 items = chunkedRows,
-                key = { row -> "lib_row_${row.first().animeId}_${row.sumOf { it.animeId }}" },
+                key = { row -> "lib_row_" + row.joinToString("_") { it.animeId.toString() } },
               ) { rowItems ->
                 Row(
                   modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
