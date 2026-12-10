@@ -21,6 +21,7 @@ import com.example.data.remote.adult.SexVideoApiClient
 import com.example.data.remote.adult.SexVideoResolver
 import com.example.data.remote.adult.WatchHentaiApiClient
 import com.example.data.remote.common.DiagLogger
+import com.example.data.remote.common.ReportSender
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.streaming.AnimexApiClient
@@ -1188,6 +1189,7 @@ class AnimeRepositoryImpl(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
+    channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
@@ -1200,6 +1202,7 @@ class AnimeRepositoryImpl(
       genres = genres,
       countries = countries,
       sources = sources,
+      channels = channels,
       onPartial =
         if (onPartial == null) {
           null
@@ -1216,6 +1219,7 @@ class AnimeRepositoryImpl(
     countries: Set<String>,
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource>,
+    channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
@@ -1229,6 +1233,7 @@ class AnimeRepositoryImpl(
       countries = countries,
       page = page,
       sources = sources,
+      channels = channels,
       onPartial =
         if (onPartial == null) {
           null
@@ -1310,6 +1315,7 @@ class AnimeRepositoryImpl(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
@@ -1321,6 +1327,7 @@ class AnimeRepositoryImpl(
       query = query,
       selected = selected,
       page = page,
+      channels = channels,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
     )
@@ -1344,15 +1351,28 @@ class AnimeRepositoryImpl(
   ): List<AnimationVocabularyOption> =
     adultResolver?.suggestAnimationVocabulary(query) ?: emptyList()
 
+  override suspend fun sexVideoChannelVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption> =
+    adultResolver?.sexVideoChannelVocabulary() ?: emptyList()
+
+  override suspend fun animationChannelVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption> =
+    adultResolver?.animationChannelVocabulary() ?: emptyList()
+
   override suspend fun searchAdultCatalog(
     query: String,
     genres: Set<String>,
+    brands: Set<String>,
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
-    return resolver.searchCatalog(query = query, genres = genres)
+    return resolver.searchCatalog(
+      query = query,
+      genres = genres,
+      brands = brands,
+    )
   }
 
   override suspend fun searchHentaiFallbacks(
@@ -2383,8 +2403,11 @@ class AnimeRepositoryImpl(
     sourceName: String?,
     streamUrl: String?,
   ) {
-    // 1.0.2: local-only insert. There is no server receiving these reports
-    // (yet) — the row just waits on the device for a future sync/export.
+    // Local row first (the on-device record), then queue the same
+    // report for delivery to Amin on Telegram via the Worker
+    // (ReportSender). The queue is persisted before any network call
+    // and retried with backoff, so a failed send never loses the
+    // report; a queue failure must not fail the local insert either.
     brokenLinkReportDao.insert(
       BrokenLinkReportEntity(
         animeId = animeId,
@@ -2395,6 +2418,16 @@ class AnimeRepositoryImpl(
         streamUrl = streamUrl,
       )
     )
+    runCatching {
+      ReportSender.enqueueBrokenLink(
+        animeId = animeId,
+        animeTitle = animeTitle,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        sourceName = sourceName,
+        streamUrl = streamUrl,
+      )
+    }
   }
 
   /**
