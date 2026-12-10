@@ -127,7 +127,7 @@ object VpnDetector {
     lastCheckAtMs = now
     lastCountryCode = countryCode
     _countryCodeFlow.value = countryCode
-    detected.second?.let { _ipFlow.value = it }
+    detected?.second?.let { _ipFlow.value = it }
     lastIranian = countryCode == "IR"
     AdultWorkerManager.updateBypass(!lastIranian)
     DiagLogger.log(
@@ -146,7 +146,7 @@ object VpnDetector {
   }
 
   /** (country code, public IP) from the trace, null on any failure. */
-  private suspend fun detectCountryCode(): Pair<String, String?> =
+  private suspend fun detectCountryCode(): Pair<String, String?>? =
     withContext(Dispatchers.IO) {
       try {
         val request =
