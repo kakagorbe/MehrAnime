@@ -189,11 +189,17 @@ class AnimexApiClient(
   // 1.0.81: WP taxonomy term maps (name -> id) for the filtered
   // country scan, fetched once and kept for the process.
   private var taxonomyMaps: WpTaxonomyMaps? = null
+  // fix212: taxonomy maps + scan results expire (5 min, like
+  // the other page caches) instead of living for the process —
+  // a new title/term used to stay invisible in the country
+  // filter until restart.
+  private var taxonomyMapsAtMs: Long = 0L
 
   // 1.0.81: filtered country-scan results (post id + country name)
   // per criteria, so paging does not rescan the taxonomy union.
+  // Value: expiry timestamp to the filtered id list.
   private val countryScanCache =
-    LinkedHashMap<String, List<Pair<Int, String?>>>()
+    LinkedHashMap<String, Pair<Long, List<Pair<Int, String?>>>>()
 
   private data class WpTaxonomyMaps(
     val genreIdByName: Map<String, Int>,
@@ -669,7 +675,11 @@ class AnimexApiClient(
           )
             .joinToString("|")
         val cached =
-          synchronized(countryScanCache) { countryScanCache[cacheKey] }
+          synchronized(countryScanCache) {
+            countryScanCache[cacheKey]
+              ?.takeIf { System.currentTimeMillis() < it.first }
+              ?.second
+          }
         val matches: List<Pair<Int, String?>>
         if (cached != null) {
           matches = cached
@@ -763,7 +773,9 @@ class AnimexApiClient(
               if (countryScanCache.size >= MAX_COUNTRY_SCAN_CACHE) {
                 countryScanCache.clear()
               }
-              countryScanCache[cacheKey] = matches
+              countryScanCache[cacheKey] =
+                System.currentTimeMillis() +
+                  COUNTRY_SCAN_CACHE_TTL_MS to matches
             }
           }
         }
@@ -847,9 +859,15 @@ class AnimexApiClient(
     }
   }
 
-  /** Fetches (once) the WP taxonomy term maps the scan needs. */
+  /** Fetches the WP taxonomy term maps the scan needs (5-min cache). */
   private suspend fun fetchTaxonomyMaps(): WpTaxonomyMaps {
-    taxonomyMaps?.let { return it }
+    taxonomyMaps?.let { maps ->
+      if (System.currentTimeMillis() - taxonomyMapsAtMs <
+        COUNTRY_SCAN_CACHE_TTL_MS
+      ) {
+        return maps
+      }
+    }
     suspend fun termList(taxonomy: String): List<Pair<Int, String>> {
       val array =
         JSONArray(
@@ -883,6 +901,7 @@ class AnimexApiClient(
           statuses.firstOrNull { (_, name) -> name.contains("در حال پخش") }?.first,
       )
     taxonomyMaps = maps
+    taxonomyMapsAtMs = System.currentTimeMillis()
     return maps
   }
 
@@ -1304,6 +1323,7 @@ class AnimexApiClient(
     private const val COUNTRY_SCAN_BATCH_PAGES = 6
     private const val COUNTRY_SCAN_MAX_PAGES = 80
     private const val MAX_COUNTRY_SCAN_CACHE = 8
+    private const val COUNTRY_SCAN_CACHE_TTL_MS = 5 * 60 * 1000L
     const val ANIMEX_BASE = "https://animex.pro"
     private const val MAX_RESULTS_TO_TRY = 3
     private const val MIN_MATCH_SCORE = 0.80
