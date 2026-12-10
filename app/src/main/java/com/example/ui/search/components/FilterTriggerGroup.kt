@@ -1,7 +1,6 @@
 package com.example.ui.search.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -92,8 +91,11 @@ private val FilterTriggerIcon.imageVector: ImageVector
  * trigger itself is a small content-width capsule (icon + name +
  * selected-count badge + arrow, in the same family as the details
  * genre trigger and the downloads selection capsule). Opening it
- * reveals the option chips below AND a search field beside the
- * trigger; closing it hides both again. Typing filters the options
+ * reveals a full-width search field on its own row below the
+ * trigger, with the option chips under it; closing it hides both
+ * again. The search field never shares the trigger's row, so a
+ * long group title cannot squeeze it and typed text stays
+ * readable. Typing filters the options
  * live against [FilterSheetItem.searchText], which callers fill
  * with the Persian label plus the English key/name wherever the
  * data carries both.
@@ -169,7 +171,7 @@ fun FilterTriggerGroup(
           if (expanded) null
           else BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
         modifier =
-          Modifier.testTag("filter_trigger_$stateKey")
+          Modifier.weight(1f, fill = false).testTag("filter_trigger_$stateKey")
             .then(
               if (expanded) {
                 Modifier.clip(RoundedCornerShape(100.dp))
@@ -227,91 +229,92 @@ fun FilterTriggerGroup(
           )
         }
       }
+    }
 
-      if (expanded) {
-        Box(modifier = Modifier.weight(1f)) {
-          androidx.compose.animation.AnimatedVisibility(
-            visible = true,
-            enter = fadeIn() + expandHorizontally(),
+    // Search field on its own full-width row under the trigger:
+    // sharing the trigger row squeezed it next to long titles
+    // (typed text became unreadable). Open = visible,
+    // closed = hidden, exactly as before.
+    AnimatedVisibility(
+      visible = expanded,
+      enter = expandVertically() + fadeIn(),
+      exit = shrinkVertically() + fadeOut(),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(100.dp),
+        color = Color.White.copy(alpha = 0.08f),
+        border =
+          BorderStroke(
+            width = 1.dp,
+            color = Color.White.copy(alpha = 0.14f),
+          ),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier =
+            Modifier.fillMaxWidth().heightIn(min = 38.dp)
+              .padding(start = 10.dp, end = 2.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp),
+          )
+          Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
           ) {
-            Surface(
-              shape = RoundedCornerShape(100.dp),
-              color = Color.White.copy(alpha = 0.08f),
-              border =
-                BorderStroke(
-                  width = 1.dp,
-                  color = Color.White.copy(alpha = 0.14f),
+            if (query.isEmpty()) {
+              Text(
+                text =
+                  searchHint
+                    ?: stringResource(R.string.filter_option_search_hint),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            BasicTextField(
+              value = query,
+              onValueChange = { value ->
+                if (onExternalQueryChange != null) {
+                  onExternalQueryChange(value)
+                } else {
+                  localQuery = value
+                }
+              },
+              singleLine = true,
+              textStyle =
+                MaterialTheme.typography.bodyMedium.copy(
+                  color = MaterialTheme.colorScheme.onSurface
                 ),
-              modifier = Modifier.fillMaxWidth(),
+              cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+              modifier =
+                Modifier.fillMaxWidth().testTag("filter_trigger_search_$stateKey"),
+            )
+          }
+          if (query.isNotEmpty()) {
+            IconButton(
+              onClick = {
+                if (onExternalQueryChange != null) {
+                  onExternalQueryChange("")
+                } else {
+                  localQuery = ""
+                }
+              },
+              modifier = Modifier.size(32.dp),
             ) {
-              Row(
-                modifier =
-                  Modifier.fillMaxWidth().heightIn(min = 38.dp)
-                    .padding(start = 10.dp, end = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.Search,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.size(16.dp),
-                )
-                Box(
-                  modifier = Modifier.weight(1f),
-                  contentAlignment = Alignment.CenterStart,
-                ) {
-                  if (query.isEmpty()) {
-                    Text(
-                      text =
-                        searchHint
-                          ?: stringResource(R.string.filter_option_search_hint),
-                      style = MaterialTheme.typography.bodyMedium,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  }
-                  BasicTextField(
-                    value = query,
-                    onValueChange = { value ->
-                      if (onExternalQueryChange != null) {
-                        onExternalQueryChange(value)
-                      } else {
-                        localQuery = value
-                      }
-                    },
-                    singleLine = true,
-                    textStyle =
-                      MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface
-                      ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    modifier =
-                      Modifier.fillMaxWidth().testTag("filter_trigger_search_$stateKey"),
-                  )
-                }
-                if (query.isNotEmpty()) {
-                  IconButton(
-                    onClick = {
-                      if (onExternalQueryChange != null) {
-                        onExternalQueryChange("")
-                      } else {
-                        localQuery = ""
-                      }
-                    },
-                    modifier = Modifier.size(32.dp),
-                  ) {
-                    Icon(
-                      imageVector = Icons.Rounded.Close,
-                      contentDescription = stringResource(R.string.action_cancel),
-                      tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  }
-                }
-              }
+              Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = stringResource(R.string.action_cancel),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+              )
             }
           }
         }
