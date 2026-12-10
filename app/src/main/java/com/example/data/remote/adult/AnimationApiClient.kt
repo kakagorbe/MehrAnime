@@ -84,7 +84,7 @@ internal object AnimationBlacklist {
       // Cross-section tubes (work7): their own names are
       // stripped from displayed tags like every other source.
       "pornhub", "redtube", "xnxx", "porntrex", "youjizz",
-      "tube8",
+      "tube8", "freepornvideos", "thumbzilla",
     )
 
   fun normalize(value: String): String =
@@ -1106,6 +1106,11 @@ class AnimationApiClient(
     val allHaveSlugs = slugs.size == selected.size
     val served =
       when {
+        // fix208: a model listing (channelSlug) serves NO
+        // genre by itself — the picked genre still has to be
+        // proven per item, like rule34.tube. Claiming it
+        // served let every model video through the filter.
+        channelSlug != null -> emptySet()
         selected.isEmpty() -> emptySet()
         query.isBlank() && selected.size == 1 && allHaveSlugs ->
           setOf(selected.first().key)
@@ -1901,7 +1906,8 @@ class AnimationApiClient(
           StreamingSource.EPORNER, StreamingSource.PORNHUB,
           StreamingSource.REDTUBE, StreamingSource.PORNTREX,
           StreamingSource.XNXX, StreamingSource.YOUJIZZ,
-          StreamingSource.TUBE8 -> {
+          StreamingSource.TUBE8, StreamingSource.FREEPORNVIDEOS,
+          StreamingSource.THUMBZILLA -> {
             val client = sexVideo
               ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
             val sexItem = item.toSexVideoItem()
@@ -1960,7 +1966,8 @@ class AnimationApiClient(
           StreamingSource.EPORNER, StreamingSource.PORNHUB,
           StreamingSource.REDTUBE, StreamingSource.PORNTREX,
           StreamingSource.XNXX, StreamingSource.YOUJIZZ,
-          StreamingSource.TUBE8 -> {
+          StreamingSource.TUBE8, StreamingSource.FREEPORNVIDEOS,
+          StreamingSource.THUMBZILLA -> {
             val details = fetchDetails(item)
             if (details is NetworkResult.Error) {
               return NetworkResult.Error(details.failure)
@@ -2118,6 +2125,14 @@ class AnimationApiClient(
           StreamingSource.XNXX -> SexVideoSource.XNXX
           StreamingSource.YOUJIZZ -> SexVideoSource.YOUJIZZ
           StreamingSource.TUBE8 -> SexVideoSource.TUBE8
+          // fix209: FPV/Thumbzilla keep their own identity;
+          // the old fall-through silently mapped them to
+          // XVideos (and fetchDetails/resolveStreams had no
+          // branch at all, so their animation items could
+          // never prove themselves or play).
+          StreamingSource.FREEPORNVIDEOS ->
+            SexVideoSource.FREEPORNVIDEOS
+          StreamingSource.THUMBZILLA -> SexVideoSource.THUMBZILLA
           else -> SexVideoSource.XVIDEOS
         },
       rawId = rawId,
