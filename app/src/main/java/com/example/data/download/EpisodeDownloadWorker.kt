@@ -20,7 +20,8 @@ import androidx.work.workDataOf
 import com.example.R
 import com.example.data.local.SettingsDataStoreRepository
 import com.example.data.local.db.MehrAnimeDatabase
-import com.example.data.remote.common.AdultProxyHosts
+import com.example.data.remote.common.AdultHosts
+import com.example.data.remote.common.AdultProxyBackup
 import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.common.fetchTextCancellable
@@ -91,7 +92,7 @@ class EpisodeDownloadWorker(
 
       // 1.0.41: adult downloads resume across restarts, when the
       // in-memory host registry is empty — re-register this download's
-      // host first so its bytes go through the adult proxy. Gated on
+      // host first so its bytes go through the adult worker. Gated on
       // the title kind (Hanime / sex-video): normal downloads never
       // land here.
       val downloadKind = SourceIds.kindOf(entity.animeId)
@@ -100,7 +101,14 @@ class EpisodeDownloadWorker(
           downloadKind == SourceIds.SourceKind.ANIMATION ||
           downloadKind == SourceIds.SourceKind.SEXVIDEO
       ) {
-        AdultProxyHosts.rememberStreamHost(entity.streamUrl)
+        // Cold process (no MainShell): honour the saved private-
+        // proxy backup address before any byte is fetched.
+        runCatching {
+          val saved =
+            SettingsDataStoreRepository(applicationContext).settingsFlow.first()
+          AdultProxyBackup.updateAddress(saved.adultProxyAddress)
+        }
+        AdultHosts.rememberStreamHost(entity.streamUrl)
       }
 
       val downloadsDir = File(applicationContext.filesDir, "downloads").apply { mkdirs() }
@@ -925,10 +933,10 @@ class EpisodeDownloadWorker(
   /**
    * 1.0.70: downloads a separate subtitle file (Filmjoo / AniVault)
    * to "<stem>.<ext>" next to the finished video, where <ext> comes
-   * from the URL (srt / vtt / ass / ssa, else srt). The adult proxy
+   * from the URL (srt / vtt / ass / ssa, else srt). The adult worker
    * is used only for adult downloads: the subtitle host is registered
    * like the stream host, and the streaming client already carries the
-   * adult proxy selector. Never throws; null on any failure (and when
+   * adult worker selector. Never throws; null on any failure (and when
    * a sidecar is already there).
    */
   private suspend fun downloadSeparateSubtitle(
@@ -939,7 +947,7 @@ class EpisodeDownloadWorker(
     userAgent: String,
   ): File? {
     return runCatching {
-      if (isAdult) AdultProxyHosts.rememberStreamHost(subtitleUrl)
+      if (isAdult) AdultHosts.rememberStreamHost(subtitleUrl)
       val rawName =
         subtitleUrl.substringAfterLast('/').substringBefore('?').substringBefore('#')
       val ext =
