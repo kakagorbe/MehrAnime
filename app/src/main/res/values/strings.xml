@@ -260,54 +260,30 @@
     <string name="settings_crash_log_title">ارسال گزارش کرش</string>
     <string name="settings_crash_log_subtitle">ارسال فایل گزارش آخرین کرش برای بررسی علت</string>
 
-    <!-- 1.0.41: in-app proxy for the Adults section only. -->
-    <string name="settings_section_adult_proxy">پروکسی بخش بزرگسالان</string>
-    <string name="settings_adult_proxy_title">پروکسی بزرگسالان</string>
-    <string name="settings_adult_proxy_subtitle">فقط برای بخش بزرگسالان — انیمه عادی مستقیم وصل می‌شود؛ با خاموش کردن، بزرگسالان دوباره به فیلترشکن نیاز دارد</string>
-    <string name="settings_adult_proxy_address_label">آدرس پروکسی</string>
-    <string name="settings_adult_proxy_address_hint">مثال: 103.237.102.191:11111</string>
-    <string name="settings_adult_proxy_address_invalid">آدرس درست نیست — باید به شکل «هاست:پورت» باشد</string>
+    <!-- Adult traffic via worker: status + IP + VPN + switch only. -->
+    <string name="settings_section_adult_traffic">ترافیک بزرگسالان</string>
+    <string name="settings_adult_traffic_connected">متصل از ورکر</string>
+    <string name="settings_adult_traffic_direct">مستقیم (بدون ورکر)</string>
+    <string name="settings_adult_traffic_unavailable">اتصال ورکر برقرار نیست</string>
+    <string name="settings_adult_traffic_ip">آی‌پی: %1$s</string>
+    <string name="settings_adult_traffic_ip_unknown">آی‌پی نامشخص</string>
+    <string name="settings_adult_traffic_vpn_on">فیلترشکن روشن است</string>
+    <string name="settings_adult_traffic_vpn_off">فیلترشکن خاموش است</string>
+    <string name="settings_adult_traffic_vpn_unknown">وضعیت فیلترشکن نامشخص</string>
+    <string name="settings_adult_traffic_switch">تعویض ورکر</string>
+    <string name="settings_adult_traffic_switching">در حال تعویض…</string>
+    <string name="settings_adult_traffic_switched">ورکر عوض شد</string>
+    <string name="settings_adult_traffic_switch_failed">ورکر دیگری پیدا نشد</string>
 
-    <!-- 1.0.45: proxy save button, single-proxy test, live status. -->
-    <string name="settings_adult_proxy_save_button">ذخیره</string>
-    <string name="settings_adult_proxy_saved">ذخیره شده</string>
-    <string name="settings_adult_proxy_address_saved">آدرس پروکسی ذخیره شد</string>
-    <string name="settings_proxy_test_single_button">تست این پروکسی</string>
-    <string name="settings_proxy_test_single_ok">پروکسی کار می‌کند — %1$s (%2$dms)</string>
-    <string name="settings_proxy_test_single_failed">پروکسی کار نمی‌کند — %1$s (%2$s)</string>
-    <string name="settings_proxy_status_off">پروکسی خاموش است</string>
-    <string name="settings_proxy_status_on">آی‌پی: %1$s — پروکسی فعال است</string>
-    <string name="settings_proxy_status_bypass">آی‌پی: %1$s — پروکسی خاموش است (VPN روشن)</string>
-    <string name="settings_proxy_status_unknown">آی‌پی نامشخص — پروکسی فعال است</string>
 
     <!-- 1.0.43: automatic VPN detection. -->
-    <string name="settings_auto_detect_vpn_title">تشخیص خودکار VPN</string>
-    <string name="settings_auto_detect_vpn_subtitle">وقتی فیلترشکن روشن است، پروکسی داخلی خاموش می‌شود و بزرگسالان مستقیم وصل می‌شوند</string>
 
-    <!-- 1.0.41: ZEUS backup proxies + best-proxy test. -->
-    <string name="settings_backup_country_label">کشور پروکسی‌های پشتیبان</string>
-    <string name="settings_backup_public_note">پروکسی‌های پشتیبان عمومی و اشتراکی‌اند؛ ممکن است کند شوند یا از کار بیفتند</string>
-    <string name="settings_backup_list_title">پروکسی پشتیبان</string>
-    <string name="settings_backup_auto">خودکار — اول پروکسی خودت</string>
-    <string name="settings_backup_loading">در حال دریافت لیست…</string>
-    <string name="settings_backup_empty">برای این کشور لیستی نیست</string>
-    <string name="settings_backup_error">دریافت لیست نشد — لیست ذخیره‌شده نشان داده می‌شود</string>
-    <string name="settings_backup_refresh">بروزرسانی لیست</string>
-    <string name="settings_backup_test_button">بهترین پروکسی</string>
-    <string name="settings_backup_testing">در حال تست پروکسی‌ها…</string>
-    <string name="settings_backup_test_best">بهترین پروکسی انتخاب شد — %1$s، %2$dms</string>
-    <string name="settings_backup_test_primary">پروکسی خودت سریع‌ترینه — %1$dms</string>
-    <string name="settings_backup_test_none">هیچ پروکسی سالمی پیدا نشد — کشور را عوض کنید یا پروکسی خودتان را بررسی کنید</string>
-    <string name="settings_backup_top_title">سریع‌ترین پروکسی‌ها</string>
-    <string name="settings_backup_top_hint">روی یکی بزنید تا اعمال شود</string>
-    <string name="settings_backup_test_top">سریع‌ترین بکاپ از %1$s — %2$dms؛ از لیست زیر یکی را انتخاب کنید</string>
-    <string name="settings_backup_applied">اعمال شد — %1$s (%2$dms)</string>
     <string name="settings_crash_log_empty">هنوز گزارش کرشی ثبت نشده است</string>
     <string name="settings_crash_log_enabled_title">ثبت گزارش کرش</string>
     <string name="settings_crash_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — بعد از کرش، گزارش تو دانلودها ساخته می‌شود</string>
-    <!-- 1.0.46: diagnostics log (proxy / images / feeds) -->
+    <!-- 1.0.46: diagnostics log (worker / images / feeds) -->
     <string name="settings_diag_log_enabled_title">ثبت لاگ تشخیص</string>
-    <string name="settings_diag_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — پروکسی، عکس‌ها و فهرست‌ها ثبت می‌شوند</string>
+    <string name="settings_diag_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — ترافیک بزرگسالان، عکس‌ها و فهرست‌ها ثبت می‌شوند</string>
     <string name="settings_diag_log_save_title">ذخیره لاگ تشخیص</string>
     <string name="settings_diag_log_save_subtitle">ذخیره لاگ ثبت‌شده در دانلودها</string>
     <string name="settings_diag_log_title">ارسال لاگ تشخیص</string>
@@ -661,8 +637,8 @@
     <string name="adults_hint_idle">برای دیدن فهرست، دکمه به‌روزرسانی را بزنید</string>
     <string name="adults_vpn_message">فیلترشکن بزن</string>
     <!-- 1.0.43: one adult side failed while the other loaded. -->
-    <string name="adults_hanime_load_failed">هنتای لود نشد — ممکن است پروکسی کند باشد</string>
-    <string name="adults_sexvideo_load_failed">فیلم ۱۸+ لود نشد — ممکن است پروکسی کند باشد</string>
+    <string name="adults_hanime_load_failed">هنتای لود نشد — ممکن است اتصال کند باشد</string>
+    <string name="adults_sexvideo_load_failed">فیلم ۱۸+ لود نشد — ممکن است اتصال کند باشد</string>
     <string name="adults_password_title_enter">رمز وارد کنید</string>
     <string name="adults_password_hint">رمز عبور</string>
     <string name="adults_password_wrong">رمز اشتباه است</string>
