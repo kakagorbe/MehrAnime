@@ -199,6 +199,12 @@ suspend fun SexVideoApiClient.suggestChannels(
         async { suggestPart { suggestTnaFlixChannels(slug) } },
         async { suggestPart { suggestRedTubeChannels(query) } },
         async { suggestPart { suggestYouJizzChannels(query) } },
+        async { suggestPart { suggestPornTrexChannels(slug) } },
+        async { suggestPart { suggestEpornerChannels(slug) } },
+        async { suggestPart { suggestXHamsterChannels(slug) } },
+        async { suggestPart { suggestXVideosChannels(slug) } },
+        async { suggestPart { suggestFreePornVideosChannels(slug) } },
+        async { suggestPart { suggestThumbzillaChannels(slug) } },
       ).awaitAll()
     }
   return AdultChannels.clean(jobs.flatten())
@@ -206,9 +212,9 @@ suspend fun SexVideoApiClient.suggestChannels(
 
 /**
  * Live suggestions for the animation channel filter: rule34
- * model slug-guesses plus Pornhub model/channel suggestions
- * re-keyed as animation options (their listings still prove
- * animation from detail tags, like xHamster/Eporner).
+ * model slug-guesses plus every cross-section tube's
+ * model/channel suggestions re-keyed as animation options
+ * (their listings still prove animation from detail tags).
  */
 internal suspend fun suggestAnimationChannels(
   query: String,
@@ -217,6 +223,16 @@ internal suspend fun suggestAnimationChannels(
 ): List<AdultChannelOption> {
   val slug = AdultChannels.slugify(query)
   if (slug.length < 2) return emptyList()
+  fun List<AdultChannelOption>.asAnimation() =
+    map {
+      AdultChannels.animationOption(
+        sourceName = it.sexVideoSource!!.name,
+        kind = it.kind,
+        slug = it.slug,
+        label = it.label,
+        sourceLabel = it.sourceLabel,
+      )
+    }
   val jobs =
     coroutineScope {
       listOf(
@@ -234,19 +250,68 @@ internal suspend fun suggestAnimationChannels(
             )
           }
         },
+        // fix204: every cross-section tube's live channel/model
+        // suggestions join the animation filter, re-keyed as
+        // animation options; their listings still prove
+        // animation from detail tags, like Pornhub in fix203.
         async {
           suggestPart {
             sexVideo?.suggestPornhubChannels(query, slug)
-              ?.map {
-                AdultChannels.animationOption(
-                  sourceName = "PORNHUB",
-                  kind = it.kind,
-                  slug = it.slug,
-                  label = it.label,
-                  sourceLabel = it.sourceLabel,
-                )
-              }
-              ?: emptyList()
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestTube8Channels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestRedTubeChannels(query)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestYouJizzChannels(query)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestPornTrexChannels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestEpornerChannels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestXHamsterChannels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestXVideosChannels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestFreePornVideosChannels(slug)
+              ?.asAnimation() ?: emptyList()
+          }
+        },
+        async {
+          suggestPart {
+            sexVideo?.suggestThumbzillaChannels(slug)
+              ?.asAnimation() ?: emptyList()
           }
         },
       ).awaitAll()
@@ -478,7 +543,7 @@ private fun titleCarriesSlug(html: String, slug: String): Boolean {
   return tokens.isNotEmpty() && tokens.all { it in title }
 }
 
-private suspend fun SexVideoApiClient.suggestTube8Channels(
+internal suspend fun SexVideoApiClient.suggestTube8Channels(
   slug: String,
 ): List<AdultChannelOption> {
   val out = ArrayList<AdultChannelOption>()
@@ -511,7 +576,7 @@ private suspend fun SexVideoApiClient.suggestTube8Channels(
   return out
 }
 
-private suspend fun SexVideoApiClient.suggestTnaFlixChannels(
+internal suspend fun SexVideoApiClient.suggestTnaFlixChannels(
   slug: String,
 ): List<AdultChannelOption> {
   val html =
@@ -535,6 +600,262 @@ private suspend fun SexVideoApiClient.suggestTnaFlixChannels(
       AdultChannels.prettifySlug(slug), "TNAFlix",
     ),
   )
+}
+
+/**
+ * fix204 slug-guess suggestions for the index-only channel
+ * sources (PornTrex / Eporner / xHamster): their channel
+ * listings are proven (fetchChannelPage), so a typed name
+ * that slugifies to a real channel is validated by the
+ * listing itself — cards plus the page title carrying the
+ * name. A missing slug (404, redirect to the index, or a
+ * generic page without the name) yields nothing.
+ */
+/** Hyphenated + joined slug candidates ("21 Sextury"). */
+private fun slugCandidates(slug: String): List<String> =
+  listOf(slug, slug.replace("-", ""))
+    .filter { it.length >= 2 }
+    .distinct()
+
+internal suspend fun SexVideoApiClient.suggestPornTrexChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  for (candidate in slugCandidates(slug)) {
+    for ((segment, kind) in listOf(
+      "channels" to "channel", "models" to "model",
+    )) {
+      val html =
+        try {
+          fetchText(
+            "https://www.porntrex.com/$segment/$candidate/",
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          continue
+        }
+      // Missing slug = clean 404 (fetchText throws); a real
+      // page carries cards and the name in its title.
+      if (parsePornTrexCards(html).isNotEmpty() &&
+        titleCarriesSlug(html, candidate)
+      ) {
+        out.add(
+          AdultChannels.sexOption(
+            SexVideoSource.PORNTREX, kind, candidate,
+            AdultChannels.prettifySlug(candidate), "PornTrex",
+          ),
+        )
+      }
+    }
+  }
+  return AdultChannels.clean(out)
+}
+
+internal suspend fun SexVideoApiClient.suggestEpornerChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  val channelCandidates =
+    slugCandidates(slug) + listOf("$slug-videos")
+  for (candidate in channelCandidates.distinct()) {
+    val html =
+      try {
+        fetchText("https://www.eporner.com/channel/$candidate/")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        continue
+      }
+    // Trap (live-probed): a missing Eporner channel is a 200
+    // generic page with zero cards and no canonical — cards
+    // plus the name in the title are the only witnesses.
+    if (parseEpornerAnimationCards(html).isNotEmpty() &&
+      titleCarriesSlug(html, candidate)
+    ) {
+      out.add(
+        AdultChannels.sexOption(
+          SexVideoSource.EPORNER, "channel", candidate,
+          AdultChannels.prettifySlug(candidate), "Eporner",
+        ),
+      )
+    }
+  }
+  for (candidate in slugCandidates(slug)) {
+    val html =
+      try {
+        fetchText("https://www.eporner.com/pornstar/$candidate/")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        // Missing pornstar = 404 (its body carries generic
+        // cards, so status is checked first via the throw).
+        continue
+      }
+    // A real pornstar may redirect to a suffixed slug; the
+    // canonical carries the final slug used for paging.
+    val canonical =
+      Jsoup.parse(html)
+        .selectFirst("link[rel=canonical]")
+        ?.attr("href").orEmpty()
+    val finalSlug =
+      canonical.substringAfter("/pornstar/", "")
+        .substringBefore('/').trim().lowercase()
+        .ifBlank { candidate }
+    if (parseEpornerAnimationCards(html).isNotEmpty() &&
+      titleCarriesSlug(html, candidate)
+    ) {
+      out.add(
+        AdultChannels.sexOption(
+          SexVideoSource.EPORNER, "pornstar", finalSlug,
+          AdultChannels.prettifySlug(candidate), "Eporner",
+        ),
+      )
+    }
+  }
+  return AdultChannels.clean(out)
+}
+
+internal suspend fun SexVideoApiClient.suggestXHamsterChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  for (candidate in slugCandidates(slug)) {
+    for ((segment, kind) in listOf(
+      "channels" to "channel",
+      "pornstars" to "pornstar",
+      "creators" to "creator",
+    )) {
+      val html =
+        try {
+          fetchText("https://xhamster.com/$segment/$candidate")
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          continue
+        }
+      // Missing slug = clean 404; creators may redirect to
+      // pornstars, the canonical carries the final segment.
+      val canonical =
+        Jsoup.parse(html)
+          .selectFirst("link[rel=canonical]")
+          ?.attr("href").orEmpty()
+      val finalKind =
+        when {
+          "/pornstars/" in canonical -> "pornstar"
+          "/creators/" in canonical -> "creator"
+          "/channels/" in canonical -> "channel"
+          else -> kind
+        }
+      if (parseXHamsterObjects(html).isNotEmpty() &&
+        titleCarriesSlug(html, candidate)
+      ) {
+        out.add(
+          AdultChannels.sexOption(
+            SexVideoSource.XHAMSTER, finalKind, candidate,
+            AdultChannels.prettifySlug(candidate), "xHamster",
+          ),
+        )
+      }
+    }
+  }
+  return AdultChannels.clean(out)
+}
+
+/**
+ * XVideos pornstar/model slug-guess (live-probed): the profile
+ * pages carry the latest 8 server cards and no server paging;
+ * channel/uploader/profile listings are JS-loaded (0 video
+ * links) and are not faked.
+ */
+internal suspend fun SexVideoApiClient.suggestXVideosChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  for (candidate in slugCandidates(slug)) {
+    for ((segment, kind) in listOf(
+      "pornstars" to "pornstar", "models" to "model",
+    )) {
+      val html =
+        try {
+          fetchText("https://www.xvideos.com/$segment/$candidate")
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          continue
+        }
+      if (parseXVideosCards(html, SexVideoSource.XVIDEOS)
+          .isNotEmpty() &&
+        titleCarriesSlug(html, candidate)
+      ) {
+        out.add(
+          AdultChannels.sexOption(
+            SexVideoSource.XVIDEOS, kind, candidate,
+            AdultChannels.prettifySlug(candidate), "XVideos",
+          ),
+        )
+      }
+    }
+  }
+  return AdultChannels.clean(out)
+}
+
+
+/** FPV network / Thumbzilla channel slug-guess (fix204). */
+internal suspend fun SexVideoApiClient.suggestFreePornVideosChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  for (candidate in slugCandidates(slug)) {
+    val html =
+      try {
+        fetchText(
+          "https://www.freepornvideos.xxx/networks/$candidate/",
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        continue
+      }
+    if (parseFreePornVideosCards(html).isNotEmpty() &&
+      titleCarriesSlug(html, candidate)
+    ) {
+      out.add(
+        AdultChannels.sexOption(
+          SexVideoSource.FREEPORNVIDEOS, "network", candidate,
+          AdultChannels.prettifySlug(candidate), "FreePornVideos",
+        ),
+      )
+    }
+  }
+  return AdultChannels.clean(out)
+}
+
+internal suspend fun SexVideoApiClient.suggestThumbzillaChannels(
+  slug: String,
+): List<AdultChannelOption> {
+  val out = ArrayList<AdultChannelOption>()
+  for (candidate in slugCandidates(slug)) {
+    val html =
+      try {
+        fetchText("https://www.thumbzilla.com/channel/$candidate/")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        continue
+      }
+    if (parseThumbzillaCards(html).isNotEmpty() &&
+      titleCarriesSlug(html, candidate)
+    ) {
+      out.add(
+        AdultChannels.sexOption(
+          SexVideoSource.THUMBZILLA, "channel", candidate,
+          AdultChannels.prettifySlug(candidate), "Thumbzilla",
+        ),
+      )
+    }
+  }
+  return AdultChannels.clean(out)
 }
 
 /**
@@ -572,7 +893,7 @@ internal suspend fun SexVideoApiClient.fetchRedTubeStars():
   return bySlug.values.toList()
 }
 
-private suspend fun SexVideoApiClient.suggestRedTubeChannels(
+internal suspend fun SexVideoApiClient.suggestRedTubeChannels(
   query: String,
 ): List<AdultChannelOption> {
   val slug =
@@ -668,7 +989,7 @@ private object YouJizzLetterCache {
   }
 }
 
-private suspend fun SexVideoApiClient.suggestYouJizzChannels(
+internal suspend fun SexVideoApiClient.suggestYouJizzChannels(
   query: String,
 ): List<AdultChannelOption> {
   val letter =
