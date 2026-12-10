@@ -766,6 +766,19 @@ class HomeViewModel(
   ): List<Anime> =
     map { anime ->
       val card = cards[anime.id] ?: return@map anime
+      // Identity guard: bare-id patching must never borrow the
+      // title/cover of a DIFFERENT item that reused this id.
+      // Both sides carry their page URL on the episode; when
+      // both are known and differ, this card stays untouched.
+      val cardUrl = card.episodes.firstOrNull()?.externalSiteUrl
+      val animeUrl = anime.episodes.firstOrNull()?.externalSiteUrl
+      if (
+        !cardUrl.isNullOrBlank() &&
+          !animeUrl.isNullOrBlank() &&
+          cardUrl != animeUrl
+      ) {
+        return@map anime
+      }
       val title =
         card.displayTitle.takeIf { it.isNotBlank() } ?: anime.displayTitle
       val cover =
