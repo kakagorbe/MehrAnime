@@ -415,6 +415,7 @@
     <string name="filter_apply">اعمال فیلتر</string>
     <string name="filter_option_search_hint">جستجوی گزینه…</string>
     <string name="filter_no_options_found">موردی پیدا نشد</string>
+    <string name="filter_show_more_options">نمایش بیشتر (%1$s)</string>
     <string name="filter_current_results_count">نتایج فعلی: %1$s</string>
     <string name="search_filter_query_note">ژانر و کشور روی نتایج جستجو اعمال نمی‌شوند؛ برای فیلتر کردن، جستجو را پاک کن</string>
 
@@ -708,6 +709,7 @@
     <string name="comic_filter_parody">پارودی</string>
     <string name="comic_filter_character">شخصیت</string>
     <string name="comic_filter_artist">هنرمند</string>
+    <string name="comic_filter_group">گروه</string>
     <string name="comic_filter_all_tags">همه تگ‌ها و دسته‌ها</string>
     <string name="comic_vocabulary_search_hint">جستجوی تگ، پارودی، شخصیت یا هنرمند</string>
     <string name="comic_vocabulary_loading">در حال آوردن تگ‌ها…</string>
