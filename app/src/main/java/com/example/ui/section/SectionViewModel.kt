@@ -124,9 +124,13 @@ class SectionViewModel(
     }
   }
 
-  /** Retry page 1 after an unreachable (VPN) failure. */
+  /**
+   * Retry page 1 after an unreachable (VPN) failure.
+   * fix212: forced — a retry inside the 5-min page cache used
+   * to repaint the same cached page (a fake refresh).
+   */
   fun retry() {
-    loadPage(1)
+    loadPage(1, forceRefresh = true)
   }
 
   /**
@@ -236,7 +240,7 @@ class SectionViewModel(
     loadPage(currentPage + 1)
   }
 
-  private fun loadPage(page: Int) {
+  private fun loadPage(page: Int, forceRefresh: Boolean = false) {
     if (_uiState.value.isLocked) return
     loadJob?.cancel()
     loadJob =
@@ -250,6 +254,7 @@ class SectionViewModel(
           val result =
             fetchPage(
               page,
+              forceRefresh = forceRefresh,
               onPartial = { partial ->
               // Staged loading: page 1 grows source by source;
               // later pages append/patch in place. Loading
@@ -373,6 +378,7 @@ class SectionViewModel(
 
   private suspend fun fetchPage(
     page: Int,
+    forceRefresh: Boolean = false,
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<PagedAnimeResult> {
@@ -382,10 +388,10 @@ class SectionViewModel(
         // popular-week items (no server trending sort exists), so
         // the slice never has a page 2.
         val cached = fullClientList
-        if (cached != null) {
+        if (cached != null && !forceRefresh) {
           NetworkResult.Success(slicePage(cached, page))
         } else {
-          animeRepository.getSourceHomeFeeds().map { feeds ->
+          animeRepository.getSourceHomeFeeds(forceRefresh).map { feeds ->
             val full = feeds.trending.take(SECTION_PAGE_SIZE)
             fullClientList = full
             slicePage(full, page)
@@ -393,15 +399,23 @@ class SectionViewModel(
         }
       }
       SectionKind.LATEST ->
-        animeRepository.browseAnime(sort = listOf("START_DATE_DESC"), page = page)
+        animeRepository.browseAnime(
+          sort = listOf("START_DATE_DESC"),
+          page = page,
+          forceRefresh = forceRefresh,
+        )
       SectionKind.TOP_RATED ->
-        animeRepository.browseAnime(sort = listOf("SCORE_DESC"), page = page)
+        animeRepository.browseAnime(
+          sort = listOf("SCORE_DESC"),
+          page = page,
+          forceRefresh = forceRefresh,
+        )
       SectionKind.WEEKLY_RELEASE -> {
         val cached = fullClientList
-        if (cached != null) {
+        if (cached != null && !forceRefresh) {
           NetworkResult.Success(slicePage(cached, page))
         } else {
-          animeRepository.getSourceHomeFeeds().map { feeds ->
+          animeRepository.getSourceHomeFeeds(forceRefresh).map { feeds ->
             fullClientList = feeds.weekly
             slicePage(feeds.weekly, page)
           }
@@ -412,25 +426,28 @@ class SectionViewModel(
           sort = listOf("START_DATE_DESC"),
           status = "RELEASING",
           page = page,
+          forceRefresh = forceRefresh,
         )
       SectionKind.COMPLETED ->
         animeRepository.browseAnime(
           sort = listOf("START_DATE_DESC"),
           status = "FINISHED",
           page = page,
+          forceRefresh = forceRefresh,
         )
       SectionKind.GENRE ->
         animeRepository.browseAnime(
           sort = listOf("START_DATE_DESC"),
           genres = listOf(genre),
           page = page,
+          forceRefresh = forceRefresh,
         )
       SectionKind.ADULTS_TRENDING -> {
         val cached = fullClientList
-        if (cached != null) {
+        if (cached != null && !forceRefresh) {
           NetworkResult.Success(slicePage(cached, page))
         } else {
-          animeRepository.getAdultSectionFeeds().map { feeds ->
+          animeRepository.getAdultSectionFeeds(forceRefresh).map { feeds ->
             fullClientList = feeds.trending
             slicePage(feeds.trending, page)
           }
@@ -438,10 +455,10 @@ class SectionViewModel(
       }
       SectionKind.ADULTS_NEWEST -> {
         val cached = fullClientList
-        if (cached != null) {
+        if (cached != null && !forceRefresh) {
           NetworkResult.Success(slicePage(cached, page))
         } else {
-          animeRepository.getAdultSectionFeeds().map { feeds ->
+          animeRepository.getAdultSectionFeeds(forceRefresh).map { feeds ->
             fullClientList = feeds.newest
             slicePage(feeds.newest, page)
           }
@@ -455,6 +472,7 @@ class SectionViewModel(
           page = page,
           onPartial = onPartial,
           onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -472,6 +490,7 @@ class SectionViewModel(
           page = page,
           onPartial = onPartial,
           onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -488,6 +507,7 @@ class SectionViewModel(
         animeRepository.getSexVideoFullVideoFeedPage(
           page = page,
           onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -504,6 +524,7 @@ class SectionViewModel(
         animeRepository.getSexVideoBrazzersFeedPage(
           page = page,
           onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
@@ -520,6 +541,7 @@ class SectionViewModel(
           page = page,
           onPartial = onPartial,
           onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
         ).map { feedPage ->
           PagedAnimeResult(
             items = feedPage.items,
