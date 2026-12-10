@@ -293,7 +293,9 @@ suspend fun SexVideoApiClient.fetchAnimationTags(item: SexVideoItem): NetworkRes
       item.source != SexVideoSource.XNXX &&
       item.source != SexVideoSource.YOUJIZZ &&
       item.source != SexVideoSource.TUBE8 &&
-      item.source != SexVideoSource.PORNTREX
+      item.source != SexVideoSource.PORNTREX &&
+      item.source != SexVideoSource.FREEPORNVIDEOS &&
+      item.source != SexVideoSource.THUMBZILLA
     ) {
       return NetworkResult.Error(NetworkFailure.SourceUnavailable())
     }
@@ -328,6 +330,17 @@ suspend fun SexVideoApiClient.fetchAnimationTags(item: SexVideoItem): NetworkRes
         SexVideoSource.YOUJIZZ -> ".tag-list a[href^=/tags/]"
         SexVideoSource.TUBE8 -> "a.categories-tags"
         SexVideoSource.PORNTREX -> ".js-categories a.js-cat"
+        // fix209: FPV detail categories are the btn_tag anchors
+        // (live 2026-12-10: animation-category sample 8/8
+        // carries Animation there, popular/network samples
+        // 0/8 — the scoped list is the video's own, nav and
+        // related-video categories use other classes).
+        // Thumbzilla detail categories are the same Aylo
+        // categories-tags bubbles as Tube8 (cartoon sample
+        // 8/8 scoped Cartoon, home/channel samples 0/8).
+        SexVideoSource.FREEPORNVIDEOS ->
+          "a.btn_tag[href*=/categories/]"
+        SexVideoSource.THUMBZILLA -> "a.categories-tags"
         else -> null
       }
     if (scopedSelector != null) {
@@ -337,6 +350,20 @@ suspend fun SexVideoApiClient.fetchAnimationTags(item: SexVideoItem): NetworkRes
           !text.equals("Tags", ignoreCase = true)
         ) {
           tags.add(text)
+        }
+        // fix209: the href slug too (big-tits -> "big tits"),
+        // so proof/genre matching sees the canonical form
+        // even when the link text is a display variant.
+        val href = element.attr("href")
+        val slug =
+          href.substringAfter("/categories/", "")
+            .ifBlank { href.substringAfter("/category/", "") }
+            .ifBlank { href.substringAfter("/tags/", "") }
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+        if (slug.isNotBlank() && slug.length <= 60) {
+          tags.add(slug.replace('-', ' '))
         }
       }
       return NetworkResult.Success(tags.toList())
