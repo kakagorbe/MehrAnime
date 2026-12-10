@@ -261,7 +261,7 @@ fun LazyListScope.animePosterGridSection(
 
   items(
     items = chunkedRows,
-    key = { row -> "${sectionKey}_row_${row.first().id}_${row.sumOf { it.id }}" },
+    key = { row -> "${sectionKey}_row_" + row.joinToString("_") { it.id.toString() } },
   ) { rowItems ->
     Row(
       modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
