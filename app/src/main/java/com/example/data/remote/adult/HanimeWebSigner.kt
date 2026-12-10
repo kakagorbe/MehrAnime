@@ -2,12 +2,12 @@ package com.example.data.remote.adult
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.webkit.HttpAuthHandler
 import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import com.example.data.remote.common.AdultProxyConfigHolder
+import com.example.data.remote.common.NetworkModule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -16,8 +16,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
+import okhttp3.Request
 import kotlin.coroutines.resume
 
 /**
@@ -63,13 +63,10 @@ class HanimeWebSigner(
   private val appContext: Context,
 ) {
   suspend fun sign(): HanimeSignature? {
-    // 1.0.41: the signer WebView loads vendor.js from hanime-cdn.com —
-    // with the adult proxy on, the WebView itself must use it (WebView
-    // ignores OkHttp). The active proxy (pinned/test winner, else the
-    // primary) is applied; null clears it. Best effort: a failure
-    // just signs as before. (MainShell also applies it on Settings
-    // change; this covers a process started straight in the player.)
-    AdultWebViewProxy.ensureForSign(AdultProxyConfigHolder.current.webViewEndpoint())
+    // The signer WebView loads vendor.js from hanime-cdn.com —
+    // adult-host GETs inside it are intercepted and fetched through
+    // the shared OkHttp client (Worker route, or direct while the
+    // VPN bypass is on); see AdultWebViewWorker.
     // 1.0.28: resolve the live vendor script first (one cheap GET on
     // IO). The old hardcoded vendor.js 404s, which used to burn the
     // whole 15 s sign poll — and the Hanime attempt — for every title.
@@ -147,34 +144,30 @@ class HanimeWebSigner(
 
   private fun fetchVendorUrl(): String {
     val fallback = "$VENDOR_CDN_BASE/vendor.$VENDOR_FALLBACK_HASH.min.js"
-    var connection: HttpURLConnection? = null
     return try {
-      connection =
-        (URL(HANIME_HOME_URL).openConnection() as HttpURLConnection).apply {
-          connectTimeout = VENDOR_HTML_TIMEOUT_MS
-          readTimeout = VENDOR_HTML_TIMEOUT_MS
-          setRequestProperty("User-Agent", CHROME_USER_AGENT)
-        }
-      connection.connect()
-      if (connection.responseCode != HttpURLConnection.HTTP_OK) return fallback
-      val html =
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-      // The homepage currently ships the full CDN URL; take it as-is
-      // when present, else take the hash and build the CDN URL.
-      Regex("https://hanime-cdn\\.com/js/vendor\\.[a-f0-9]+\\.min\\.js")
-        .find(html)?.value
-        ?: Regex("vendor\\.([a-f0-9]{16,})\\.min\\.js")
-          .find(html)?.groupValues?.getOrNull(1)
-          ?.let { "$VENDOR_CDN_BASE/vendor.$it.min.js" }
-        ?: fallback
+      val client =
+        NetworkModule.provideStreamingOkHttpClient().newBuilder()
+          .connectTimeout(VENDOR_HTML_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+          .readTimeout(VENDOR_HTML_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+          .callTimeout(VENDOR_HTML_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+          .build()
+      val request =
+        Request.Builder().url(HANIME_HOME_URL)
+          .header("User-Agent", CHROME_USER_AGENT).build()
+      client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) return fallback
+        val html = response.body?.string().orEmpty()
+        // The homepage currently ships the full CDN URL; take it as-is
+        // when present, else take the hash and build the CDN URL.
+        Regex("https://hanime-cdn\\.com/js/vendor\\.[a-f0-9]+\\.min\\.js")
+          .find(html)?.value
+          ?: Regex("vendor\\.([a-f0-9]{16,})\\.min\\.js")
+            .find(html)?.groupValues?.getOrNull(1)
+            ?.let { "$VENDOR_CDN_BASE/vendor.$it.min.js" }
+          ?: fallback
+      }
     } catch (_: Exception) {
       fallback
-    } finally {
-      try {
-        connection?.disconnect()
-      } catch (_: Exception) {
-        // Already tearing down; nothing else to do.
-      }
     }
   }
 
@@ -202,25 +195,10 @@ class HanimeWebSigner(
             if (request.isForMainFrame && cont.isActive) cont.resume(false)
           }
 
-          // 1.0.41: proxy auth for the WebView override. Chromium asks
-          // here when the proxy (HTTP or SOCKS) wants credentials —
-          // the rule itself never carries them. Only a host in the
-          // live proxy state is answered, from that endpoint's
-          // credentials; anything else is cancelled, never answered
-          // from thin air. Credentials are never logged.
-          override fun onReceivedHttpAuthRequest(
+          override fun shouldInterceptRequest(
             view: WebView,
-            handler: HttpAuthHandler,
-            host: String,
-            realm: String,
-          ) {
-            val endpoint =
-              AdultProxyConfigHolder.current.credentialsForHost(host)
-            val user = endpoint?.username
-            val pass = endpoint?.password
-            if (user != null && pass != null) handler.proceed(user, pass)
-            else handler.cancel()
-          }
+            request: WebResourceRequest,
+          ): WebResourceResponse? = AdultWebViewWorker.intercept(request)
         }
       try {
         webView.loadDataWithBaseURL(
