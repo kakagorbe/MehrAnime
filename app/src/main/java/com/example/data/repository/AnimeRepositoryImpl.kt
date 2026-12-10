@@ -40,6 +40,7 @@ import com.example.data.remote.streaming.StreamAudioType
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.streaming.TitleCleaner
+import com.example.data.remote.streaming.TitleMatcher
 import com.example.data.remote.streaming.TitleNormalizer
 import com.example.data.remote.streaming.toDomainAnime
 import com.example.domain.model.Anime
@@ -162,7 +163,11 @@ class AnimeRepositoryImpl(
   // every page of the smallest selected genre and keeping the
   // items that carry all of them. The filtered list is cached per
   // criteria so paging through it does not rescan.
-  private val genreIntersectionCache = LinkedHashMap<String, List<Anime>>()
+  // fix212: entries carry an expiry (Pair.first) — the scan used
+  // to live for the whole process, hiding new titles from the
+  // multi-genre filter until restart. Same 5-min TTL as pages.
+  private val genreIntersectionCache =
+    LinkedHashMap<String, Pair<Long, List<Anime>>>()
 
   // 1.0.17: the adults resolver, built only when all three adult
   // clients are wired. Null-safe by construction: any missing client
@@ -212,6 +217,13 @@ class AnimeRepositoryImpl(
   // the hit cache above is empty. Process-only: the table is the
   // durable store.
   private val filmjooSlugSaved = mutableSetOf<Int>()
+
+  // fix212: short memory cache of enrichNormalEpisodes results
+  // (key: anime id + main list shape, value: expiry to result,
+  // null result = nothing to add). Quick back-and-forth to the
+  // same details page must not re-search every other source.
+  private val enrichEpisodesCache =
+    LinkedHashMap<String, Pair<Long, Anime?>>()
 
   /** Merge the five home sections; a null section is pending. */
   private fun sourceHomeFeeds(
@@ -557,7 +569,11 @@ class AnimeRepositoryImpl(
         .joinToString("|")
     val cached =
       if (forceRefresh) null
-      else synchronized(genreIntersectionCache) { genreIntersectionCache[cacheKey] }
+      else synchronized(genreIntersectionCache) {
+        genreIntersectionCache[cacheKey]
+          ?.takeIf { System.currentTimeMillis() < it.first }
+          ?.second
+      }
     val filtered: List<Anime>
     if (cached != null) {
       filtered = cached
@@ -644,7 +660,8 @@ class AnimeRepositoryImpl(
           if (genreIntersectionCache.size >= MAX_GENRE_INTERSECTION_CACHE) {
             genreIntersectionCache.clear()
           }
-          genreIntersectionCache[cacheKey] = filtered
+          genreIntersectionCache[cacheKey] =
+            System.currentTimeMillis() + HOME_FEEDS_CACHE_TTL_MS to filtered
         }
       }
     }
@@ -1078,7 +1095,7 @@ class AnimeRepositoryImpl(
     coroutineScope {
       val hanimeDeferred =
         async {
-          resolver.fetchFeeds().also { result ->
+          resolver.fetchFeeds(forceRefresh).also { result ->
             emitPartial { hanimeResult = result }
           }
         }
@@ -1148,7 +1165,9 @@ class AnimeRepositoryImpl(
     )
   }
 
-  override suspend fun getAdultSectionFeeds(): NetworkResult<AdultHomeFeeds> {
+  override suspend fun getAdultSectionFeeds(
+    forceRefresh: Boolean,
+  ): NetworkResult<AdultHomeFeeds> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
@@ -1160,7 +1179,7 @@ class AnimeRepositoryImpl(
     // before showing a hentai list — 25 wasted requests gating
     // the page. Hanime only now; the other rows stay empty in
     // the returned shape, exactly as the section pages expect.
-    val hanimeResult = resolver.fetchFullFeeds()
+    val hanimeResult = resolver.fetchFullFeeds(forceRefresh)
     DiagLogger.log(
       "FEED",
       "merge kind=section hanime=" +
@@ -1192,6 +1211,7 @@ class AnimeRepositoryImpl(
     channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1210,6 +1230,7 @@ class AnimeRepositoryImpl(
           { partial -> onPartial(partial.results) }
         },
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
   }
 
@@ -1222,6 +1243,7 @@ class AnimeRepositoryImpl(
     channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1241,6 +1263,7 @@ class AnimeRepositoryImpl(
           { partial -> onPartial(partial.results) }
         },
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
   }
 
@@ -1249,6 +1272,7 @@ class AnimeRepositoryImpl(
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1257,6 +1281,7 @@ class AnimeRepositoryImpl(
     return resolver.fetchSexVideoFeedPage(
       trending = trending,
       page = page,
+      forceRefresh = forceRefresh,
       onPartial =
         if (onPartial == null) {
           null
@@ -1270,6 +1295,7 @@ class AnimeRepositoryImpl(
   override suspend fun getSexVideoFullVideoFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1278,12 +1304,14 @@ class AnimeRepositoryImpl(
     return resolver.fetchFullVideoFeedPage(
       page = page,
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
   }
 
   override suspend fun getSexVideoBrazzersFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1292,6 +1320,7 @@ class AnimeRepositoryImpl(
     return resolver.fetchBrazzersFeedPage(
       page = page,
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
   }
 
@@ -1299,6 +1328,7 @@ class AnimeRepositoryImpl(
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1306,6 +1336,7 @@ class AnimeRepositoryImpl(
       )
     return resolver.fetchAnimationFeedPage(
       page = page,
+      forceRefresh = forceRefresh,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
     )
@@ -1318,6 +1349,7 @@ class AnimeRepositoryImpl(
     channels: Set<com.example.data.remote.adult.AdultChannelOption>,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1330,6 +1362,7 @@ class AnimeRepositoryImpl(
       channels = channels,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
   }
 
@@ -1386,6 +1419,7 @@ class AnimeRepositoryImpl(
     genres: Set<String>,
     brands: Set<String>,
     studios: Set<String>,
+    forceRefresh: Boolean,
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome> {
     val resolver = adultResolver
       ?: return NetworkResult.Error(
@@ -1396,6 +1430,7 @@ class AnimeRepositoryImpl(
       genres = genres,
       brands = brands,
       studios = studios,
+      forceRefresh = forceRefresh,
     )
   }
 
@@ -1450,6 +1485,267 @@ class AnimeRepositoryImpl(
     // fix209 workB: details-page only, sex videos only.
     if (SourceIds.kindOf(animeId) != SourceIds.SourceKind.SEXVIDEO) return null
     return adultResolver?.enrichSexVideoDetails(animeId)
+  }
+
+  /**
+   * fix212: episode union across the normal sources. Details
+   * are single-source by id (home/browse ids are Animex), so a
+   * newest episode only Filmjoo has never got a row — playback
+   * resolve already races every source, the row was the whole
+   * bottleneck. This runs AFTER details emitted: the other two
+   * sources are searched in parallel, best-effort, each capped
+   * at [ENRICH_EPISODES_TIMEOUT_MS]; identity must pass
+   * [TitleMatcher] (0.80 + token/season agreement) and the year
+   * when both sides know it — an uncertain match adds nothing,
+   * a wrong episode is worse than a late one. Filmjoo is asked
+   * only for seasons the main list already has (no 2..10
+   * probe); Bolbol only when its index is already loaded and
+   * fresh (never a 28 MB download for a details page). AniVault
+   * stays playback-only (cold search+watch is far too slow for
+   * a list). Union by (season, episode), main metadata wins,
+   * nothing is ever removed; null when nothing was added.
+   */
+  override suspend fun enrichNormalEpisodes(anime: Anime): Anime? {
+    val kind = SourceIds.kindOf(anime.id)
+    if (kind != SourceIds.SourceKind.FILMJOO &&
+      kind != SourceIds.SourceKind.ANIMEX &&
+      kind != SourceIds.SourceKind.BOLBOL_JAN
+    ) {
+      return null
+    }
+    val maxKey =
+      anime.episodes.maxWithOrNull(
+        compareBy<Episode> { it.seasonNumber ?: 1 }
+          .thenBy { it.episodeNumber },
+      )?.let { (it.seasonNumber ?: 1).toString() + ":" + it.episodeNumber }
+        ?: "none"
+    val cacheKey = anime.id.toString() + "|" + maxKey + "|" +
+      anime.episodes.size
+    synchronized(enrichEpisodesCache) {
+      enrichEpisodesCache[cacheKey]
+        ?.takeIf { System.currentTimeMillis() < it.first }
+        ?.let { return it.second }
+    }
+    val candidates = titleCandidatesFor(anime)
+    val queries =
+      (candidates + anime.displayTitle)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(MAX_ENRICH_QUERIES)
+    if (queries.isEmpty()) return null
+    val seasons =
+      anime.episodes.mapNotNull { it.seasonNumber }
+        .distinct().sorted().ifEmpty { listOf(1) }
+    val others = coroutineScope {
+      listOf(
+        async {
+          if (kind == SourceIds.SourceKind.FILMJOO) {
+            emptyList()
+          } else {
+            enrichEpisodesFrom(
+              queries, candidates, anime,
+              search = { query -> searchFilmjoo(query) },
+              episodes = { hit -> filmjooUnionEpisodes(hit, anime.id, seasons) },
+            )
+          }
+        },
+        async {
+          if (kind == SourceIds.SourceKind.ANIMEX) {
+            emptyList()
+          } else {
+            enrichEpisodesFrom(
+              queries, candidates, anime,
+              search = { query -> searchAnimex(query) },
+              episodes = { hit -> animexUnionEpisodes(hit, anime.id) },
+            )
+          }
+        },
+        async {
+          if (kind == SourceIds.SourceKind.BOLBOL_JAN ||
+            bolbolJanClient?.isIndexReady() != true
+          ) {
+            emptyList()
+          } else {
+            enrichEpisodesFrom(
+              queries, candidates, anime,
+              search = { query -> searchBolbol(query) },
+              episodes = { hit -> bolbolUnionEpisodes(hit, anime.id) },
+            )
+          }
+        },
+      ).awaitAll()
+    }
+    val merged = LinkedHashMap<Pair<Int, Int>, Episode>()
+    anime.episodes.forEach { episode ->
+      merged.putIfAbsent(
+        (episode.seasonNumber ?: 1) to episode.episodeNumber,
+        episode,
+      )
+    }
+    val mainCount = merged.size
+    others.flatten().forEach { episode ->
+      if (episode.episodeNumber > 0) {
+        merged.putIfAbsent(
+          (episode.seasonNumber ?: 1) to episode.episodeNumber,
+          episode,
+        )
+      }
+    }
+    val result =
+      if (merged.size == mainCount) {
+        null
+      } else {
+        val episodes =
+          merged.values.sortedWith(
+            compareBy<Episode> { it.seasonNumber ?: 1 }
+              .thenBy { it.episodeNumber },
+          )
+        anime.copy(
+          episodes = episodes,
+          episodesCount =
+            maxOf(anime.episodesCount ?: 0, episodes.size)
+              .takeIf { it > 0 },
+        )
+      }
+    synchronized(enrichEpisodesCache) {
+      if (enrichEpisodesCache.size >= MAX_CACHED_PAGES) {
+        enrichEpisodesCache.clear()
+      }
+      enrichEpisodesCache[cacheKey] =
+        System.currentTimeMillis() + HOME_FEEDS_CACHE_TTL_MS to result
+    }
+    return result
+  }
+
+  /**
+   * fix212: one other source's episodes for [anime], or empty.
+   * Queries run in order until a strict identity match is found;
+   * the whole source is capped and failure-isolated.
+   */
+  private suspend fun enrichEpisodesFrom(
+    queries: List<String>,
+    candidates: List<String>,
+    anime: Anime,
+    search: suspend (String) -> List<Anime>?,
+    episodes: suspend (Anime) -> List<Episode>,
+  ): List<Episode> =
+    withTimeoutOrNull(ENRICH_EPISODES_TIMEOUT_MS) {
+      try {
+        var matched: Anime? = null
+        for (query in queries) {
+          val hits = search(query).orEmpty()
+          matched =
+            hits
+              .mapNotNull { hit ->
+                if (anime.seasonYear != null &&
+                  hit.seasonYear != null &&
+                  anime.seasonYear != hit.seasonYear
+                ) {
+                  return@mapNotNull null
+                }
+                val score =
+                  TitleMatcher.findBestMatch(
+                    candidates,
+                    hit.titleCandidates + hit.displayTitle,
+                  )?.score ?: return@mapNotNull null
+                hit to score
+              }
+              .maxByOrNull { it.second }
+              ?.first
+          if (matched != null) break
+        }
+        matched?.let { episodes(it) } ?: emptyList()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        emptyList()
+      }
+    } ?: emptyList()
+
+  /** fix212: Filmjoo episodes for the seasons already shown. */
+  private suspend fun filmjooUnionEpisodes(
+    hit: Anime,
+    domainId: Int,
+    seasons: List<Int>,
+  ): List<Episode> {
+    val client = filmjooApiClient ?: return emptyList()
+    val mediaId = SourceIds.filmjooMediaId(hit.id) ?: return emptyList()
+    return coroutineScope {
+      seasons.map { season ->
+        async {
+          when (val result = bestEffort {
+            client.fetchEpisodes(mediaId, season)
+          }) {
+            is NetworkResult.Success ->
+              result.data
+                .filter {
+                  it.seasonNumber == season && it.episodeNumber > 0
+                }
+                .map { entry ->
+                  Episode(
+                    animeId = domainId,
+                    episodeNumber = entry.episodeNumber,
+                    title = "",
+                    seasonNumber = entry.seasonNumber,
+                    fileSizeBytes = parseFileSizeBytes(entry.fileSize),
+                  )
+                }
+            else -> emptyList()
+          }
+        }
+      }.awaitAll().flatten()
+    }
+  }
+
+  /** fix212: Animex episodes from the download groups. */
+  private suspend fun animexUnionEpisodes(
+    hit: Anime,
+    domainId: Int,
+  ): List<Episode> {
+    val client = animexApiClient ?: return emptyList()
+    val animexId = SourceIds.animexId(hit.id) ?: return emptyList()
+    return when (val result = bestEffort {
+      client.fetchItemAllEpisodes(animexId)
+    }) {
+      is NetworkResult.Success ->
+        result.data
+          .filter { it.episodeNumber > 0 }
+          .map { entry ->
+            Episode(
+              animeId = domainId,
+              episodeNumber = entry.episodeNumber,
+              title = "",
+              seasonNumber = entry.seasonNumber,
+              fileSizeBytes = entry.fileSize,
+            )
+          }
+      else -> emptyList()
+    }
+  }
+
+  /** fix212: Bolbol episodes from the post page links. */
+  private suspend fun bolbolUnionEpisodes(
+    hit: Anime,
+    domainId: Int,
+  ): List<Episode> {
+    val client = bolbolJanClient ?: return emptyList()
+    val postId = SourceIds.bolbolPostId(hit.id) ?: return emptyList()
+    return when (val result = bestEffort {
+      client.fetchPostDetails(postId)
+    }) {
+      is NetworkResult.Success ->
+        result.data.episodes
+          .filter { it.number > 0 }
+          .map { ref ->
+            Episode(
+              animeId = domainId,
+              episodeNumber = ref.number,
+              title = "",
+              seasonNumber = ref.season,
+            )
+          }
+      else -> emptyList()
+    }
   }
 
   override suspend fun getSexVideoThumbs(domainIds: Collection<Int>): Map<Int, String> {
@@ -2493,6 +2789,10 @@ class AnimeRepositoryImpl(
     const val HOME_FEEDS_CACHE_TTL_MS = 5 * 60 * 1000L
     const val HOME_SECTION_TIMEOUT_MS = 15_000L
     const val MAX_CACHED_PAGES = 24
+    // fix212: per-source cap + query cap for the background
+    // episode union (enrichNormalEpisodes).
+    const val ENRICH_EPISODES_TIMEOUT_MS = 12_000L
+    const val MAX_ENRICH_QUERIES = 4
     // 1.0.6: per-source caps for the multi-source search merge (see
     // searchAnime). A timeout is "that source contributed nothing",
     // never a search failure.
