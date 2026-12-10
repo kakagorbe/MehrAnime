@@ -6,6 +6,7 @@ import com.example.data.remote.common.AdultProxyBackup
 import com.example.data.remote.common.AdultProxyBackupJvmAuthenticator
 import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.DiagLogger
+import com.example.data.remote.common.ReportSender
 
 class MehrAnimeApp : Application() {
 
@@ -23,6 +24,12 @@ class MehrAnimeApp : Application() {
     // 1.0.46: reads the persisted diagnostics flag — the logger is
     // OFF unless the user turned it on in Settings.
     DiagLogger.init(this)
+    // Reports (broken link / crash / diagnostics) are delivered to
+    // Amin on Telegram through the subscription Worker. init flushes
+    // any queued reports from earlier runs; a crash log recorded
+    // while the crash logger was ON is queued automatically.
+    ReportSender.init(this)
+    ReportSender.maybeEnqueuePendingCrashLog()
     // Adult traffic via Cloudflare Worker: load the cached worker
     // list, pick one at random, re-read the repo file in background.
     AdultWorkerManager.init(this)
