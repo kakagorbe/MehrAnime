@@ -18,14 +18,17 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.model.ComicType
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
 import kotlinx.coroutines.CancellationException
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -64,8 +67,9 @@ class NhentaiComicClient(
     if (filters.country != null && filters.country != ComicCountry.JAPAN) return false
     // A gallery is a finished one-shot: ongoing/hiatus can never match.
     if (filters.status != null && filters.status != ComicStatus.COMPLETED) return false
-    // 1.0.79: multi-genre AND — every picked genre must be a
-    // known nhentai tag; buildQuery ANDs them all.
+    // 1.0.79: multi-genre AND — every picked option must carry
+    // its nhentai name; buildQuery ANDs them all, each under
+    // its own namespace (tag/parody/character/artist/group).
     if (filters.genres.any { it.nhentaiTagName.isNullOrBlank() }) return false
     return true
   }
@@ -102,26 +106,114 @@ class NhentaiComicClient(
       return NetworkResult.Success(it.value, fromCache = true)
     }
     return try {
-      // The most-used tags first (the endpoint sorts by count);
-      // one page of 120 is the filter vocabulary — fetching all
-      // ~4,800 tags would burn the anonymous rate limit for nothing.
-      val root = JSONObject(fetch("$API_BASE/tags/tag?page=1"))
-      val result = root.optJSONArray("result") ?: JSONArray()
-      val options = ArrayList<ComicGenreOption>(result.length())
-      for (i in 0 until result.length()) {
-        val tag = result.optJSONObject(i) ?: continue
+      // The vocabulary of every dimension, most-used first (the
+      // endpoint sorts by count, 120 a page): tags, parodies,
+      // characters, artists and groups. Only the top pages are
+      // cached — the full lists run to tens of thousands and
+      // the anonymous rate limit is 15/min; the long tail is
+      // served by autocomplete suggestions instead. A failed
+      // dimension keeps the rest.
+      val options = ArrayList<ComicGenreOption>()
+      val dimensions =
+        listOf(
+          "tag" to ComicTagGroup.TAG,
+          "parody" to ComicTagGroup.PARODY,
+          "character" to ComicTagGroup.CHARACTER,
+          "artist" to ComicTagGroup.ARTIST,
+          "group" to ComicTagGroup.GROUP,
+        )
+      for ((type, group) in dimensions) {
+        val pages = if (group == ComicTagGroup.TAG) 2 else 1
+        for (page in 1..pages) {
+          val result =
+            try {
+              JSONObject(fetch("$API_BASE/tags/$type?page=$page"))
+                .optJSONArray("result") ?: JSONArray()
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              JSONArray()
+            }
+          for (i in 0 until result.length()) {
+            val tag = result.optJSONObject(i) ?: continue
+            val name = tag.optString("name").trim()
+            if (name.isBlank()) continue
+            options.add(
+              ComicGenreOption(
+                key = "nhentai:$type:$name",
+                label = name,
+                nhentaiTagId = tag.optInt("id").takeIf { it > 0 },
+                nhentaiTagName = name,
+                group = group,
+                count = tag.optLong("count"),
+              )
+            )
+          }
+        }
+      }
+      if (options.isEmpty()) {
+        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      }
+      genreCache = Cached(options, System.currentTimeMillis())
+      NetworkResult.Success(options)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
+   * Live autocomplete over every dimension (POST /tags/search,
+   * public, prefix match). This is how a parody with a hundred
+   * galleries — on no popular page — is found by typing its
+   * name in the filter search.
+   */
+  override suspend fun suggestVocabulary(
+    query: String,
+  ): NetworkResult<List<ComicGenreOption>> {
+    val trimmed = query.trim()
+    if (trimmed.isBlank()) return NetworkResult.Success(emptyList())
+    return try {
+      val payload =
+        JSONObject()
+          .put("query", trimmed)
+          .put("limit", 50)
+          .toString()
+      val request =
+        Request.Builder()
+          .url("$API_BASE/tags/search")
+          .header("Accept", "application/json")
+          .header("User-Agent", CHROME_USER_AGENT)
+          .post(payload.toRequestBody("application/json".toMediaType()))
+          .build()
+      val body = okHttpClient.fetchTextCancellable(request)
+      val array = JSONArray(body)
+      val options = ArrayList<ComicGenreOption>(array.length())
+      for (i in 0 until array.length()) {
+        val tag = array.optJSONObject(i) ?: continue
         val name = tag.optString("name").trim()
         if (name.isBlank()) continue
+        val group =
+          when (tag.optString("type")) {
+            "parody" -> ComicTagGroup.PARODY
+            "character" -> ComicTagGroup.CHARACTER
+            "artist" -> ComicTagGroup.ARTIST
+            "group" -> ComicTagGroup.GROUP
+            "category" -> ComicTagGroup.CATEGORY
+            else -> ComicTagGroup.TAG
+          }
         options.add(
           ComicGenreOption(
-            key = "nhentai:$name",
+            key = "nhentai:${tag.optString("type")}:$name",
             label = name,
             nhentaiTagId = tag.optInt("id").takeIf { it > 0 },
             nhentaiTagName = name,
+            group = group,
+            count = tag.optLong("count"),
           )
         )
       }
-      genreCache = Cached(options, System.currentTimeMillis())
       NetworkResult.Success(options)
     } catch (e: CancellationException) {
       throw e
@@ -196,7 +288,8 @@ class NhentaiComicClient(
     filters.query.trim().takeIf { it.isNotBlank() }?.let { parts.add(it) }
     for (genre in filters.genres) {
       genre.nhentaiTagName?.takeIf { it.isNotBlank() }?.let {
-        parts.add("tag:\"$it\"")
+        val namespace = ComicVocabulary.namespaceOf(genre.group)
+        parts.add("$namespace:\"$it\"")
       }
     }
     val language =
