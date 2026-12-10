@@ -381,6 +381,11 @@ class SexVideoResolver(
   suspend fun channelVocabulary(): List<AdultChannelOption> =
     apiClient.fetchChannelVocabulary()
 
+  /** fix203: live channel/model suggestions by typed name. */
+  suspend fun channelSuggestions(
+    query: String,
+  ): List<AdultChannelOption> = apiClient.suggestChannels(query)
+
   suspend fun fetchFeeds(
     forceRefresh: Boolean = false,
     // Staged loading: home rows as each source lands.
