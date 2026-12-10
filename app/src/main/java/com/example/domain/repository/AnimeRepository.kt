@@ -239,11 +239,17 @@ interface AnimeRepository {
   /** fix203: live sex-video channel/model suggestions. */
   suspend fun suggestSexVideoChannels(
     query: String,
+    onPart: ((
+      List<com.example.data.remote.adult.AdultChannelOption>
+    ) -> Unit)? = null,
   ): List<com.example.data.remote.adult.AdultChannelOption>
 
   /** fix203: live animation model/channel suggestions. */
   suspend fun suggestAnimationChannels(
     query: String,
+    onPart: ((
+      List<com.example.data.remote.adult.AdultChannelOption>
+    ) -> Unit)? = null,
   ): List<com.example.data.remote.adult.AdultChannelOption>
 
   /** fix203: Oppai studio vocabulary (hentai channel group). */
