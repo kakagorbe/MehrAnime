@@ -127,6 +127,10 @@ fun ComicSearchSection(
             vocabularyQuery = uiState.vocabularyQuery,
             isVocabularyLoading = uiState.isVocabularyLoading,
             onVocabularyQueryChange = viewModel::setVocabularyQuery,
+            dimensionQueries = uiState.dimensionQueries,
+            dimensionSuggestions = uiState.dimensionSuggestions,
+            dimensionLoading = uiState.dimensionLoading,
+            onDimensionQueryChange = viewModel::setDimensionQuery,
             resultCountText =
               stringResource(
                 R.string.filter_current_results_count,
@@ -282,6 +286,10 @@ private fun ComicFilterPopup(
   vocabularyQuery: String,
   isVocabularyLoading: Boolean,
   onVocabularyQueryChange: (String) -> Unit,
+  dimensionQueries: Map<ComicTagGroup, String>,
+  dimensionSuggestions: Map<ComicTagGroup, List<ComicGenreOption>>,
+  dimensionLoading: Set<ComicTagGroup>,
+  onDimensionQueryChange: (ComicTagGroup, String) -> Unit,
   resultCountText: String,
   onReset: () -> Unit,
   onApply: () -> Unit,
@@ -340,33 +348,52 @@ private fun ComicFilterPopup(
           else R.string.comic_vocabulary_empty
         ),
     )
-    ComicVocabularyGroup(
-      title = stringResource(R.string.comic_filter_parody),
-      stateKey = "comic_parody",
-      options =
-        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.PARODY, 40),
-      draft = draft,
-      onDraftChange = onDraftChange,
-      emptyText = stringResource(R.string.comic_vocabulary_empty),
-    )
-    ComicVocabularyGroup(
-      title = stringResource(R.string.comic_filter_character),
-      stateKey = "comic_character",
-      options =
-        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.CHARACTER, 40),
-      draft = draft,
-      onDraftChange = onDraftChange,
-      emptyText = stringResource(R.string.comic_vocabulary_empty),
-    )
-    ComicVocabularyGroup(
-      title = stringResource(R.string.comic_filter_artist),
-      stateKey = "comic_artist",
-      options =
-        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.ARTIST, 40),
-      draft = draft,
-      onDraftChange = onDraftChange,
-      emptyText = stringResource(R.string.comic_vocabulary_empty),
-    )
+    // fix203: every dimension group (parody / character /
+    // artist / group) searches live beyond its popular slice;
+    // «گروه» joins the sheet as its own group.
+    for ((group, titleRes, stateKey) in listOf(
+      Triple(
+        ComicTagGroup.PARODY,
+        R.string.comic_filter_parody,
+        "comic_parody",
+      ),
+      Triple(
+        ComicTagGroup.CHARACTER,
+        R.string.comic_filter_character,
+        "comic_character",
+      ),
+      Triple(
+        ComicTagGroup.ARTIST,
+        R.string.comic_filter_artist,
+        "comic_artist",
+      ),
+      Triple(
+        ComicTagGroup.GROUP,
+        R.string.comic_filter_group,
+        "comic_group",
+      ),
+    )) {
+      val dimensionQuery = dimensionQueries[group].orEmpty()
+      ComicVocabularyGroup(
+        title = stringResource(titleRes),
+        stateKey = stateKey,
+        options =
+          if (dimensionQuery.isBlank()) {
+            ComicVocabulary.popularOf(genreOptions, group, 40)
+          } else {
+            dimensionSuggestions[group].orEmpty()
+          },
+        draft = draft,
+        onDraftChange = onDraftChange,
+        emptyText = stringResource(R.string.comic_vocabulary_empty),
+        group = group,
+        externalQuery = dimensionQuery,
+        onExternalQueryChange = { query ->
+          onDimensionQueryChange(group, query)
+        },
+        isLoading = group in dimensionLoading,
+      )
+    }
     val suggestionKeys = vocabularySuggestions.map { it.key }.toSet()
     val pinned =
       draft.genres.filter { it.key !in suggestionKeys }
@@ -379,7 +406,6 @@ private fun ComicFilterPopup(
       emptyText = stringResource(R.string.comic_vocabulary_empty),
       externalQuery = vocabularyQuery,
       onExternalQueryChange = onVocabularyQueryChange,
-      maxVisibleItems = 80,
       isLoading = isVocabularyLoading,
       loadingText = stringResource(R.string.comic_vocabulary_loading),
       items =
@@ -517,9 +543,23 @@ private fun ComicVocabularyGroup(
   draft: ComicFilters,
   onDraftChange: (ComicFilters) -> Unit,
   emptyText: String,
+  group: ComicTagGroup? = null,
+  externalQuery: String? = null,
+  onExternalQueryChange: ((String) -> Unit)? = null,
+  isLoading: Boolean = false,
 ) {
-  if (options.isEmpty()) return
+  // A live dimension group stays visible while typing even
+  // before its first suggestions land.
+  if (options.isEmpty() && externalQuery.isNullOrBlank()) return
   val optionKeys = options.map { it.key }.toSet()
+  val pinned =
+    if (externalQuery.isNullOrBlank()) {
+      emptyList()
+    } else {
+      draft.genres.filter {
+        it.key !in optionKeys && (group == null || it.group == group)
+      }
+    }
   FilterTriggerGroup(
     title = title,
     icon = FilterTriggerIcon.GENRE,
@@ -527,8 +567,12 @@ private fun ComicVocabularyGroup(
     stateKey = stateKey,
     searchHint = stringResource(R.string.comic_vocabulary_search_hint),
     emptyText = emptyText,
+    externalQuery = externalQuery,
+    onExternalQueryChange = onExternalQueryChange,
+    isLoading = isLoading,
+    loadingText = stringResource(R.string.comic_vocabulary_loading),
     items =
-      options.map { option ->
+      (pinned + options).map { option ->
         comicVocabularyItem(option, draft, onDraftChange)
       },
   )
