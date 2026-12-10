@@ -1,5 +1,6 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.common.NetworkResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
