@@ -36,12 +36,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.remote.comic.ComicVocabulary
 import com.example.domain.model.ComicCountry
 import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicLanguage
 import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicStatus
+import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.model.ComicType
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.MehrLottieLoadingBadge
@@ -119,6 +122,11 @@ fun ComicSearchSection(
             onDraftChange = { draft = it },
             genreOptions = uiState.genreOptions,
             isGenreLoading = uiState.isGenreLoading,
+            popularOptions = uiState.popularOptions,
+            vocabularySuggestions = uiState.vocabularySuggestions,
+            vocabularyQuery = uiState.vocabularyQuery,
+            isVocabularyLoading = uiState.isVocabularyLoading,
+            onVocabularyQueryChange = viewModel::setVocabularyQuery,
             resultCountText =
               stringResource(
                 R.string.filter_current_results_count,
@@ -267,8 +275,13 @@ fun ComicResultsGrid(
 private fun ComicFilterPopup(
   draft: ComicFilters,
   onDraftChange: (ComicFilters) -> Unit,
-  genreOptions: List<com.example.domain.model.ComicGenreOption>,
+  genreOptions: List<ComicGenreOption>,
   isGenreLoading: Boolean,
+  popularOptions: List<ComicGenreOption>,
+  vocabularySuggestions: List<ComicGenreOption>,
+  vocabularyQuery: String,
+  isVocabularyLoading: Boolean,
+  onVocabularyQueryChange: (String) -> Unit,
   resultCountText: String,
   onReset: () -> Unit,
   onApply: () -> Unit,
@@ -305,39 +318,73 @@ private fun ComicFilterPopup(
           )
         },
     )
-    FilterTriggerGroup(
-      title = stringResource(R.string.search_filter_genre),
-      icon = FilterTriggerIcon.GENRE,
-      selectedCount = draft.genres.size,
-      stateKey = "comic_genre",
-      searchHint = stringResource(R.string.adult_search_filter_search_hint),
+    // Vocabulary groups on the animation pattern: popular tag
+    // chips, then the parody / character / artist dimensions
+    // (popular slices of the merged vocabulary), then
+    // «همه تگ‌ها و دسته‌ها» searching the whole cached
+    // vocabulary plus live autocomplete suggestions.
+    ComicVocabularyGroup(
+      title = stringResource(R.string.comic_filter_popular_tags),
+      stateKey = "comic_popular_tags",
+      options =
+        if (genreOptions.isNotEmpty()) {
+          ComicVocabulary.popularOf(genreOptions, ComicTagGroup.TAG, 93)
+        } else {
+          popularOptions
+        },
+      draft = draft,
+      onDraftChange = onDraftChange,
       emptyText =
         stringResource(
           if (isGenreLoading) R.string.comic_filter_genres_loading
-          else R.string.adult_search_no_genres
+          else R.string.comic_vocabulary_empty
         ),
+    )
+    ComicVocabularyGroup(
+      title = stringResource(R.string.comic_filter_parody),
+      stateKey = "comic_parody",
+      options =
+        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.PARODY, 40),
+      draft = draft,
+      onDraftChange = onDraftChange,
+      emptyText = stringResource(R.string.comic_vocabulary_empty),
+    )
+    ComicVocabularyGroup(
+      title = stringResource(R.string.comic_filter_character),
+      stateKey = "comic_character",
+      options =
+        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.CHARACTER, 40),
+      draft = draft,
+      onDraftChange = onDraftChange,
+      emptyText = stringResource(R.string.comic_vocabulary_empty),
+    )
+    ComicVocabularyGroup(
+      title = stringResource(R.string.comic_filter_artist),
+      stateKey = "comic_artist",
+      options =
+        ComicVocabulary.popularOf(genreOptions, ComicTagGroup.ARTIST, 40),
+      draft = draft,
+      onDraftChange = onDraftChange,
+      emptyText = stringResource(R.string.comic_vocabulary_empty),
+    )
+    val suggestionKeys = vocabularySuggestions.map { it.key }.toSet()
+    val pinned =
+      draft.genres.filter { it.key !in suggestionKeys }
+    FilterTriggerGroup(
+      title = stringResource(R.string.comic_filter_all_tags),
+      icon = FilterTriggerIcon.GENRE,
+      selectedCount = draft.genres.size,
+      stateKey = "comic_all_tags",
+      searchHint = stringResource(R.string.comic_vocabulary_search_hint),
+      emptyText = stringResource(R.string.comic_vocabulary_empty),
+      externalQuery = vocabularyQuery,
+      onExternalQueryChange = onVocabularyQueryChange,
+      maxVisibleItems = 80,
+      isLoading = isVocabularyLoading,
+      loadingText = stringResource(R.string.comic_vocabulary_loading),
       items =
-        genreOptions.map { option ->
-          FilterSheetItem(
-            key = option.key,
-            label = option.label,
-            selected = draft.genres.any { it.key == option.key },
-            onToggle = {
-              // 1.0.79: real multi-select — toggling one genre
-              // adds/removes only it; the rest stay picked.
-              onDraftChange(
-                draft.copy(
-                  genres =
-                    if (draft.genres.any { it.key == option.key }) {
-                      draft.genres.filterNot { it.key == option.key }.toSet()
-                    } else {
-                      draft.genres + option
-                    }
-                )
-              )
-            },
-            searchText = "${option.label} ${option.key}",
-          )
+        (pinned + vocabularySuggestions).map { option ->
+          comicVocabularyItem(option, draft, onDraftChange)
         },
     )
     FilterTriggerGroup(
@@ -430,6 +477,61 @@ private fun ComicFilterPopup(
         },
     )
   }
+}
+
+
+private fun comicVocabularyItem(
+  option: ComicGenreOption,
+  draft: ComicFilters,
+  onDraftChange: (ComicFilters) -> Unit,
+): FilterSheetItem =
+  FilterSheetItem(
+    key = option.key,
+    label = option.label,
+    count =
+      option.count.takeIf { it > 0L }
+        ?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
+    selected = draft.genres.any { it.key == option.key },
+    onToggle = {
+      // Real multi-select — toggling one option adds/removes
+      // only it; the rest stay picked.
+      onDraftChange(
+        draft.copy(
+          genres =
+            if (draft.genres.any { it.key == option.key }) {
+              draft.genres.filterNot { it.key == option.key }.toSet()
+            } else {
+              draft.genres + option
+            }
+        )
+      )
+    },
+    searchText = option.searchText,
+  )
+
+@Composable
+private fun ComicVocabularyGroup(
+  title: String,
+  stateKey: String,
+  options: List<ComicGenreOption>,
+  draft: ComicFilters,
+  onDraftChange: (ComicFilters) -> Unit,
+  emptyText: String,
+) {
+  if (options.isEmpty()) return
+  val optionKeys = options.map { it.key }.toSet()
+  FilterTriggerGroup(
+    title = title,
+    icon = FilterTriggerIcon.GENRE,
+    selectedCount = draft.genres.count { it.key in optionKeys },
+    stateKey = stateKey,
+    searchHint = stringResource(R.string.comic_vocabulary_search_hint),
+    emptyText = emptyText,
+    items =
+      options.map { option ->
+        comicVocabularyItem(option, draft, onDraftChange)
+      },
+  )
 }
 
 @Composable
