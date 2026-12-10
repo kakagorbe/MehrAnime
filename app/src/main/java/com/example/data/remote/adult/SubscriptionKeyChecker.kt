@@ -24,10 +24,18 @@ import org.json.JSONObject
  * an invalid key — the caller shows the honest unreachable error
  * and does not unlock.
  */
-enum class SubscriptionCheckResult {
-  VALID,
-  INVALID,
-  UNREACHABLE,
+sealed interface SubscriptionCheckResult {
+  /**
+   * fix209 workA: [expiresAtMs] is the Worker's own expiry
+   * (epoch ms), kept so the unlock can lock again mid-session
+   * instead of lasting forever. Null = the Worker sent no
+   * expiry (session-only unlock, the old behaviour).
+   */
+  data class Valid(val expiresAtMs: Long?) :
+    SubscriptionCheckResult
+
+  data object Invalid : SubscriptionCheckResult
+  data object Unreachable : SubscriptionCheckResult
 }
 
 /**
@@ -99,13 +107,13 @@ class SubscriptionKeyChecker(
       workerUrls.map { it.trim().trimEnd('/') }
         .filter { it.startsWith("https://") || it.startsWith("http://") }
         .distinct()
-    if (bases.isEmpty()) return SubscriptionCheckResult.UNREACHABLE
+    if (bases.isEmpty()) return SubscriptionCheckResult.Unreachable
     bases.forEachIndexed { index, base ->
       val attemptClient = if (index == 0 && bases.size > 1) firstCheckClient else checkClient
       val result = checkOnce(base, key, attemptClient)
-      if (result != SubscriptionCheckResult.UNREACHABLE) return result
+      if (result != SubscriptionCheckResult.Unreachable) return result
     }
-    return SubscriptionCheckResult.UNREACHABLE
+    return SubscriptionCheckResult.Unreachable
   }
 
   /** One check attempt against a single [base] address. */
@@ -127,19 +135,31 @@ class SubscriptionKeyChecker(
         .build()
     return try {
       attemptClient.executeCancellable(request).use { response ->
-        if (!response.isSuccessful) return@use SubscriptionCheckResult.UNREACHABLE
+        if (!response.isSuccessful) return@use SubscriptionCheckResult.Unreachable
         val body = response.body?.string().orEmpty()
-        if (body.isBlank()) return@use SubscriptionCheckResult.UNREACHABLE
-        if (JSONObject(body).optBoolean("valid", false)) {
-          SubscriptionCheckResult.VALID
+        if (body.isBlank()) return@use SubscriptionCheckResult.Unreachable
+        val json = JSONObject(body)
+        if (json.optBoolean("valid", false)) {
+          // fix209 workA: keep the expiry the Worker already
+          // sends (expiresAt epoch ms, else remainingMs).
+          val expiresAt = json.optLong("expiresAt", 0L)
+          val remaining = json.optLong("remainingMs", 0L)
+          SubscriptionCheckResult.Valid(
+            expiresAtMs = when {
+              expiresAt > 0L -> expiresAt
+              remaining > 0L ->
+                System.currentTimeMillis() + remaining
+              else -> null
+            },
+          )
         } else {
-          SubscriptionCheckResult.INVALID
+          SubscriptionCheckResult.Invalid
         }
       }
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
-      SubscriptionCheckResult.UNREACHABLE
+      SubscriptionCheckResult.Unreachable
     }
   }
 
