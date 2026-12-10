@@ -57,6 +57,71 @@ object AdultChannels {
       count = count,
     )
 
+  /** Oppai studio (hentai tab, merged with Hanime brands). */
+  fun studioOption(name: String): AdultChannelOption =
+    AdultChannelOption(
+      key = "STUDIO:OPPAI:$name",
+      label = name,
+      sourceLabel = "Oppai",
+    )
+
+  /** "Little Pony Wife" -> "little-pony-wife" (slug guess). */
+  fun slugify(value: String): String =
+    value
+      .lowercase()
+      .replace(Regex("[^a-z0-9]+"), "-")
+      .trim('-')
+
+  /**
+   * Merge [incoming] into [base] by key; the base sample wins
+   * (a cached index entry keeps its real label/count over a
+   * live suggestion of the same channel). Blocked options
+   * never survive the merge.
+   */
+  fun merge(
+    base: List<AdultChannelOption>,
+    incoming: List<AdultChannelOption>,
+  ): List<AdultChannelOption> = clean(base + incoming)
+
+  /**
+   * Ranked local search over a channel vocabulary, no result
+   * cap: exact and prefix label matches first, then token
+   * prefixes, then the vocabulary's own order. A blank query
+   * returns the vocabulary unchanged (popular head first).
+   */
+  fun search(
+    options: List<AdultChannelOption>,
+    query: String,
+  ): List<AdultChannelOption> {
+    val normalized = query.trim().lowercase()
+    if (normalized.isBlank()) return options
+    val tokens =
+      normalized.split(' ').filter { it.isNotBlank() }
+    return options
+      .mapIndexedNotNull { index, option ->
+        val haystack =
+          (option.label + " " + option.sourceLabel + " " +
+            option.slug.replace('-', ' ').replace('+', ' '))
+            .lowercase()
+        if (!tokens.all { it in haystack }) {
+          return@mapIndexedNotNull null
+        }
+        val label = option.label.lowercase()
+        val score =
+          when {
+            label == normalized -> 0
+            label.startsWith(normalized) -> 1
+            tokens.all { token ->
+              haystack.split(' ').any { it.startsWith(token) }
+            } -> 2
+            else -> 3
+          }
+        Triple(score, index, option)
+      }
+      .sortedWith(compareBy({ it.first }, { it.second }))
+      .map { it.third }
+  }
+
   fun sexOption(
     source: SexVideoSource,
     kind: String,
@@ -137,15 +202,28 @@ object AdultChannelVocabularyCache {
   private const val TTL_MS = 6L * 60L * 60L * 1000L
   private val entries =
     HashMap<String, Pair<Long, List<AdultChannelOption>>>()
+  // fix203: background-grown index pages, kept apart from the
+  // base vocabulary so a base refresh never loses the grown
+  // tail and live suggestions never pollute either cache.
+  private val extended =
+    HashMap<String, List<AdultChannelOption>>()
 
   @Synchronized
   fun get(section: String): List<AdultChannelOption>? {
-    val entry = entries[section] ?: return null
-    if (System.currentTimeMillis() - entry.first >= TTL_MS) {
+    val entry = entries[section]
+    if (entry != null &&
+      System.currentTimeMillis() - entry.first >= TTL_MS
+    ) {
       entries.remove(section)
-      return null
     }
-    return entry.second
+    val base = entries[section]?.second
+    val grown = extended[section]
+    return when {
+      base != null && grown != null ->
+        AdultChannels.merge(base, grown)
+      base != null -> base
+      else -> grown
+    }
   }
 
   @Synchronized
@@ -153,5 +231,16 @@ object AdultChannelVocabularyCache {
     if (options.isNotEmpty()) {
       entries[section] = System.currentTimeMillis() to options
     }
+  }
+
+  /** Fold one background index page into the grown tail. */
+  @Synchronized
+  fun addExtended(
+    section: String,
+    options: List<AdultChannelOption>,
+  ) {
+    if (options.isEmpty()) return
+    extended[section] =
+      AdultChannels.merge(extended[section].orEmpty(), options)
   }
 }
