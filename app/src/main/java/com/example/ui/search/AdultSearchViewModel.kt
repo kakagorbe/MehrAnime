@@ -3,6 +3,7 @@ package com.example.ui.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.remote.adult.AdultChannelOption
 import com.example.data.remote.adult.AdultGenreCount
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.AnimationVocabulary
@@ -121,6 +122,7 @@ class AdultSearchViewModel(
     val genres: Set<String>,
     val countries: Set<String>,
     val sources: Set<SexVideoSource>,
+    val channelKeys: Set<String> = emptySet(),
   )
 
   private data class AdultTabSnapshot(
@@ -144,7 +146,12 @@ class AdultSearchViewModel(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource>,
-  ): AdultTabCriteria = AdultTabCriteria(query, genres, countries, sources)
+    channels: Set<AdultChannelOption> = emptySet(),
+  ): AdultTabCriteria =
+    AdultTabCriteria(
+      query, genres, countries, sources,
+      channels.map { it.key }.toSet(),
+    )
 
   private fun saveCurrentTabSnapshot(state: AdultSearchUiState) {
     if (state.tab == AdultSearchTab.COMIC) return
@@ -168,6 +175,7 @@ class AdultSearchViewModel(
             genres = state.selectedGenres,
             countries = state.selectedCountries,
             sources = state.selectedSources,
+            channels = state.selectedChannels,
           ),
         visibleResults = state.results,
         allResults = allResults,
@@ -251,6 +259,19 @@ class AdultSearchViewModel(
   ): List<Anime> =
     map { anime ->
       val card = cards[anime.id] ?: return@map anime
+      // Identity guard: bare-id patching must never borrow the
+      // title/cover of a DIFFERENT item that reused this id.
+      // Both sides carry their page URL on the episode; when
+      // both are known and differ, this card stays untouched.
+      val cardUrl = card.episodes.firstOrNull()?.externalSiteUrl
+      val animeUrl = anime.episodes.firstOrNull()?.externalSiteUrl
+      if (
+        !cardUrl.isNullOrBlank() &&
+          !animeUrl.isNullOrBlank() &&
+          cardUrl != animeUrl
+      ) {
+        return@map anime
+      }
       val title =
         card.displayTitle.takeIf { it.isNotBlank() } ?: anime.displayTitle
       val cover =
@@ -342,6 +363,33 @@ class AdultSearchViewModel(
       } else {
         current.savedAnimationOptions
       }
+    // fix199 work8: channel selections save/restore per tab,
+    // like genres — a Hanime brand never filters sex-video.
+    val savedHentaiChannels =
+      if (current.tab == AdultSearchTab.HENTAI) {
+        current.selectedChannels
+      } else {
+        current.savedHentaiChannels
+      }
+    val savedSexVideoChannels =
+      if (current.tab == AdultSearchTab.SEX_VIDEO) {
+        current.selectedChannels
+      } else {
+        current.savedSexVideoChannels
+      }
+    val savedAnimationChannels =
+      if (current.tab == AdultSearchTab.ANIMATION) {
+        current.selectedChannels
+      } else {
+        current.savedAnimationChannels
+      }
+    val restoredChannels =
+      when (tab) {
+        AdultSearchTab.HENTAI -> savedHentaiChannels
+        AdultSearchTab.SEX_VIDEO -> savedSexVideoChannels
+        AdultSearchTab.COMIC -> emptySet()
+        AdultSearchTab.ANIMATION -> savedAnimationChannels
+      }
     // 1.0.71: the COMIC tab keeps its own state in its own
     // ViewModel — switching to it only parks the video tabs'
     // selections; switching back restores them untouched.
@@ -364,6 +412,7 @@ class AdultSearchViewModel(
             genres = restoredGenres,
             countries = restoredCountries,
             sources = restoredSources,
+            channels = restoredChannels,
           )
       }
     _uiState.update {
@@ -375,6 +424,11 @@ class AdultSearchViewModel(
         savedSexVideoSources = savedSexVideoSources,
         savedAnimationGenres = savedAnimationGenres,
         savedAnimationOptions = savedAnimationOptions,
+        savedHentaiChannels = savedHentaiChannels,
+        savedSexVideoChannels = savedSexVideoChannels,
+        savedAnimationChannels = savedAnimationChannels,
+        selectedChannels = restoredChannels,
+        draftChannels = emptySet(),
         selectedAnimationOptions =
           if (tab == AdultSearchTab.ANIMATION) savedAnimationOptions
           else emptyMap(),
@@ -676,6 +730,7 @@ class AdultSearchViewModel(
             query = state.query,
             selected = selectedAnimationOptions(state),
             page = animationNextPage,
+            channels = state.selectedChannels,
             onPartial = { partial ->
               if (generation == searchGeneration) {
                 mergeIntoAllResults(partial, animationSeenIds)
@@ -718,6 +773,7 @@ class AdultSearchViewModel(
         draftGenres = it.selectedGenres,
         draftCountries = it.selectedCountries,
         draftSources = it.selectedSources,
+        draftChannels = it.selectedChannels,
         draftAnimationOptions = it.selectedAnimationOptions,
         animationPopularOptions =
           if (it.tab == AdultSearchTab.ANIMATION &&
@@ -732,6 +788,82 @@ class AdultSearchViewModel(
     if (_uiState.value.tab == AdultSearchTab.ANIMATION) {
       loadAnimationVocabulary(_uiState.value.animationVocabularyQuery)
     }
+    loadChannelVocabulary()
+  }
+
+  /**
+   * fix199 work8: fetch the tab's channel vocabulary once
+   * (sex-video / animation index pages, cached in the data
+   * layer). Hentai brands already ride the catalog outcome,
+   * so that tab needs no fetch. A failure leaves the group
+   * empty for this open; reopening retries.
+   */
+  private fun loadChannelVocabulary() {
+    val state = _uiState.value
+    val needsLoad =
+      when (state.tab) {
+        AdultSearchTab.SEX_VIDEO ->
+          state.sexChannelVocabulary.isEmpty()
+        AdultSearchTab.ANIMATION ->
+          state.animationChannelVocabulary.isEmpty()
+        else -> false
+      }
+    if (!needsLoad || state.isChannelVocabularyLoading) return
+    _uiState.update { it.copy(isChannelVocabularyLoading = true) }
+    viewModelScope.launch {
+      val options =
+        try {
+          when (state.tab) {
+            AdultSearchTab.SEX_VIDEO ->
+              animeRepository.sexVideoChannelVocabulary()
+            AdultSearchTab.ANIMATION ->
+              animeRepository.animationChannelVocabulary()
+            else -> emptyList()
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          emptyList()
+        }
+      _uiState.update {
+        when (state.tab) {
+          AdultSearchTab.SEX_VIDEO ->
+            it.copy(
+              sexChannelVocabulary = options,
+              isChannelVocabularyLoading = false,
+            )
+          AdultSearchTab.ANIMATION ->
+            it.copy(
+              animationChannelVocabulary = options,
+              isChannelVocabularyLoading = false,
+            )
+          else -> it.copy(isChannelVocabularyLoading = false)
+        }
+      }
+    }
+  }
+
+  /** Toggle one channel in the popup draft (multi-select). */
+  fun toggleDraftChannel(option: AdultChannelOption) {
+    _uiState.update {
+      it.copy(
+        draftChannels =
+          if (option in it.draftChannels) {
+            it.draftChannels - option
+          } else {
+            it.draftChannels + option
+          },
+      )
+    }
+  }
+
+  /** Remove one applied channel chip and re-search. */
+  fun removeChannel(option: AdultChannelOption) {
+    if (option !in _uiState.value.selectedChannels) return
+    _uiState.update {
+      it.copy(selectedChannels = it.selectedChannels - option)
+    }
+    refresh()
   }
 
   fun toggleDraftAnimationOption(option: AnimationVocabularyOption) {
@@ -858,6 +990,7 @@ class AdultSearchViewModel(
         isFilterPopupOpen = false,
         selectedGenres = it.draftGenres,
         selectedCountries = it.draftCountries,
+        selectedChannels = it.draftChannels,
         // 1.0.40: picking all eight sources is the default (no
         // restriction) — normalise it back to empty, so the badge
         // and the search both treat it as "all".
@@ -888,6 +1021,7 @@ class AdultSearchViewModel(
         draftGenres = emptySet(),
         draftCountries = emptySet(),
         draftSources = emptySet(),
+        draftChannels = emptySet(),
         draftAnimationOptions = emptyMap(),
       )
     }
@@ -943,12 +1077,13 @@ class AdultSearchViewModel(
 
   /** 1.0.35: clear every applied filter (genres + countries). */
   fun clearAllFilters() {
-    if (_uiState.value.selectedGenres.isEmpty() && _uiState.value.selectedCountries.isEmpty() && _uiState.value.selectedSources.isEmpty()) return
+    if (_uiState.value.selectedGenres.isEmpty() && _uiState.value.selectedCountries.isEmpty() && _uiState.value.selectedSources.isEmpty() && _uiState.value.selectedChannels.isEmpty()) return
     _uiState.update {
       it.copy(
         selectedGenres = emptySet(),
         selectedCountries = emptySet(),
         selectedSources = emptySet(),
+        selectedChannels = emptySet(),
         selectedAnimationOptions = emptyMap(),
       )
     }
@@ -1004,6 +1139,7 @@ class AdultSearchViewModel(
             countries = state.selectedCountries,
             page = sexVideoNextPage,
             sources = state.selectedSources,
+            channels = state.selectedChannels,
             onPartial = { partial ->
               if (generation == searchGeneration) {
                 mergeIntoAllResults(partial, sexVideoSeenIds)
@@ -1071,6 +1207,7 @@ class AdultSearchViewModel(
             genres = state.selectedGenres,
             countries = state.selectedCountries,
             sources = state.selectedSources,
+            channels = state.selectedChannels,
             // Staged: primary source first, then every landed
             // source re-merges in. isLoading stays true (the
             // badge shows above the growing list) until the
@@ -1150,6 +1287,7 @@ class AdultSearchViewModel(
             query = state.query,
             selected = selectedAnimationOptions(state),
             page = 1,
+            channels = state.selectedChannels,
             onPartial = { partial ->
               if (
                 generation == searchGeneration &&
@@ -1217,7 +1355,15 @@ class AdultSearchViewModel(
     }
     when (
       val result =
-        animeRepository.searchAdultCatalog(query = state.query, genres = state.selectedGenres)
+        animeRepository.searchAdultCatalog(
+          query = state.query,
+          genres = state.selectedGenres,
+          brands =
+            state.selectedChannels
+              .filter { it.key.startsWith("BRAND:") }
+              .map { it.label }
+              .toSet(),
+        )
     ) {
       is NetworkResult.Success -> {
         if (generation != searchGeneration) return
@@ -1229,6 +1375,7 @@ class AdultSearchViewModel(
             results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
             hasMoreResults = allResults.size > ADULT_SEARCH_PAGE_SIZE,
             genreCounts = result.data.genreCounts,
+            brandCounts = result.data.brandCounts,
             isUnreachable = false,
           )
         }
@@ -1241,7 +1388,11 @@ class AdultSearchViewModel(
         // data. Best-effort: a fallback failure simply keeps the
         // Hanime rows. The generation guard stops a stale job from
         // appending rows to a newer search.
-        if (state.query.isNotBlank() && state.selectedGenres.isEmpty()) {
+        // A brand (channel) filter stays Hanime-only too: the
+        // fallback rows carry no brand data.
+        if (state.query.isNotBlank() && state.selectedGenres.isEmpty() &&
+          state.selectedChannels.isEmpty()
+        ) {
           val hanimeSnapshot = allResults
           fallbackJob =
             viewModelScope.launch {
