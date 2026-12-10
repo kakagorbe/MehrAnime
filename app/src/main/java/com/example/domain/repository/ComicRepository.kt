@@ -25,7 +25,11 @@ import kotlinx.coroutines.flow.Flow
 interface ComicRepository {
 
   /** The single «کمیک هنتای» home row: newest first, all sources. */
-  suspend fun getHomeRow(limit: Int = 30): NetworkResult<List<ComicSummary>>
+  suspend fun getHomeRow(
+    limit: Int = 30,
+    // fix212: manual refresh bypasses the merged page cache.
+    forceRefresh: Boolean = false,
+  ): NetworkResult<List<ComicSummary>>
 
   /**
    * One page of merged results for [filters]. [page] is 1-based and
@@ -34,7 +38,11 @@ interface ComicRepository {
    * keeps paging. An error is returned only when every source the
    * filters allow failed on page 1.
    */
-  suspend fun search(filters: ComicFilters, page: Int): NetworkResult<ComicListPage>
+  suspend fun search(
+    filters: ComicFilters,
+    page: Int,
+    forceRefresh: Boolean = false,
+  ): NetworkResult<ComicListPage>
 
   /** The live genre/tag vocabulary of all sources, merged. */
   suspend fun getGenreOptions(): NetworkResult<List<ComicGenreOption>>
