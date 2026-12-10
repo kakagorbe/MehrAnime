@@ -269,9 +269,12 @@ abstract class NhentaiCloneClient(
     val genreSlug = genreSlugOf(filters)?.takeIf { it.isNotBlank() }
     val western =
       filters.type == ComicType.COMIC || filters.country == ComicCountry.WESTERN
+    val genreSegment =
+      filters.genres.firstOrNull()
+        ?.let { ComicVocabulary.namespaceOf(it.group) } ?: "tag"
     return when {
       genreSlug != null ->
-        paged("$base/tag/${comicEncode(genreSlug)}/", page)
+        paged("$base/$genreSegment/${comicEncode(genreSlug)}/", page)
       filters.sort == ComicSort.POPULAR -> popularUrl(filters, page)
       filters.query.isNotBlank() ->
         "$base/search/?$searchParam=${comicEncode(filters.query.trim())}" +
