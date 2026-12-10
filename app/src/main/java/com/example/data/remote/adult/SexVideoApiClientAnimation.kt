@@ -1,5 +1,6 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import kotlinx.coroutines.CancellationException
