@@ -137,6 +137,16 @@ fun AdultSearchScreen(
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val isUnlocked by viewModel.isUnlocked.collectAsStateWithLifecycle()
   var passwordError by remember { mutableStateOf<AdultsPasswordError?>(null) }
+  // fix209 workA: subscription expired mid-session — the
+  // ViewModel locked and cleared results; reopen the dialog
+  // with the honest subscription error.
+  val subscriptionExpired by
+    viewModel.subscriptionExpired.collectAsStateWithLifecycle()
+  LaunchedEffect(subscriptionExpired) {
+    if (subscriptionExpired) {
+      passwordError = AdultsPasswordError.SUBSCRIPTION_INVALID
+    }
+  }
   // 1.0.53: the unlock is suspend (the subscription check is a
   // network call) — the dialog's confirm launches it here.
   val scope = rememberCoroutineScope()
@@ -430,6 +440,7 @@ fun AdultSearchScreen(
           // The label is the channel name alone — the site name
           // stays inside the filter sheet (standing rule).
           uiState.selectedChannels
+            .distinctBy { it.key }
             .sortedBy { it.label.lowercase() }
             .map { channel ->
               ActiveFilterChip(
@@ -506,7 +517,8 @@ fun AdultSearchScreen(
           }
         }
 
-        uiState.isUnreachable && uiState.results.isEmpty() -> {
+        uiState.errorKind != AdultSearchErrorKind.NONE &&
+          uiState.results.isEmpty() -> {
           Column(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -522,14 +534,64 @@ fun AdultSearchScreen(
                 ),
             ) {
               Text(
-                text = stringResource(R.string.adults_vpn_message),
+                // fix209 workA: honest wording per failure —
+                // all sources dead / channel banned-or-removed
+                // is not "turn on the VPN" and not "no results".
+                text = stringResource(
+                  when (uiState.errorKind) {
+                    AdultSearchErrorKind.ALL_SOURCES_FAILED ->
+                      R.string.adult_search_all_sources_failed_title
+                    AdultSearchErrorKind.CHANNEL_UNAVAILABLE ->
+                      R.string.adult_search_channel_unavailable_title
+                    else -> R.string.adults_vpn_message
+                  },
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
               )
             }
+            if (uiState.errorKind ==
+              AdultSearchErrorKind.ALL_SOURCES_FAILED
+            ) {
+              Text(
+                text = stringResource(
+                  R.string
+                    .adult_search_all_sources_failed_subtitle,
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color =
+                  MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+              )
+            }
+            if (uiState.errorKind ==
+              AdultSearchErrorKind.CHANNEL_UNAVAILABLE
+            ) {
+              Text(
+                text = stringResource(
+                  R.string
+                    .adult_search_channel_unavailable_subtitle,
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color =
+                  MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+              )
+            }
             Button(onClick = viewModel::retry) {
               Text(text = stringResource(R.string.action_retry))
+            }
+            if (uiState.errorKind ==
+              AdultSearchErrorKind.CHANNEL_UNAVAILABLE
+            ) {
+              Button(onClick = viewModel::clearAllFilters) {
+                Text(
+                  text = stringResource(
+                    R.string.search_filter_reset,
+                  ),
+                )
+              }
             }
           }
         }
@@ -539,9 +601,43 @@ fun AdultSearchScreen(
             uiState.selectedGenres.isNotEmpty() ||
               uiState.selectedCountries.isNotEmpty() ||
               uiState.selectedChannels.isNotEmpty()
+          // fix208: on the animation tab a picked channel may
+          // simply have no animated content (a real-video
+          // model) — say that, instead of the generic
+          // "nothing found" that reads like a broken search.
+          val animationChannelEmpty =
+            uiState.tab == AdultSearchTab.ANIMATION &&
+              uiState.selectedChannels.isNotEmpty()
+          // fix209 workA: a sex-video channel that loads but
+          // has nothing for these filters says so, instead of
+          // the generic "no results" (fix208 animation twin).
+          val sexChannelEmpty =
+            uiState.tab == AdultSearchTab.SEX_VIDEO &&
+              uiState.selectedChannels.isNotEmpty()
           MehrLottieEmptyState(
-            title = stringResource(R.string.search_empty_title),
-            subtitle = stringResource(R.string.search_empty_subtitle),
+            title =
+              stringResource(
+                when {
+                  animationChannelEmpty ->
+                    R.string
+                      .adult_search_animation_channel_empty_title
+                  sexChannelEmpty ->
+                    R.string.adult_search_channel_empty_title
+                  else -> R.string.search_empty_title
+                },
+              ),
+            subtitle =
+              stringResource(
+                when {
+                  animationChannelEmpty ->
+                    R.string
+                      .adult_search_animation_channel_empty_subtitle
+                  sexChannelEmpty ->
+                    R.string
+                      .adult_search_channel_empty_subtitle
+                  else -> R.string.search_empty_subtitle
+                },
+              ),
             ctaLabel =
               if (hasFilters) {
                 stringResource(R.string.search_filter_reset)
@@ -674,18 +770,21 @@ private fun ChannelFilterGroup(
           key = option.key,
           label = option.label + " · " + option.sourceLabel,
           count = option.count,
-          selected = option in uiState.draftChannels,
+          // fix208: selected by key, like the toggle.
+          selected =
+            uiState.draftChannels.any { it.key == option.key },
           onToggle = { viewModel.toggleDraftChannel(option) },
           searchText =
             option.label + " " + option.sourceLabel + " " +
-              option.slug.replace('-', ' '),
+              option.slug.replace('-', ' ').replace('.', ' '),
         )
       }
     }
   FilterTriggerGroup(
     title = stringResource(R.string.adult_search_filter_channel),
     icon = FilterTriggerIcon.SOURCE,
-    selectedCount = uiState.draftChannels.size,
+    selectedCount =
+      uiState.draftChannels.distinctBy { it.key }.size,
     stateKey = "adult_channel_${uiState.tab.name.lowercase()}",
     searchHint =
       stringResource(R.string.adult_search_filter_channel_hint),
@@ -698,6 +797,21 @@ private fun ChannelFilterGroup(
         uiState.isChannelSuggestLoading,
     loadingText =
       stringResource(R.string.adult_search_channels_loading),
+    // fix209: select-all picks the shown results only and
+    // disables past the cap (a blank query shows the whole
+    // vocabulary — selecting that would hang the sheet);
+    // clear empties the channel draft alone, other groups
+    // keep their picks (sheet reset still clears all).
+    selectAllLabel =
+      stringResource(R.string.adult_search_channel_select_all),
+    clearAllLabel =
+      stringResource(R.string.adult_search_channel_clear),
+    onSelectAll = viewModel::selectAllDraftChannels,
+    onClearAll = viewModel::clearDraftChannels,
+    selectAllEnabled =
+      uiState.channelSuggestions.size in
+        1..MAX_SELECT_ALL_CHANNELS,
+    clearAllEnabled = uiState.draftChannels.isNotEmpty(),
     items = items,
   )
 }
