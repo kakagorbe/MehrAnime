@@ -1,0 +1,602 @@
+package com.example.data.remote.common
+
+import android.content.Context
+import android.util.Base64
+import com.example.data.remote.streaming.StreamingSource
+import java.io.IOException
+import java.net.URI
+import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+
+/**
+ * Adult traffic through Amin's Cloudflare Workers (replaces the old
+ * old in-app routing entirely
+ * in the app).
+ *
+ * Contract with each Worker: an adult request for target T is sent to
+ * `https://<worker>/?u=<URL-encoded T>`. The Worker follows/returns
+ * redirects with a rewritten Location (so OkHttp's redirect follow
+ * lands back on a Worker URL and is never double-wrapped), supports
+ * Range and video streaming, and answers `/?health=1` with 200.
+ *
+ * Worker addresses are NOT in the app. They live, obfuscated, in a
+ * public repo file ([LIST_URLS], file `nodes.txt`): one address per
+ * line, encoded as reverse(Base64(XOR(utf8(address), key))) with the
+ * fixed key below (obfuscation only, not secrecy). On every app entry
+ * the file is re-read, decoded, and one Worker is picked at random
+ * for the session; a broken Worker (network error / 5xx / timeout)
+ * falls over to the next one inside the same request and the winner
+ * becomes current. If the file cannot be read, the last cached list
+ * is used; if there is no list at all, adult requests fail honestly
+ * with an IOException — never a silent direct fallback while the
+ * Worker should be on.
+ *
+ * Behaviour kept from before: VPN detection ([VpnDetector]) —
+ * a non-Iranian IP means a VPN is on, so the Worker turns OFF and
+ * adult traffic goes direct through the VPN; a normal (Iranian) IP
+ * keeps the Worker on. Only adult hosts ([AdultHosts]) are routed;
+ * normal anime always stays direct.
+ *
+ * Exception (Amin's decision): XVideos, XNXX, Eporner and xHamster
+ * block Cloudflare egress IPs, so their hosts/CDNs
+ * ([AdultHosts.PROXY_HOST_SUFFIXES]) are NOT wrapped here — they go
+ * through the private-proxy backup ([AdultProxyBackup]) instead.
+ * Every host has exactly one route; the routes never interfere.
+ */
+
+/** Which hosts belong to the Adults section (static suffixes + dynamic). */
+object AdultHosts {
+  private val ADULT_HOST_SUFFIXES =
+    setOf(
+      // Hentai — pages, APIs, CDNs.
+      "hanime.tv",
+      "hanime-cdn.com",
+      "highwinds-cdn.com",
+      "freeanimehentai.net",
+      "watchhentai.net",
+      "hstorage.xyz",
+      "hentaimama.io",
+      "hstream.moe",
+      // 1.0.56: Oppai.stream — search API + myspacecat CDN (the
+      // WebM and .vtt live on s1.myspacecat.pictures; the suffix
+      // match covers every sN subdomain).
+      "oppai.stream",
+      "myspacecat.pictures",
+      // 1.0.57: Hentaigasm — site + mirrors (video file on hgasm2/
+      // hgasm3, preview thumbs on hgasm1).
+      "hentaigasm.com",
+      "hgasm1.com",
+      "hgasm2.com",
+      "hgasm3.com",
+      "ane-h.xyz",
+      "imoto-h.xyz",
+      "musume-h.xyz",
+      "rorikon-h.xyz",
+      "shoujo-h.org",
+      // 1.0.58: HentaiPlay — site + the hentaiplanet.info file
+      // host (the direct MP4s live there, not on the site).
+      "hentaiplay.net",
+      "hentaiplanet.info",
+      // 1.0.58: PornTrex — site + the pcdn.cdntrex.com CDN the
+      // session-resolved MP4s land on (a different domain than
+      // the site, so it needs its own suffix).
+      "porntrex.com",
+      "pcdn.cdntrex.com",
+      // 1.0.58: YouJizz — site + mobile file/picture/HLS CDNs
+      // (all end in .youjizz.com, covered by the one suffix).
+      "youjizz.com",
+      // 1.0.58: Tube8 — site + Aylo CDNs (ev-ph.t8cdn.com MP4s,
+      // pix-cdn77.t8cdn.com thumbs — both end in .t8cdn.com).
+      "tube8.com",
+      "t8cdn.com",
+      // 1.0.58: Thumbzilla — site + Aylo CDNs (ev-ph/ev-h-ph/fi1
+      // -ph.ypncdn.com — all end in .ypncdn.com).
+      "thumbzilla.com",
+      "ypncdn.com",
+      // 1.0.58: TNAFlix — site; its cdnl.tnaflix.com file host
+      // ends in .tnaflix.com, covered by the one suffix.
+      "tnaflix.com",
+      // Sex-video — pages and APIs.
+      "pornhub.com",
+      "redtube.com",
+      "eporner.com",
+      "xvideos.com",
+      "xnxx.com",
+      "xhamster.com",
+      "hqporner.com",
+      "freepornvideos.xxx",
+      // Sex-video — thumbs and direct MP4/HLS CDNs.
+      "phncdn.com",
+      "rdtcdn.com",
+      "bigcdn.cc",
+      "xhcdn.com",
+      "xvideos-cdn.com",
+      "xnxx-cdn.com",
+      "fpvcdn.com",
+      // Comics (1.0.71) — nhentai API + image hosts (t./i. are
+      // subdomains, covered by the suffix), manhwa18 site + image
+      // CDN (min. covered) and its chapter-image host.
+      "nhentai.net",
+      "manhwa18.net",
+      "pornwa.us",
+      // Comics (1.0.72) — e-hentai site, cover host and the
+      // signed page-image hosts (random *.hath.network
+      // subdomains, covered by the suffix); 3hentai site + image
+      // CDN (s1. covered); hentaifox site + image CDN (i/i2/i3
+      // covered — its CDN refuses direct datacenter IPs, so this
+      // route matters); mangadistrict site + cover/chapter CDN
+      // (cdn. covered).
+      "e-hentai.org",
+      "ehgt.org",
+      "hath.network",
+      "3hentai.net",
+      "hentaifox.com",
+      "hentaifoxcd.com",
+      "mangadistrict.com",
+      // Comics (1.0.73) — doujins site + signed-image host
+      // (static. covered); the four nhentai-catalogue mirrors and
+      // their image CDNs (supercdn.site serves imhentai.to and
+      // nhentai.to covers/pages; i5.nhentaimg.com serves
+      // nhentai.xxx; m11.hentaiera.com is covered by its suffix).
+      "doujins.com",
+      "imhentai.to",
+      "supercdn.site",
+      "nhentai.to",
+      "nhentai.xxx",
+      "nhentaimg.com",
+      "hentaiera.com",
+      // Comics (1.0.74) — multporn site/images, hentairead site
+      // + readimg page CDN, and the 3hentai.to mirror + its
+      // image host.
+      "multporn.net",
+      "hentairead.moe",
+      "readimg.site",
+      "3hentai.to",
+      "3-hentai.xyz",
+      // Comics (1.0.76) — hdporncomics site + its l./im./e./
+      // image. page-image hosts, covered by the one suffix.
+      "hdporncomics.com",
+      // Animation (1.0.83) — dedicated sources, their CDNs, and
+      // redirect/media hosts proven live.
+      "rule34video.com",
+      "boomio-cdn.com",
+      "porn3dx.com",
+      "rulevid.com",
+      "ahcdn.com",
+      "userfiles.net",
+      "gdvid.info",
+      "hentaidoge.org",
+      // Animation (1.0.84) — rule34.tube site, posters and
+      // get_file on the bare domain, final media on
+      // cdn.rule34.tube (subdomain, covered by the suffix).
+      // Eporner animation needs no new suffix: "eporner.com"
+      // above already covers www, static-eu-cdn (posters),
+      // vid-*-cdn (MP4s), dash-*-cdn (HLS) and imggen.
+      "rule34.tube",
+    )
+
+  /**
+   * The ONLY hosts on the private-proxy backup route: the four
+   * sources that block Cloudflare egress IPs (XVideos, XNXX,
+   * Eporner, xHamster) and their page/poster/media CDNs. Eporner's
+   * subdomains (www, static-eu-cdn posters, vid-*-cdn MP4s,
+   * dash-*-cdn HLS, imggen) are covered by "eporner.com".
+   * Everything else adult is on the Worker route.
+   */
+  val PROXY_HOST_SUFFIXES =
+    setOf(
+      "eporner.com",
+      "xvideos.com",
+      "xnxx.com",
+      "xhamster.com",
+      "xhcdn.com",
+      "xvideos-cdn.com",
+      "xnxx-cdn.com",
+    )
+
+  /** Sources whose dynamic stream hosts belong on the proxy route. */
+  private val PROXY_SOURCES =
+    setOf(
+      StreamingSource.EPORNER,
+      StreamingSource.XVIDEOS,
+      StreamingSource.XNXX,
+      StreamingSource.XHAMSTER,
+    )
+
+  private val dynamicWorkerHosts =
+    Collections.synchronizedSet(mutableSetOf<String>())
+  private val dynamicProxyHosts =
+    Collections.synchronizedSet(mutableSetOf<String>())
+
+  /**
+   * Registers the host of one adult stream/download URL on exactly
+   * one route (no-op when unparseable): proxy route when the host
+   * matches [PROXY_HOST_SUFFIXES] or the stream came from one of
+   * the four proxy sources (unknown/rotated CDN of theirs — its
+   * links can be IP-bound to the proxy leg), worker route
+   * otherwise. A proxy registration wins over an earlier worker
+   * registration of the same host, never the reverse.
+   */
+  fun rememberStreamHost(url: String?, source: StreamingSource? = null) {
+    val host =
+      runCatching { URI(url.orEmpty()).host?.lowercase().orEmpty() }.getOrDefault("")
+    if (host.isBlank() || "." !in host) return
+    if (matchesSuffix(host, PROXY_HOST_SUFFIXES) || source in PROXY_SOURCES) {
+      dynamicProxyHosts.add(host)
+      dynamicWorkerHosts.remove(host)
+    } else if (host !in dynamicProxyHosts) {
+      dynamicWorkerHosts.add(host)
+    }
+  }
+
+  private fun matchesSuffix(host: String, suffixes: Set<String>): Boolean =
+    suffixes.any { suffix -> host == suffix || host.endsWith(".$suffix") }
+
+  /** True when [host] is on the private-proxy backup route. */
+  fun isProxyHost(host: String?): Boolean {
+    val h = host?.lowercase().orEmpty()
+    if (h.isBlank()) return false
+    if (h in dynamicProxyHosts) return true
+    return matchesSuffix(h, PROXY_HOST_SUFFIXES)
+  }
+
+  /** True when [host] is an adult host on the Worker route. */
+  fun isWorkerHost(host: String?): Boolean {
+    val h = host?.lowercase().orEmpty()
+    if (h.isBlank() || isProxyHost(h)) return false
+    if (h in dynamicWorkerHosts) return true
+    return matchesSuffix(h, ADULT_HOST_SUFFIXES)
+  }
+
+  fun isAdultHost(host: String?): Boolean = isProxyHost(host) || isWorkerHost(host)
+}
+
+val ADULT_STREAMING_SOURCES =
+  setOf(
+    StreamingSource.HANIME,
+    StreamingSource.WATCHHENTAI,
+    StreamingSource.HENTAIMAMA,
+    StreamingSource.HSTREAM,
+    StreamingSource.OPPAISTREAM, // 1.0.56: 5th hentai source
+    StreamingSource.HENTAIGASM, // 1.0.57: 6th hentai source
+    StreamingSource.HENTAIPLAY, // 1.0.58: 7th hentai source
+    StreamingSource.PORNHUB,
+    StreamingSource.REDTUBE,
+    StreamingSource.EPORNER,
+    StreamingSource.XVIDEOS,
+    StreamingSource.XNXX,
+    StreamingSource.XHAMSTER,
+    StreamingSource.HQPORNER,
+    StreamingSource.FREEPORNVIDEOS, // 1.0.40: 8th sex-video source
+    StreamingSource.PORNTREX, // 1.0.58: 9th sex-video source
+    StreamingSource.YOUJIZZ, // 1.0.58: 10th sex-video source
+    StreamingSource.TUBE8, // 1.0.58: 11th sex-video source
+    StreamingSource.THUMBZILLA, // 1.0.58: 12th sex-video source
+    StreamingSource.TNAFLIX, // 1.0.58: 13th sex-video source
+    StreamingSource.RULE34VIDEO, // 1.0.83: animation
+    StreamingSource.PORN3DX, // 1.0.83: animation
+    StreamingSource.RULEVID, // 1.0.83: animation
+    StreamingSource.RULE34TUBE, // 1.0.84: animation
+  )
+
+val StreamingSource.isAdultSource: Boolean
+  get() = this in ADULT_STREAMING_SOURCES
+
+/** Tag carrying the original (unwrapped) adult URL for diagnostics. */
+data class AdultOriginalRequest(val url: String)
+
+/** Coarse worker status for Settings (never shows which worker). */
+data class AdultWorkerStatus(val hasWorker: Boolean = false, val workerCount: Int = 0)
+
+object AdultWorkerManager {
+
+  // Obfuscation key for nodes.txt lines (see file header). Not a secret.
+  private const val XOR_KEY = "mW9xK2pQ7z"
+  private const val PREFS = "adult_worker"
+  private const val KEY_CACHE = "nodes_cache"
+
+  /** The address file, primary + CDN mirror of the same repo file. */
+  private val LIST_URLS =
+    listOf(
+      "https://raw.githubusercontent.com/kakagorbe/Mehrwork-/main/nodes.txt",
+      "https://cdn.jsdelivr.net/gh/kakagorbe/Mehrwork-@main/nodes.txt",
+    )
+
+  private val lock = Any()
+  @Volatile private var appContext: Context? = null
+  @Volatile private var workers: List<String> = emptyList()
+  @Volatile private var current: String? = null
+  @Volatile private var servedAdultRequest = false
+
+  /** True while a VPN is on (non-Iranian IP): worker off, direct. */
+  @Volatile var bypassActive: Boolean = false
+    private set
+
+  private val _bypassActiveFlow = MutableStateFlow(false)
+  val bypassActiveFlow: StateFlow<Boolean> = _bypassActiveFlow.asStateFlow()
+
+  private val _statusFlow = MutableStateFlow(AdultWorkerStatus())
+  val statusFlow: StateFlow<AdultWorkerStatus> = _statusFlow.asStateFlow()
+
+  fun updateBypass(active: Boolean) {
+    synchronized(lock) {
+      if (bypassActive == active) return
+      bypassActive = active
+      _bypassActiveFlow.value = active
+    }
+  }
+
+  /** Whether adult traffic should go through a Worker right now. */
+  fun workerActive(): Boolean = !bypassActive
+
+  fun currentWorker(): String? = current
+
+  private val directClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(6, TimeUnit.SECONDS)
+      .readTimeout(6, TimeUnit.SECONDS)
+      .callTimeout(8, TimeUnit.SECONDS)
+      .build()
+  }
+
+  /**
+   * App entry: load the cached list instantly (random pick), then
+   * re-read the repo file in the background and re-pick at random —
+   * unless an adult request was already served, in which case the
+   * current worker stays (media links can be IP-bound to it).
+   */
+  fun init(context: Context) {
+    appContext = context.applicationContext
+    synchronized(lock) {
+      if (workers.isEmpty()) {
+        val cached = loadCachedLocked()
+        if (cached.isNotEmpty()) applyListLocked(cached, repick = true)
+      }
+    }
+    CoroutineScope(Dispatchers.IO).launch { refreshListBlocking() }
+  }
+
+  /** Re-reads the repo file now; true when a fresh list was applied. */
+  suspend fun refreshList(): Boolean = withContext(Dispatchers.IO) { refreshListBlocking() }
+
+  private fun refreshListBlocking(): Boolean {
+    for (url in LIST_URLS) {
+      val text = fetchText(url) ?: continue
+      val decoded = decodeList(text)
+      if (decoded.isEmpty()) continue
+      synchronized(lock) {
+        saveCacheLocked(text)
+        applyListLocked(decoded, repick = !servedAdultRequest)
+      }
+      DiagLogger.log("WORKER", "list refreshed count=${decoded.size}")
+      return true
+    }
+    DiagLogger.log("WORKER", "list refresh failed, cached count=${workers.size}")
+    return false
+  }
+
+  private fun fetchText(url: String): String? =
+    try {
+      val request = Request.Builder().url(url).header("User-Agent", "MehrAnime").build()
+      directClient.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) null else response.body?.string()
+      }
+    } catch (_: Exception) {
+      null
+    }
+
+  private fun loadCachedLocked(): List<String> {
+    val ctx = appContext ?: return emptyList()
+    val text =
+      runCatching {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_CACHE, null)
+      }.getOrNull() ?: return emptyList()
+    return decodeList(text)
+  }
+
+  private fun saveCacheLocked(text: String) {
+    val ctx = appContext ?: return
+    runCatching {
+      ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        .edit().putString(KEY_CACHE, text).apply()
+    }
+  }
+
+  private fun applyListLocked(list: List<String>, repick: Boolean) {
+    workers = list
+    current =
+      when {
+        list.isEmpty() -> null
+        repick || current !in list -> list.random()
+        else -> current
+      }
+    _statusFlow.value = AdultWorkerStatus(current != null, list.size)
+  }
+
+  /** Decodes nodes.txt: one reverse(Base64(XOR(address))) per line. */
+  fun decodeList(text: String): List<String> =
+    text.lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() && !it.startsWith("#") }
+      .mapNotNull { decodeLine(it) }
+      .distinct()
+      .toList()
+
+  private fun decodeLine(line: String): String? =
+    try {
+      val bytes = Base64.decode(line.reversed(), Base64.DEFAULT)
+      val key = XOR_KEY.toByteArray(Charsets.UTF_8)
+      val plain = ByteArray(bytes.size) { i ->
+        (bytes[i].toInt() xor key[i % key.size].toInt()).toByte()
+      }
+      val address = String(plain, Charsets.UTF_8).trim().trimEnd('/')
+      val parsed = address.toHttpUrlOrNull()
+      if (parsed != null && parsed.scheme == "https" && "." in parsed.host) address else null
+    } catch (_: Exception) {
+      null
+    }
+
+  /** Wraps [target] for [worker]: `https://<worker>/?u=<encoded target>`. */
+  fun wrapUrl(worker: String, target: String): String =
+    worker.trimEnd('/') + "/?u=" + URLEncoder.encode(target, "UTF-8")
+
+  /** True when [url] is already a Worker URL (redirect follow). */
+  fun isWorkerUrl(url: okhttp3.HttpUrl): Boolean {
+    if (url.queryParameter("u").isNullOrBlank()) return false
+    return workers.any { it.toHttpUrlOrNull()?.host == url.host }
+  }
+
+  /** The original target inside a Worker URL, or null when not wrapped. */
+  fun unwrapUrl(url: okhttp3.HttpUrl): String? {
+    if (!isWorkerUrl(url)) return null
+    val target = url.queryParameter("u")?.takeIf { it.isNotBlank() } ?: return null
+    return target.takeIf { it.toHttpUrlOrNull() != null }
+  }
+
+  /**
+   * Ordered workers for one request: current first, then the rest.
+   * When no list is loaded yet (first entry, no cache), reads the
+   * repo file synchronously on this (OkHttp) thread, bounded by the
+   * direct client's timeouts. Empty = no worker available.
+   */
+  fun orderedWorkersBlocking(): List<String> {
+    if (workers.isEmpty()) refreshListBlocking()
+    synchronized(lock) {
+      val cur = current
+      if (cur == null || workers.isEmpty()) return emptyList()
+      return listOf(cur) + workers.filter { it != cur }
+    }
+  }
+
+  /** The worker that just answered becomes current for the session. */
+  fun promote(worker: String) {
+    synchronized(lock) {
+      servedAdultRequest = true
+      if (worker in workers) current = worker
+      _statusFlow.value = AdultWorkerStatus(current != null, workers.size)
+    }
+  }
+
+  /**
+   * Settings "switch worker": refresh the list, then pick a different
+   * worker at random, health-checking candidates (`/?health=1`)
+   * until one answers. False when no other healthy worker exists
+   * (the current one is kept). Never reveals which worker it is.
+   */
+  suspend fun switchWorker(): Boolean =
+    withContext(Dispatchers.IO) {
+      refreshListBlocking()
+      val candidates =
+        synchronized(lock) { workers.filter { it != current }.shuffled() }
+      for (candidate in candidates) {
+        if (healthOk(candidate)) {
+          synchronized(lock) {
+            current = candidate
+            _statusFlow.value = AdultWorkerStatus(true, workers.size)
+          }
+          DiagLogger.log("WORKER", "switched by user")
+          return@withContext true
+        }
+      }
+      false
+    }
+
+  private fun healthOk(worker: String): Boolean =
+    try {
+      val request =
+        Request.Builder().url(worker.trimEnd('/') + "/?health=1")
+          .header("User-Agent", "MehrAnime").build()
+      directClient.newCall(request).execute().use { it.isSuccessful }
+    } catch (_: Exception) {
+      false
+    }
+}
+
+/**
+ * Application interceptor on the shared + image clients: worker-host
+ * requests are rewritten to the current Worker, with in-request
+ * fallback to the next Worker on network error / 5xx / timeout.
+ * Proxy hosts (the four Cloudflare-blocked sources) pass through
+ * unwrapped — [AdultProxyBackupSelector] routes them through the
+ * private proxy. Everything else (normal anime, subscription
+ * check, list file, VPN trace) passes through direct and
+ * untouched. While the VPN bypass is on, adult requests also pass
+ * direct.
+ *
+ * The final response's request URL is unwrapped back to the original
+ * target, so callers that read `response.request.url` (redirect-
+ * resolved media links) keep seeing the real URL, not the Worker.
+ */
+class AdultWorkerInterceptor : Interceptor {
+  override fun intercept(chain: Interceptor.Chain): Response {
+    val request = chain.request()
+    if (AdultWorkerManager.isWorkerUrl(request.url)) {
+      return unwrapResponse(chain.proceed(request))
+    }
+    if (!AdultHosts.isWorkerHost(request.url.host)) return chain.proceed(request)
+    if (!AdultWorkerManager.workerActive()) return chain.proceed(request)
+
+    val workers = AdultWorkerManager.orderedWorkersBlocking()
+    if (workers.isEmpty()) {
+      throw IOException("Adult worker list unavailable")
+    }
+    val retryableBody =
+      request.body?.let { !it.isOneShot() && !it.isDuplex() } ?: true
+    var lastError: IOException? = null
+    for ((index, worker) in workers.withIndex()) {
+      val last = index == workers.lastIndex
+      val wrappedUrl =
+        AdultWorkerManager.wrapUrl(worker, request.url.toString())
+          .toHttpUrlOrNull() ?: continue
+      val wrapped =
+        request.newBuilder()
+          .url(wrappedUrl)
+          .tag(AdultOriginalRequest::class.java, AdultOriginalRequest(request.url.toString()))
+          .build()
+      try {
+        val response = chain.proceed(wrapped)
+        if (response.code in 500..599 && !last && retryableBody &&
+          !chain.call().isCanceled()
+        ) {
+          DiagLogger.log(
+            "WORKER",
+            "worker 5xx host=${request.url.host} code=${response.code}, next worker",
+          )
+          response.close()
+          continue
+        }
+        AdultWorkerManager.promote(worker)
+        return unwrapResponse(response)
+      } catch (e: IOException) {
+        lastError = e
+        if (last || !retryableBody || chain.call().isCanceled()) throw e
+        DiagLogger.log(
+          "WORKER",
+          "worker failed host=${request.url.host} err=${e::class.simpleName}, next worker",
+        )
+      }
+    }
+    throw lastError ?: IOException("Adult worker unavailable")
+  }
+
+  private fun unwrapResponse(response: Response): Response {
+    val target = AdultWorkerManager.unwrapUrl(response.request.url) ?: return response
+    val targetUrl = target.toHttpUrlOrNull() ?: return response
+    return response.newBuilder()
+      .request(response.request.newBuilder().url(targetUrl).build())
+      .build()
+  }
+}
