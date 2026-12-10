@@ -43,11 +43,11 @@ import org.json.JSONObject
  */
 object ReportSender {
 
-  // Same two addresses as the subscription check: custom domain first,
-  // workers.dev as the fallback. Neither is a secret.
+  // Dedicated report Worker first (Robin bot secrets live there);
+  // subscription domain kept as fallback. Neither address is a secret.
   private val ENDPOINTS = listOf(
+    "https://report-relay-1.netrelay-9m.workers.dev/api/report",
     "https://p.mehrplusanimehub.ccwu.cc/api/report",
-    "https://mehrplusplusanimebigage.mehraban-core.workers.dev/api/report",
   )
 
   private const val QUEUE_FILE = "report-queue.json"
