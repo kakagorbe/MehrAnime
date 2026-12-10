@@ -73,20 +73,4 @@ interface SettingsRepository {
   // 1.0.18: SAF tree URI of the custom download folder (null clears it).
   suspend fun updateCustomDownloadFolderUri(uriString: String?)
 
-  // 1.0.41: in-app proxy for the Adults section only (default ON).
-  suspend fun updateAdultProxyEnabled(enabled: Boolean)
-
-  // 1.0.41: adult proxy address (host:port); editable in Settings.
-  suspend fun updateAdultProxyAddress(address: String)
-
-  // 1.0.41: ZEUS backup proxies — country of the backup list.
-  suspend fun updateBackupProxyCountry(country: String)
-
-  // 1.0.41: pinned backup proxy URL ("" = Auto). The full URL may
-  // carry credentials — private preferences only, never displayed.
-  suspend fun updateBackupProxySelection(selection: String)
-
-  // 1.0.43: automatic VPN detection (default ON) — when the public
-  // IP is not Iranian, the in-app proxy turns off for adult traffic.
-  suspend fun updateAutoDetectVpn(enabled: Boolean)
 }
