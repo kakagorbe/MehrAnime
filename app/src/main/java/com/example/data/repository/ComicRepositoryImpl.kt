@@ -82,10 +82,14 @@ class ComicRepositoryImpl(
       (filters.language?.name ?: "") + "|" +
       filters.sort.name + "|" + page
 
+  // fix212: Pair.first is the entry's EXPIRY — a complete page
+  // (every source answered) keeps 5 min, an incomplete one
+  // (cut/failed source) only 60 s, so a slow source's newest
+  // chapter surfaces on the next load.
   private fun cachedPage(key: String): ComicListPage? =
     synchronized(pageCacheLock) {
       val entry = pageCache[key] ?: return@synchronized null
-      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+      if (System.currentTimeMillis() >= entry.first) {
         pageCache.remove(key)
         null
       } else {
@@ -93,10 +97,17 @@ class ComicRepositoryImpl(
       }
     }
 
-  private fun storePage(key: String, page: ComicListPage) {
+  private fun storePage(
+    key: String,
+    page: ComicListPage,
+    complete: Boolean = true,
+  ) {
     if (page.items.isEmpty()) return
     synchronized(pageCacheLock) {
-      pageCache[key] = System.currentTimeMillis() to page
+      pageCache[key] =
+        System.currentTimeMillis() +
+          (if (complete) PAGE_CACHE_TTL_MS
+          else INCOMPLETE_PAGE_TTL_MS) to page
       while (pageCache.size > MAX_CACHED_PAGES) {
         pageCache.remove(pageCache.keys.first())
       }
@@ -163,8 +174,13 @@ class ComicRepositoryImpl(
     }
   }
 
-  override suspend fun getHomeRow(limit: Int): NetworkResult<List<ComicSummary>> =
-    when (val result = search(ComicFilters(), page = 1)) {
+  override suspend fun getHomeRow(
+    limit: Int,
+    forceRefresh: Boolean,
+  ): NetworkResult<List<ComicSummary>> =
+    when (
+      val result = search(ComicFilters(), page = 1, forceRefresh)
+    ) {
       is NetworkResult.Success -> NetworkResult.Success(result.data.items.take(limit))
       is NetworkResult.Error -> result
     }
@@ -172,16 +188,18 @@ class ComicRepositoryImpl(
   override suspend fun search(
     filters: ComicFilters,
     page: Int,
+    forceRefresh: Boolean,
   ): NetworkResult<ComicListPage> =
-    searchInternal(filters, page, prefetchNext = true)
+    searchInternal(filters, page, prefetchNext = true, forceRefresh)
 
   private suspend fun searchInternal(
     filters: ComicFilters,
     page: Int,
     prefetchNext: Boolean,
+    forceRefresh: Boolean = false,
   ): NetworkResult<ComicListPage> {
     val cacheKey = pageCacheKey(filters, page)
-    cachedPage(cacheKey)?.let { cached ->
+    if (!forceRefresh) cachedPage(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetchNextPage(filters, page)
       }
@@ -258,7 +276,7 @@ class ComicRepositoryImpl(
         items = merged,
         hasMore = successes.any { it.data.hasMore },
       )
-    storePage(cacheKey, resultPage)
+    storePage(cacheKey, resultPage, successes.size == results.size)
     if (prefetchNext && resultPage.hasMore) {
       prefetchNextPage(filters, page)
     }
@@ -730,6 +748,7 @@ class ComicRepositoryImpl(
     const val MIN_ITEMS_SOFT_DEADLINE = 60
     const val DEADLINE_POLL_MS = 100L
     const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    const val INCOMPLETE_PAGE_TTL_MS = 60L * 1000L
     const val MAX_CACHED_PAGES = 24
     const val PREFETCH_DELAY_MS = 1_500L
     const val VOCABULARY_CACHE_FILE = "comic_vocabulary.json"
