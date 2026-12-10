@@ -630,6 +630,7 @@ class AdultResolver(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val client = animation
@@ -641,6 +642,7 @@ class AdultResolver(
             selected,
             page,
             channels = channels,
+            forceRefresh = forceRefresh,
             onPartial =
               if (onPartial == null) {
                 null
@@ -770,9 +772,15 @@ class AdultResolver(
     }
   }
 
-  suspend fun fetchFeeds(): NetworkResult<AdultFeeds> {
+  suspend fun fetchFeeds(
+    forceRefresh: Boolean = false,
+  ): NetworkResult<AdultFeeds> {
     return try {
-      when (val result = hanime.fetchCatalog()) {
+      when (
+        val result =
+          if (forceRefresh) hanime.fetchCatalogManual()
+          else hanime.fetchCatalog()
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = result.data
@@ -801,9 +809,15 @@ class AdultResolver(
    * locally; [fetchFeeds] keeps its take(20) for the capped home
    * rows.
    */
-  suspend fun fetchFullFeeds(): NetworkResult<AdultFeeds> {
+  suspend fun fetchFullFeeds(
+    forceRefresh: Boolean = false,
+  ): NetworkResult<AdultFeeds> {
     return try {
-      when (val result = hanime.fetchCatalog()) {
+      when (
+        val result =
+          if (forceRefresh) hanime.fetchCatalogManual()
+          else hanime.fetchCatalog()
+      ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = result.data
@@ -873,6 +887,7 @@ class AdultResolver(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
@@ -881,7 +896,7 @@ class AdultResolver(
         val result =
           resolver.search(
             query, genres, countries, sources, channels,
-            onPartial, onTitlesUpdated,
+            onPartial, onTitlesUpdated, forceRefresh,
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -911,6 +926,7 @@ class AdultResolver(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> {
     return try {
       val resolver = sexVideo
@@ -926,6 +942,7 @@ class AdultResolver(
             channels,
             onPartial,
             onTitlesUpdated,
+            forceRefresh,
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -950,11 +967,14 @@ class AdultResolver(
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFeedPage(trending, page, onPartial, onTitlesUpdated)
+      resolver.fetchFeedPage(
+        trending, page, onPartial, onTitlesUpdated, forceRefresh,
+      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -970,11 +990,12 @@ class AdultResolver(
   suspend fun fetchFullVideoFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchFullVideoFeedPage(page, onTitlesUpdated)
+      resolver.fetchFullVideoFeedPage(page, onTitlesUpdated, forceRefresh)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -990,11 +1011,12 @@ class AdultResolver(
   suspend fun fetchBrazzersFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      resolver.fetchBrazzersFeedPage(page, onTitlesUpdated)
+      resolver.fetchBrazzersFeedPage(page, onTitlesUpdated, forceRefresh)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -1235,7 +1257,10 @@ class AdultResolver(
    */
   private suspend fun catalogItems(): List<HanimeItem>? {
     return try {
-      hanime.cachedCatalog()?.let { return it }
+      // fix212: through fetchCatalog, never the raw memory copy
+      // — a stale catalog answers at once AND triggers the SWR
+      // background refresh, so opening details can no longer
+      // freeze the episode group at an hours-old catalog.
       when (val result = hanime.fetchCatalog()) {
         is NetworkResult.Success -> result.data
         is NetworkResult.Error -> null
@@ -1295,10 +1320,15 @@ class AdultResolver(
     // fix203: picked Oppai studios (hentai channel group);
     // their episode rows union with the Hanime brand rows.
     studios: Set<String> = emptySet(),
+    forceRefresh: Boolean = false,
   ): NetworkResult<AdultSearchOutcome> {
     return try {
       val items =
-        when (val result = hanime.fetchCatalog()) {
+        when (
+          val result =
+            if (forceRefresh) hanime.fetchCatalogManual()
+            else hanime.fetchCatalog()
+        ) {
           is NetworkResult.Error -> return NetworkResult.Error(result.failure)
           is NetworkResult.Success -> result.data
         }
@@ -2885,8 +2915,8 @@ class AdultResolver(
 
   private suspend fun findItem(rawId: Int): HanimeItem? {
     return try {
-      val cached = hanime.cachedCatalog()?.firstOrNull { it.id == rawId }
-      if (cached != null) return cached
+      // fix212: same SWR trigger as catalogItems — details must
+      // not read an arbitrarily old memory catalog in silence.
       when (val result = hanime.fetchCatalog()) {
         is NetworkResult.Success -> result.data.firstOrNull { it.id == rawId }
         is NetworkResult.Error -> null
