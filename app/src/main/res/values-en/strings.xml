@@ -258,8 +258,8 @@
     <string name="settings_about_version">Version %1$s</string>
     <string name="settings_about_desc">Mehr Anime is a cinematic anime and animation player with full Persian language support, Persian subtitles and offline downloads.</string>
     <string name="settings_about_maker">Maker</string>
-    <string name="settings_crash_log_title">Share crash report</string>
-    <string name="settings_crash_log_subtitle">Send the latest crash report file for review</string>
+    <string name="settings_crash_log_title">Send crash report</string>
+    <string name="settings_crash_log_subtitle">The latest crash report is sent to the maker automatically</string>
 
     <!-- Adult traffic via worker: status + IP + VPN + switch only. -->
     <string name="settings_section_adult_traffic">Adult traffic</string>
@@ -281,16 +281,17 @@
 
     <string name="settings_crash_log_empty">No crash report recorded yet</string>
     <string name="settings_crash_log_enabled_title">Record crash reports</string>
-    <string name="settings_crash_log_enabled_subtitle">Turn on only for troubleshooting — after a crash, the report is created in Downloads</string>
+    <string name="settings_crash_log_enabled_subtitle">Turn on only for troubleshooting — after a crash, the report is sent to the maker automatically</string>
     <!-- 1.0.46: diagnostics log (worker / images / feeds) -->
     <string name="settings_diag_log_enabled_title">Record diagnostics log</string>
     <string name="settings_diag_log_enabled_subtitle">Turn on only for troubleshooting — adult traffic, photos and lists are recorded</string>
     <string name="settings_diag_log_save_title">Save diagnostics log</string>
     <string name="settings_diag_log_save_subtitle">Save the recorded log to Downloads</string>
-    <string name="settings_diag_log_title">Share diagnostics log</string>
-    <string name="settings_diag_log_subtitle">Send the latest diagnostics log file for review</string>
+    <string name="settings_diag_log_title">Send diagnostics log</string>
+    <string name="settings_diag_log_subtitle">The diagnostics log is sent to the maker automatically</string>
     <string name="settings_diag_log_saved">Diagnostics log saved: %1$s</string>
     <string name="settings_diag_log_empty">No diagnostics log recorded yet</string>
+    <string name="settings_report_send_queued">Report queued; it will be sent to the maker automatically</string>
 
     <!-- Phase 9 Library Screen -->
     <string name="library_title">My Library</string>
@@ -538,7 +539,7 @@
     <string name="player_seek_forward_feedback">10 seconds forward</string>
     <string name="player_seek_backward_feedback">10 seconds back</string>
     <string name="player_report_broken_link">Report broken link</string>
-    <string name="player_report_broken_link_done">Report saved.</string>
+    <string name="player_report_broken_link_done">Report saved and will be sent to the maker.</string>
     <string name="player_report_broken_link_failed">Could not save the report; please try again.</string>
     <string name="cd_previous_episode">Previous episode</string>
     <string name="cd_next_episode">Next episode</string>
@@ -558,7 +559,7 @@
     <string name="details_continue_banner_subtitle">%1$s% watched · %2$s min left</string>
     <string name="details_continue_banner_subtitle_percent">%1$s% watched</string>
     <string name="details_report_broken_link">Report broken link</string>
-    <string name="details_report_broken_link_done">Report saved.</string>
+    <string name="details_report_broken_link_done">Report saved and will be sent to the maker. Thanks!</string>
     <string name="details_report_broken_link_failed">Could not save the report; please try again.</string>
     <string name="details_download_quality_title">Download quality</string>
     <string name="details_download_menu_method_title">Download method</string>
@@ -664,6 +665,10 @@
     <string name="adult_search_filter_country">Country</string>
     <string name="adult_search_filter_country_search_hint">Search countries…</string>
     <string name="adult_search_filter_source">Source</string>
+    <string name="adult_search_filter_channel">Channel</string>
+    <string name="adult_search_filter_channel_hint">Search channels…</string>
+    <string name="adult_search_no_channels">No channels found</string>
+    <string name="adult_search_channels_loading">Loading channels…</string>
     <string name="adult_search_no_countries">No country found</string>
     <string name="comics_title">Hentai Comics</string>
     <string name="comic_search_hint">Search comics…</string>
@@ -698,6 +703,14 @@
     <string name="comic_filter_language">Language</string>
     <string name="comic_filter_sort">Sort</string>
     <string name="comic_filter_genres_loading">Loading genres…</string>
+    <string name="comic_filter_popular_tags">Popular tags</string>
+    <string name="comic_filter_parody">Parody</string>
+    <string name="comic_filter_character">Character</string>
+    <string name="comic_filter_artist">Artist</string>
+    <string name="comic_filter_all_tags">All tags and categories</string>
+    <string name="comic_vocabulary_search_hint">Search tags, parodies, characters or artists</string>
+    <string name="comic_vocabulary_loading">Loading tags…</string>
+    <string name="comic_vocabulary_empty">No tags found</string>
     <string name="comic_chapters">Chapters</string>
     <string name="comic_chapters_count">%1$s chapters</string>
     <string name="comic_pages_count">%1$s pages</string>
