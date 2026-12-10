@@ -15,6 +15,7 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.model.ComicType
 import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
@@ -87,23 +88,28 @@ class ThreeHentaiComicClient(
     page: Int,
   ): NetworkResult<ComicListPage> {
     return try {
-      val genreSlugs =
-        filters.genres.mapNotNull {
-          it.threeHentaiSlug?.takeIf { slug -> slug.isNotBlank() }
+      val genreOptions =
+        filters.genres.filter {
+          !it.threeHentaiSlug.isNullOrBlank()
         }
       val url =
-        if (genreSlugs.isNotEmpty()) {
-          // 1.0.81: every genre as a tag:"..." search term (the
-          // slug words are the tag name; -female/-male slug
-          // suffixes are archive variants, not part of the tag).
+        if (genreOptions.isNotEmpty()) {
+          // 1.0.81: every option as a namespace:"..." search
+          // term (the slug words are the name; -female/-male
+          // slug suffixes are archive variants, not part of the
+          // tag). Parody/character/artist/group namespaces ride
+          // the same route and AND server-side (live-verified:
+          // parody + tag intersects, a nonsense parody empties).
           // Language rides the same route instead of filtering
           // one fetched page down (the old 25 -> 10 shrink).
           val terms = ArrayList<String>()
-          for (slug in genreSlugs) {
+          for (option in genreOptions) {
+            val slug = option.threeHentaiSlug.orEmpty()
             val tagName =
               slug.removeSuffix("-female").removeSuffix("-male")
                 .replace('-', ' ')
-            terms.add("tag:\"$tagName\"")
+            val namespace = ComicVocabulary.namespaceOf(option.group)
+            terms.add("$namespace:\"$tagName\"")
           }
           terms.add(
             if (filters.language == ComicLanguage.JAPANESE) {
@@ -163,6 +169,34 @@ class ThreeHentaiComicClient(
           )
         )
         if (options.size >= MAX_GENRE_OPTIONS) break
+      }
+      // The popular-characters index carries the character
+      // dimension in the same filter-elem shape; parody/artist
+      // indexes here are alphabetical, so those dimensions come
+      // from the merged vocabulary + autocomplete instead.
+      try {
+        val charactersHtml =
+          okHttpClient.fetchComicHtml("$BASE/characters-popular")
+        var added = 0
+        for (match in CHARACTER_OPTION_REGEX.findAll(charactersHtml)) {
+          val slug = match.groupValues[1].trim()
+          val label = comicDecodeEntities(match.groupValues[2]).trim()
+          if (slug.isBlank() || label.isBlank()) continue
+          options.add(
+            ComicGenreOption(
+              key = "3hentai:character:$slug",
+              label = label,
+              threeHentaiSlug = slug,
+              group = ComicTagGroup.CHARACTER,
+            )
+          )
+          added += 1
+          if (added >= MAX_GENRE_OPTIONS) break
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        // Tags alone still serve the filter sheet.
       }
       genreCache = Cached(options, System.currentTimeMillis())
       NetworkResult.Success(options)
@@ -441,6 +475,11 @@ class ThreeHentaiComicClient(
     private val TAG_OPTION_REGEX =
       Regex(
         "<a class=\"name\" href=\"https://3hentai\\.net/tags/([^\"]+)\" " +
+          "data-qty=\"[^\"]+\">\\s*([^<]+?)\\s*</a>"
+      )
+    private val CHARACTER_OPTION_REGEX =
+      Regex(
+        "<a class=\"name\" href=\"https://3hentai\\.net/characters/([^\"]+)\" " +
           "data-qty=\"[^\"]+\">\\s*([^<]+?)\\s*</a>"
       )
     private val H1_REGEX = Regex("<h1[^>]*>([^<]+)</h1>")
