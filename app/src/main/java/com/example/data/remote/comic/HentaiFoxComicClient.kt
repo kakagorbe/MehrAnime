@@ -136,12 +136,15 @@ class HentaiFoxComicClient(
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
     val popular = filters.sort == ComicSort.POPULAR
-    val genreSlug = filters.genres.firstOrNull()?.hentaiFoxSlug?.takeIf { it.isNotBlank() }
+    val genreOption = filters.genres.firstOrNull()
+    val genreSlug = genreOption?.hentaiFoxSlug?.takeIf { it.isNotBlank() }
+    val genreSegment =
+      genreOption?.let { ComicVocabulary.namespaceOf(it.group) } ?: "tag"
     val western =
       filters.type == ComicType.COMIC || filters.country == ComicCountry.WESTERN
     return when {
       genreSlug != null ->
-        paged("$BASE/tag/${comicEncode(genreSlug)}/", popular, page)
+        paged("$BASE/$genreSegment/${comicEncode(genreSlug)}/", popular, page)
       filters.query.isNotBlank() ->
         buildString {
           append("$BASE/search/?q=")
