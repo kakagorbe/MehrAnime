@@ -45,6 +45,17 @@ class HomeViewModel(
   private var feedsJob: Job? = null
   // 1.0.3: when the home feeds were last loaded (see refreshOnReturn).
   private var lastFeedsLoadedAtMs = 0L
+  // fix212: adult rows had no return trigger at all — once
+  // unlocked they stayed frozen for the whole session. Their
+  // last successful load is tracked separately (5-min guard,
+  // matching the page caches, so a guarded refresh inside the
+  // window costs no requests).
+  private var lastAdultsLoadedAtMs = 0L
+  private var adultsJob: Job? = null
+
+  private companion object {
+    const val ADULTS_STALE_REFRESH_MS = 5L * 60L * 1000L
+  }
   private var genreJob: Job? = null
   // 1.0.5: total episode counts by anime id, merged from the watchlist
   // (which stores them) and the feed items. Drives the "next up" row:
@@ -289,6 +300,21 @@ class HomeViewModel(
    * loaded less than 60s ago (1.0.3: a return used to re-fetch all six
    * feeds every time, even seconds after the last load).
    */
+  /**
+   * fix212: pull-to-refresh refreshes the adult rows too (they
+   * used to ignore it entirely), forced like the manual adult
+   * refresh button, but silent so the rows do not collapse
+   * into the checking spinner.
+   */
+  fun pullToRefresh() {
+    loadHomeFeeds(forceRefresh = true)
+    if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED &&
+      adultsJob?.isActive != true
+    ) {
+      loadAdultsFeeds(forceRefresh = true, silent = true)
+    }
+  }
+
   fun refreshOnReturn() {
     // 1.0.49 (Fix 1): a poster borrowed on the details page must
     // reach the already-loaded home lists — re-map their covers from
@@ -306,6 +332,16 @@ class HomeViewModel(
     // deliberately NOT done — it would re-download the Hanime catalog
     // (~4.5 MB) + all 8 sex-video feeds on every back-navigation.
     refreshDeadVideos()
+    // fix212: unlocked adult rows refresh on return too, once
+    // they are older than the page-cache TTL. Silent: the rows
+    // stay on screen while the fresh ones load behind them.
+    if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED &&
+      adultsJob?.isActive != true &&
+      System.currentTimeMillis() - lastAdultsLoadedAtMs >=
+        ADULTS_STALE_REFRESH_MS
+    ) {
+      loadAdultsFeeds(forceRefresh = false, silent = true)
+    }
     if (_uiState.value.isInitialLoading) return
     // 1.0.3: no refetch within 60s of the last load — the lists on screen
     // are fresh enough, and every return used to fire a network request.
@@ -522,21 +558,33 @@ class HomeViewModel(
     }
   }
 
-  private fun loadAdultsFeeds(forceRefresh: Boolean = false) {
+  private fun loadAdultsFeeds(
+    forceRefresh: Boolean = false,
+    silent: Boolean = false,
+  ) {
     // 1.0.22: show the section spinner while the catalog loads — after
     // a correct password the dialog is already closed, and without this
     // a slow catalog fetch looked like nothing was happening. CHECKING
     // also guards onAdultsRefreshClicked, so a second tap mid-load is
     // ignored instead of starting a duplicate fetch.
-    _uiState.update { it.copy(adultsStatus = AdultsStatus.CHECKING) }
-    viewModelScope.launch {
+    // fix212: a silent refresh keeps UNLOCKED (rows stay
+    // visible); only the first unlock / manual refresh shows
+    // the checking spinner.
+    if (!silent) {
+      _uiState.update { it.copy(adultsStatus = AdultsStatus.CHECKING) }
+    }
+    // fix212: never two adult loads at once (silent return
+    // refresh vs manual tap) — the newer one wins.
+    adultsJob?.cancel()
+    adultsJob = viewModelScope.launch {
       // 1.0.43: same re-check as the probe path (cheap no-op when the
       // cache is fresh) — covers the password-entry path, where the
       // probe ran just before but the bypass must still be current.
       VpnDetector.refreshIfStale()
       // 1.0.71: the comics row loads in parallel with the video
       // feeds — one side failing must not hide the other.
-      val comicsDeferred = async { comicRepository?.getHomeRow() }
+      val comicsDeferred =
+        async { comicRepository?.getHomeRow(forceRefresh = forceRefresh) }
       // 1.0.88: rows appear as each side lands instead of all
       // waiting for the slowest (the animation fan-out). A
       // pending side is empty + not failed, so its current row
@@ -642,6 +690,7 @@ class HomeViewModel(
       val comicsFailed = comicsResult is NetworkResult.Error
       when (result) {
         is NetworkResult.Success -> {
+          lastAdultsLoadedAtMs = System.currentTimeMillis()
           _uiState.update {
             it.copy(
               adultsTrending = result.data.trending.distinctBy { anime -> anime.id },
@@ -676,7 +725,21 @@ class HomeViewModel(
           }
         }
         is NetworkResult.Error -> {
-          if (comics.isNotEmpty()) {
+          if (silent && _uiState.value.adultsStatus ==
+            AdultsStatus.UNLOCKED
+          ) {
+            // fix212: a silent refresh failure keeps the shown
+            // rows; only a fresh comics row still lands.
+            if (comics.isNotEmpty()) {
+              lastAdultsLoadedAtMs = System.currentTimeMillis()
+              _uiState.update {
+                it.copy(
+                  adultsComics = comics,
+                  adultsComicsFailed = false,
+                )
+              }
+            }
+          } else if (comics.isNotEmpty()) {
             // The video side is unreachable but comics loaded —
             // unlock with the comics row and honest failure flags.
             _uiState.update {
