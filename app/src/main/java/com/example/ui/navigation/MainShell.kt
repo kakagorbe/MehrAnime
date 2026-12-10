@@ -360,6 +360,8 @@ fun MainShell(
           ),
         continueReadingDao = database.comicContinueReadingDao(),
         chapterProgressDao = database.comicChapterProgressDao(),
+        vocabularyCacheDir =
+          java.io.File(appContext.filesDir, "comic-vocabulary"),
       )
     }
 
