@@ -185,9 +185,16 @@ class AdultSearchViewModel(
     val animationNextPage: Int,
     val animationHasMore: Boolean,
     val animationSeenIds: Set<Int>,
+    // fix212: when these results were loaded. A snapshot used
+    // to be restored forever with no age check, so returning
+    // to a tab hours later showed the same list.
+    val savedAtMs: Long = 0L,
   )
 
   private val tabSnapshots = mutableMapOf<AdultSearchTab, AdultTabSnapshot>()
+  // fix212: load time of the current tab's results (carried
+  // into its snapshot on switch-away, restored on return).
+  private var currentTabLoadedAtMs: Long = 0L
 
   private fun criteriaFor(
     query: String,
@@ -235,6 +242,7 @@ class AdultSearchViewModel(
         animationNextPage = animationNextPage,
         animationHasMore = animationHasMore,
         animationSeenIds = animationSeenIds.toSet(),
+        savedAtMs = currentTabLoadedAtMs,
       )
   }
 
@@ -759,16 +767,32 @@ class AdultSearchViewModel(
     fallbackJob = null
     vocabularyJob?.cancel()
     vocabularyJob = null
+    if (restoredSnapshot != null) {
+      currentTabLoadedAtMs = restoredSnapshot.savedAtMs
+    }
     // Locked (password dialog still up): switch the tab visually,
     // but do not search — unlock() runs the search. A restored tab
     // keeps its loaded pages and does not refetch page 1.
     if (restoredSnapshot == null && _isUnlocked.value && tab != AdultSearchTab.COMIC) {
       refresh()
+    } else if (restoredSnapshot != null &&
+      _isUnlocked.value &&
+      tab != AdultSearchTab.COMIC &&
+      System.currentTimeMillis() - restoredSnapshot.savedAtMs >=
+        SNAPSHOT_STALE_MS
+    ) {
+      // fix212: stale snapshot — it stays on screen (loaded
+      // pages and scroll intact) while page 1 refreshes
+      // behind it; the page caches decide the real cost.
+      refresh(silent = true)
     }
   }
 
   /** (Re)load for the current query + filters + tab. */
-  fun refresh() {
+  fun refresh(
+    forceRefresh: Boolean = false,
+    silent: Boolean = false,
+  ) {
     // 1.0.71: comics search lives in ComicBrowseViewModel.
     if (_uiState.value.tab == AdultSearchTab.COMIC) return
     searchJob?.cancel()
@@ -778,13 +802,17 @@ class AdultSearchViewModel(
     fallbackJob = null
     searchJob =
       viewModelScope.launch {
-        runSearch()
+        runSearch(forceRefresh = forceRefresh, silent = silent)
       }
   }
 
-  /** Retry after an unreachable (VPN) failure. */
+  /**
+   * Retry after an unreachable (VPN) failure.
+   * fix212: forced — a retry inside the page-cache TTL used
+   * to repaint the same cached page.
+   */
   fun retry() {
-    refresh()
+    refresh(forceRefresh = true)
   }
 
   /**
@@ -1822,10 +1850,22 @@ class AdultSearchViewModel(
    * [AdultSearchUiState.genreCounts] — its genre list is the fixed
    * proven vocabulary, shown without counts.
    */
-  private suspend fun runSearch() {
+  private suspend fun runSearch(
+    forceRefresh: Boolean = false,
+    silent: Boolean = false,
+  ) {
     if (checkSubscriptionExpiry()) return
     if (!_isUnlocked.value) return
     val state = _uiState.value
+    // fix212: silent = stale-snapshot background refresh: the
+    // shown list/window stays until the fresh page lands, and
+    // a failure keeps it instead of the error state.
+    val window =
+      if (silent) {
+        maxOf(state.results.size, ADULT_SEARCH_PAGE_SIZE)
+      } else {
+        ADULT_SEARCH_PAGE_SIZE
+      }
     val generation = ++searchGeneration
     // 1.0.36: a new search drops any in-flight sex-video page fetch;
     // the paging state is re-seeded from the page-1 result below.
@@ -1835,12 +1875,14 @@ class AdultSearchViewModel(
     // rows belong to the old query.
     fallbackJob?.cancel()
     fallbackJob = null
-    _uiState.update {
-      it.copy(
-        isLoading = true,
-        isUnreachable = false,
-        errorKind = AdultSearchErrorKind.NONE,
-      )
+    if (!silent) {
+      _uiState.update {
+        it.copy(
+          isLoading = true,
+          isUnreachable = false,
+          errorKind = AdultSearchErrorKind.NONE,
+        )
+      }
     }
     if (state.tab == AdultSearchTab.SEX_VIDEO) {
       when (
@@ -1855,9 +1897,11 @@ class AdultSearchViewModel(
             // source re-merges in. isLoading stays true (the
             // badge shows above the growing list) until the
             // final merge replaces the snapshot.
+            forceRefresh = forceRefresh,
             onPartial = { partial ->
               if (
-                generation == searchGeneration &&
+                !silent &&
+                  generation == searchGeneration &&
                   _isUnlocked.value &&
                   partial.isNotEmpty()
               ) {
@@ -1880,6 +1924,7 @@ class AdultSearchViewModel(
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return
+          currentTabLoadedAtMs = System.currentTimeMillis()
           allResults =
             keepStrongerTitles(result.data.results, allResults)
           sexVideoNextPage = 2
@@ -1892,9 +1937,9 @@ class AdultSearchViewModel(
           // state — pull further pages until a full window (or
           // the cap) is reached.
           var autoPageFailed = false
-          if (allResults.size < ADULT_SEARCH_PAGE_SIZE && sexVideoHasMore) {
+          if (allResults.size < window && sexVideoHasMore) {
             autoPageFailed = !fetchSexVideoPagesUntil(
-              minCount = ADULT_SEARCH_PAGE_SIZE,
+              minCount = window,
               maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
               generation = generation,
             )
@@ -1904,8 +1949,8 @@ class AdultSearchViewModel(
             it.copy(
               isLoading = false,
               isCatalogLoading = false,
-              results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
-              hasMoreResults = allResults.size > ADULT_SEARCH_PAGE_SIZE || sexVideoHasMore,
+              results = allResults.take(window),
+              hasMoreResults = allResults.size > window || sexVideoHasMore,
               // fix209 workA: keep the honest error when the
               // auto-pages all failed and nothing ever landed.
               isUnreachable =
@@ -1921,6 +1966,7 @@ class AdultSearchViewModel(
         }
         is NetworkResult.Error -> {
           if (generation != searchGeneration) return
+          if (silent && allResults.isNotEmpty()) return
           sexVideoHasMore = false
           sexVideoLoadingMore = false
           // fix209 workA: drop stale rows from the previous
@@ -1948,9 +1994,11 @@ class AdultSearchViewModel(
             selected = selectedAnimationOptions(state),
             page = 1,
             channels = state.selectedChannels,
+            forceRefresh = forceRefresh,
             onPartial = { partial ->
               if (
-                generation == searchGeneration &&
+                !silent &&
+                  generation == searchGeneration &&
                   _isUnlocked.value &&
                   partial.isNotEmpty()
               ) {
@@ -1973,6 +2021,7 @@ class AdultSearchViewModel(
       ) {
         is NetworkResult.Success -> {
           if (generation != searchGeneration) return
+          currentTabLoadedAtMs = System.currentTimeMillis()
           allResults =
             keepStrongerTitles(result.data.results, allResults)
           animationNextPage = 2
@@ -1980,9 +2029,9 @@ class AdultSearchViewModel(
           animationLoadingMore = false
           animationSeenIds.clear()
           animationSeenIds.addAll(allResults.map { it.id })
-          if (allResults.size < ADULT_SEARCH_PAGE_SIZE && animationHasMore) {
+          if (allResults.size < window && animationHasMore) {
             fetchAnimationPagesUntil(
-              minCount = ADULT_SEARCH_PAGE_SIZE,
+              minCount = window,
               maxPages = SEX_VIDEO_AUTO_PAGE_CAP,
               generation = generation,
             )
@@ -1992,9 +2041,9 @@ class AdultSearchViewModel(
             it.copy(
               isLoading = false,
               isCatalogLoading = false,
-              results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
+              results = allResults.take(window),
               hasMoreResults =
-                allResults.size > ADULT_SEARCH_PAGE_SIZE || animationHasMore,
+                allResults.size > window || animationHasMore,
               isUnreachable = false,
               errorKind = AdultSearchErrorKind.NONE,
             )
@@ -2002,6 +2051,7 @@ class AdultSearchViewModel(
         }
         is NetworkResult.Error -> {
           if (generation != searchGeneration) return
+          if (silent && allResults.isNotEmpty()) return
           animationHasMore = false
           animationLoadingMore = false
           allResults = emptyList()
@@ -2024,6 +2074,7 @@ class AdultSearchViewModel(
         animeRepository.searchAdultCatalog(
           query = state.query,
           genres = state.selectedGenres,
+          forceRefresh = forceRefresh,
           brands =
             state.selectedChannels
               .filter { it.key.startsWith("BRAND:") }
@@ -2038,13 +2089,14 @@ class AdultSearchViewModel(
     ) {
       is NetworkResult.Success -> {
         if (generation != searchGeneration) return
+        currentTabLoadedAtMs = System.currentTimeMillis()
         allResults = result.data.results
         _uiState.update {
           it.copy(
             isLoading = false,
             isCatalogLoading = false,
-            results = allResults.take(ADULT_SEARCH_PAGE_SIZE),
-            hasMoreResults = allResults.size > ADULT_SEARCH_PAGE_SIZE,
+            results = allResults.take(window),
+            hasMoreResults = allResults.size > window,
             genreCounts = result.data.genreCounts,
             brandCounts = result.data.brandCounts,
             isUnreachable = false,
@@ -2094,6 +2146,7 @@ class AdultSearchViewModel(
       }
       is NetworkResult.Error -> {
         if (generation != searchGeneration) return
+        if (silent && allResults.isNotEmpty()) return
         allResults = emptyList()
         _uiState.update {
           it.copy(
@@ -2165,6 +2218,8 @@ class AdultSearchViewModel(
   private companion object {
     // Same 300 ms debounce as the main search.
     const val SEARCH_DEBOUNCE_MS = 300L
+    // fix212: tab snapshot staleness guard (page cache TTL).
+    const val SNAPSHOT_STALE_MS = 5L * 60L * 1000L
     // 1.0.26: search page size — the visible window grows by this
     // many titles per [loadMore] call.
     const val ADULT_SEARCH_PAGE_SIZE = 20
