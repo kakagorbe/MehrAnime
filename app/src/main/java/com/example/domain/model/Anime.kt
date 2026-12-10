@@ -147,6 +147,14 @@ data class Anime(
   /** Exact duration/views when a video source reports them. */
   val durationSeconds: Int? = null,
   val views: Long = 0L,
+  /** fix209 workB: sex-video uploader/channel name (enrich). */
+  val uploaderName: String? = null,
+  /** fix209 workB: sex-video upload date, Unix seconds. */
+  val publishedAtUnix: Long? = null,
+  /** fix209 workB: trailer/teaser — labelled, never dropped. */
+  val isTrailer: Boolean = false,
+  /** fix209 workB: premium/paid sex video. */
+  val isPremium: Boolean = false,
 ) {
   val titleCandidates: List<String>
     get() =
