@@ -382,10 +382,18 @@ class SexVideoApiClient(
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val titleSemaphore = Semaphore(TITLE_FETCH_CONCURRENCY)
 
-  private fun cachedTitle(pageUrl: String): String? =
-    synchronized(titleCacheLock) {
-      titleCache[pageUrl]?.takeIf { it.isNotBlank() }
+  // Session title cache key: source + pageUrl (see
+  // AnimationApiClient.titleCacheKey). Blank pageUrl: no slot.
+  private fun titleCacheKey(item: SexVideoItem): String? =
+    item.pageUrl.takeIf { it.isNotBlank() }
+      ?.let { item.source.name + "|" + it }
+
+  private fun cachedTitle(item: SexVideoItem): String? {
+    val key = titleCacheKey(item) ?: return null
+    return synchronized(titleCacheLock) {
+      titleCache[key]?.takeIf { it.isNotBlank() }
     }
+  }
 
   private fun cheapTitle(
     item: SexVideoItem,
@@ -394,7 +402,7 @@ class SexVideoApiClient(
     if (!AdultTitles.isWeak(item.title)) return item
     val candidate =
       listOfNotNull(
-        cachedTitle(item.pageUrl),
+        cachedTitle(item),
         AdultTitles.prefixBorrow(item.title, candidates),
         AdultTitles.slugTitle(item.pageUrl),
       ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
@@ -403,7 +411,7 @@ class SexVideoApiClient(
     else item
   }
 
-  private fun cheapTitles(
+  internal fun cheapTitles(
     items: List<SexVideoItem>,
     candidates: List<String> = items.map { it.title },
   ): List<SexVideoItem> = items.map { cheapTitle(it, candidates) }
@@ -414,7 +422,7 @@ class SexVideoApiClient(
    * immediately; [onTitlesUpdated] receives batches of the
    * cards whose title actually improved.
    */
-  private fun strengthenTitles(
+  internal fun strengthenTitles(
     items: List<SexVideoItem>,
     onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
   ): List<SexVideoItem> {
@@ -451,11 +459,11 @@ class SexVideoApiClient(
   ) {
     val weak =
       cheap.filter { AdultTitles.isWeak(it.title) }
-        .distinctBy { it.pageUrl }
+        .distinctBy { titleCacheKey(it) }
         .filter { item ->
-          synchronized(titleCacheLock) {
-            item.pageUrl !in titleCache
-          }
+          val key = titleCacheKey(item)
+          key != null &&
+            synchronized(titleCacheLock) { key !in titleCache }
         }
     if (weak.isEmpty()) return
     titleScope.launch {
@@ -514,9 +522,12 @@ class SexVideoApiClient(
 
   /** Own-page title (og:title, twitter:title, h1, title tag). */
   private suspend fun fetchPageTitle(item: SexVideoItem): String? {
-    synchronized(titleCacheLock) {
-      titleCache[item.pageUrl]?.let {
-        return it.takeIf { title -> title.isNotBlank() }
+    val cacheKey = titleCacheKey(item)
+    if (cacheKey != null) {
+      synchronized(titleCacheLock) {
+        titleCache[cacheKey]?.let {
+          return it.takeIf { title -> title.isNotBlank() }
+        }
       }
     }
     val title =
@@ -543,10 +554,12 @@ class SexVideoApiClient(
       } catch (_: Exception) {
         null
       }
-    synchronized(titleCacheLock) {
-      titleCache[item.pageUrl] = title.orEmpty()
-      while (titleCache.size > MAX_CACHED_TITLES) {
-        titleCache.remove(titleCache.keys.first())
+    if (cacheKey != null) {
+      synchronized(titleCacheLock) {
+        titleCache[cacheKey] = title.orEmpty()
+        while (titleCache.size > MAX_CACHED_TITLES) {
+          titleCache.remove(titleCache.keys.first())
+        }
       }
     }
     return title
@@ -616,6 +629,10 @@ class SexVideoApiClient(
     countries: Set<String>,
     page: Int = 1,
     sources: Set<SexVideoSource> = emptySet(),
+    // fix199 work8: picked channels restrict the search to
+    // those channels' own listings (union); empty = the
+    // ordinary multi-source keyword search below.
+    channels: Set<AdultChannelOption> = emptySet(),
     // Staged loading: merged snapshot each time another
     // source lands (see awaitSourceLists). The final result
     // is the same merge over every source; weak titles keep
@@ -623,6 +640,18 @@ class SexVideoApiClient(
     onPartial: ((SexVideoPage) -> Unit)? = null,
     onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
   ): NetworkResult<SexVideoPage> {
+    if (channels.isNotEmpty()) {
+      return searchChannelVideos(
+        query = query,
+        genres = genres,
+        countries = countries,
+        channels = channels,
+        page = page,
+        sources = sources,
+        onPartial = onPartial,
+        onTitlesUpdated = onTitlesUpdated,
+      )
+    }
     return try {
       val trimmedQuery = query.trim()
       val genreList = genres.mapNotNull { SexVideoGenres.GENRE_BY_KEY[it] }
@@ -1154,239 +1183,12 @@ class SexVideoApiClient(
     }
   }
 
-  /**
-   * 1.0.83: animation-tag feed for XVideos/xHamster (1.0.84:
-   * plus Eporner, animation/style TAG pages only). This is a
-   * separate mode from real sex-video search/feeds: callers pass an
-   * animation/style tag slug and receive the same card shape, but
-   * the items are registered as animation by the caller and never
-   * enter the sex-video registry or home rows.
-   */
-  suspend fun fetchAnimationTag(
-    source: SexVideoSource,
-    tagSlug: String,
-    page: Int,
-  ): NetworkResult<List<SexVideoItem>> {
-    return try {
-      val slug = tagSlug.trim().trim('/').lowercase()
-      if (slug.isBlank()) return NetworkResult.Error(NetworkFailure.NotFound())
-      val safePage = page.coerceAtLeast(1)
-      val items =
-        when (source) {
-          SexVideoSource.XVIDEOS -> {
-            val suffix = if (safePage <= 1) "" else "/${safePage - 1}"
-            parseXVideosCards(
-              fetchText("https://www.xvideos.com/tags/s:uploaddate/$slug$suffix"),
-              SexVideoSource.XVIDEOS,
-            )
-          }
-          SexVideoSource.XHAMSTER -> {
-            if (safePage > 100) emptyList()
-            else {
-              val suffix = if (safePage <= 1) "" else "/$safePage"
-              parseXHamsterObjects(
-                fetchText("https://xhamster.com/tags/$slug/newest$suffix"),
-              )
-            }
-          }
-          SexVideoSource.EPORNER -> {
-            // 1.0.84: only the animation/style TAG feed — never
-            // the real-film API search. A missing tag answers
-            // 404 with unrelated suggestion cards; those cards
-            // are not results, so 404 is an honest empty page.
-            try {
-              parseEpornerAnimationCards(
-                fetchText(epornerTagUrl(slug, safePage)),
-              )
-            } catch (e: HttpStatusException) {
-              if (e.code == 404) emptyList() else throw e
-            }
-          }
-          else -> return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-        }
-      NetworkResult.Success(items)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /**
-   * Exact animation + category intersection. The include
-   * filter only works for the fixed category vocabulary;
-   * anything else is proved from detail tags by the caller.
-   */
-  suspend fun fetchAnimationCategoryIntersection(
-    categorySlug: String,
-    page: Int,
-  ): NetworkResult<List<SexVideoItem>> {
-    return try {
-      val slug = categorySlug.trim().trim('/').lowercase()
-      if (slug.isBlank()) {
-        return NetworkResult.Error(NetworkFailure.NotFound())
-      }
-      val safePage = page.coerceAtLeast(1)
-      val base = epornerTagUrl("animation", safePage)
-      val items =
-        try {
-          parseEpornerAnimationCards(
-            fetchText(base + "?include=" + encode(slug)),
-          )
-        } catch (e: HttpStatusException) {
-          if (e.code == 404) emptyList() else throw e
-        }
-      NetworkResult.Success(items)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /**
-   * 1.0.83: raw fuzzy site search for animation mode. The caller
-   * applies strict title-token filtering; this wrapper only keeps
-   * the query anchored to animation so real-film results are not
-   * served as animation.
-   */
-  suspend fun searchAnimation(
-    source: SexVideoSource,
-    query: String,
-    page: Int,
-  ): NetworkResult<List<SexVideoItem>> {
-    return try {
-      val safePage = page.coerceAtLeast(1)
-      val anchored = ("animation " + query.trim()).trim()
-      val items =
-        when (source) {
-          SexVideoSource.XVIDEOS -> {
-            val url =
-              "https://www.xvideos.com/?k=" + encode(anchored) +
-                "&p=${(safePage - 1).coerceAtLeast(0)}"
-            parseXVideosCards(fetchText(url), SexVideoSource.XVIDEOS)
-          }
-          SexVideoSource.XHAMSTER -> {
-            val url =
-              "https://xhamster.com/search/" + encode(anchored) +
-                "?page=$safePage"
-            parseXHamsterObjects(fetchText(url))
-          }
-          SexVideoSource.EPORNER -> {
-            // 1.0.84: anchored slug search. The plain search
-            // redirects to a tag page anyway, and the proven
-            // AND form is "<query>-animation" (live 2026-12-07).
-            // 404 = no such tag = no results (suggestion cards
-            // on the 404 page are never parsed as results).
-            val slug = epornerAnimationSlug(query)
-            if (slug.isBlank()) {
-              emptyList()
-            } else {
-              try {
-                parseEpornerAnimationCards(
-                  fetchText(epornerTagUrl(slug, safePage)),
-                )
-              } catch (e: HttpStatusException) {
-                if (e.code == 404) emptyList() else throw e
-              }
-            }
-          }
-          else -> return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-        }
-      NetworkResult.Success(items)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /** 1.0.83: detail-page tags for animation blacklist/style checks. */
-  suspend fun fetchAnimationTags(item: SexVideoItem): NetworkResult<List<String>> {
-    return try {
-      if (item.source != SexVideoSource.XVIDEOS &&
-        item.source != SexVideoSource.XHAMSTER &&
-        item.source != SexVideoSource.EPORNER
-      ) {
-        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      }
-      val html = fetchText(item.pageUrl)
-      val doc = Jsoup.parse(html, item.pageUrl)
-      val tags = LinkedHashSet<String>()
-      if (item.source == SexVideoSource.EPORNER) {
-        // 1.0.84: detail tags AND categories, slug words plus
-        // link text, returned RAW — the caller blacklist-checks
-        // them before any cleaning strips blocked tags.
-        for (element in doc.select("li.vit-tag a[href], li.vit-category a[href]")) {
-          val href = element.attr("href")
-          val slug =
-            href.substringAfter("/tag/", "")
-              .ifBlank { href.substringAfter("/cat/", "") }
-              .substringBefore("/")
-              .substringBefore("?")
-              .trim()
-          if (slug.isNotBlank()) tags.add(slug.replace('-', ' '))
-          val text = element.text().trim()
-          if (text.isNotBlank() && text.length <= 60) tags.add(text)
-        }
-        return NetworkResult.Success(tags.toList())
-      }
-      for (element in doc.select("a[href*=/tags/]")) {
-        val href = element.absUrl("href").ifBlank { element.attr("href") }
-        val slug =
-          href.substringAfter("/tags/", "")
-            .substringBefore("/")
-            .substringBefore("?")
-            .trim()
-        if (slug.isNotBlank()) tags.add(slug.replace('-', ' '))
-        val text = element.text().trim()
-        if (text.isNotBlank() && text.length <= 60) tags.add(text)
-      }
-      if (item.source == SexVideoSource.XHAMSTER) {
-        val tagRegex = Regex("/tags/([a-z0-9][a-z0-9-]*)")
-        for (match in tagRegex.findAll(html)) {
-          match.groupValues.getOrNull(1)?.let { tags.add(it.replace('-', ' ')) }
-        }
-      }
-      NetworkResult.Success(tags.toList())
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /**
-   * 1.0.84: playable links for one Eporner ANIMATION item via the
-   * real player path, proven live through the proxy 2026-12-07.
-   * The MP4 in the page HTML (gvideo.eporner.com) is decorative
-   * and 403s everywhere — it is never used here. Instead the
-   * page EP.video.player vid/hash are exchanged at
-   * /xhr/video/<vid> for signed MP4s (240p-1080p, capped at
-   * 720p) plus an HLS master. The media token is IP-bound and
-   * expires in ~2 h, so this resolves per play, never cached.
-   * Real-film Eporner playback ([fetchVideoLinks]) is untouched
-   * by this round.
-   */
-  suspend fun fetchAnimationVideoLinks(
-    item: SexVideoItem,
-  ): NetworkResult<List<SexVideoLink>> {
-    return try {
-      if (item.source != SexVideoSource.EPORNER) {
-        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      }
-      val links = epornerAnimationVideoLinks(item)
-      if (links.isEmpty()) {
-        NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      } else {
-        NetworkResult.Success(links)
-      }
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
+  // Animation-mode entry points (fetchAnimationTag,
+  // fetchAnimationFeed, fetchAnimationCategoryIntersection,
+  // searchAnimation, fetchAnimationTags,
+  // fetchAnimationVideoLinks) live in
+  // SexVideoApiClientAnimation.kt as extension functions
+  // (fix199 split for the single-file push size cap).
 
   // ------------------------------------------------------------------
   // Search: one source
@@ -1512,10 +1314,11 @@ class SexVideoApiClient(
   // Pornhub (Webmasters JSON API)
   // ------------------------------------------------------------------
 
-  private suspend fun pornhubSearch(
+  internal suspend fun pornhubSearch(
     keyword: String,
     category: String?,
     page: Int = 1,
+    ordering: String? = null,
   ): List<SexVideoItem> {
     val url =
       buildString {
@@ -1524,6 +1327,10 @@ class SexVideoApiClient(
         if (!category.isNullOrBlank()) {
           append("&category=")
           append(encode(category))
+        }
+        if (!ordering.isNullOrBlank()) {
+          append("&ordering=")
+          append(encode(ordering))
         }
         // 1.0.36: 1-based page — verified live 2026-12-04 (page 1 vs
         // 2: 30 vs 30 videos, zero overlap).
@@ -1639,7 +1446,7 @@ class SexVideoApiClient(
   // RedTube (JSON API)
   // ------------------------------------------------------------------
 
-  private suspend fun redTubeSearch(
+  internal suspend fun redTubeSearch(
     keyword: String,
     tags: List<String>,
     page: Int = 1,
@@ -1997,12 +1804,12 @@ class SexVideoApiClient(
   // sex-video registry or home rows.
   // ------------------------------------------------------------------
 
-  private fun epornerTagUrl(slug: String, page: Int): String =
+  internal fun epornerTagUrl(slug: String, page: Int): String =
     if (page <= 1) "https://www.eporner.com/tag/$slug/"
     else "https://www.eporner.com/tag/$slug/$page/"
 
   /** "<query>-animation" slug; blank when the query has no slug tokens. */
-  private fun epornerAnimationSlug(query: String): String {
+  internal fun epornerAnimationSlug(query: String): String {
     val tokens =
       query.lowercase()
         .split(Regex("[^a-z0-9]+"))
@@ -2021,7 +1828,7 @@ class SexVideoApiClient(
    * carry NO tags and NO publish date — both stay empty/null,
    * never faked; detail tags come from [fetchAnimationTags].
    */
-  private fun parseEpornerAnimationCards(html: String): List<SexVideoItem> {
+  internal fun parseEpornerAnimationCards(html: String): List<SexVideoItem> {
     val doc = Jsoup.parse(html, "https://www.eporner.com")
     val byUrl = LinkedHashMap<String, SexVideoItem>()
     for (card in doc.select("div.mb")) {
@@ -2069,7 +1876,7 @@ class SexVideoApiClient(
     return byUrl.values.toList()
   }
 
-  private suspend fun epornerAnimationVideoLinks(
+  internal suspend fun epornerAnimationVideoLinks(
     item: SexVideoItem,
   ): List<SexVideoLink> {
     val html = fetchTextWithReferer(item.pageUrl, "https://www.eporner.com/")
@@ -2452,7 +2259,7 @@ class SexVideoApiClient(
    * cards (scrape source — the keyword search IS the filter) and
    * no publish date.
    */
-  private fun parseFreePornVideosCards(html: String): List<SexVideoItem> {
+  internal fun parseFreePornVideosCards(html: String): List<SexVideoItem> {
     val doc = Jsoup.parse(html)
     val byUrl = LinkedHashMap<String, SexVideoItem>()
     for (block in doc.select("div.item")) {
@@ -2789,7 +2596,7 @@ class SexVideoApiClient(
     return out.toString()
   }
 
-  private fun mapFailure(e: Exception): NetworkFailure =
+  internal fun mapFailure(e: Exception): NetworkFailure =
     when (e) {
       is UnknownHostException -> NetworkFailure.NoInternet(e)
       is SocketTimeoutException -> NetworkFailure.Timeout(e)
