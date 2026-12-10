@@ -59,6 +59,9 @@ data class AnimationItem(
 data class AnimationPage(
   val items: List<AnimationItem>,
   val hasMore: Boolean,
+  // fix212: false when a source was cut/failed — the page
+  // cache then keeps this only 60 s (see storePage).
+  val complete: Boolean = true,
 )
 
 data class AnimationDetails(
@@ -190,12 +193,14 @@ class AnimationApiClient(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((AnimationPage) -> Unit)? = null,
     onTitlesUpdated: ((List<AnimationItem>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<AnimationPage> =
     fetchPage(
       query = query.trim(),
       selected = selected,
       page = page,
       channels = channels,
+      forceRefresh = forceRefresh,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
     )
@@ -399,10 +404,12 @@ class AnimationApiClient(
     query.trim().lowercase() + "|" +
       selected.map { it.key }.sorted().joinToString(",") + "|" + page
 
+  // fix212: Pair.first is the entry's EXPIRY — complete pages
+  // keep 5 min, incomplete (cut/failed source) only 60 s.
   private fun cachedPage(key: String): AnimationPage? =
     synchronized(pageCacheLock) {
       val entry = pageCache[key] ?: return@synchronized null
-      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+      if (System.currentTimeMillis() >= entry.first) {
         pageCache.remove(key)
         null
       } else {
@@ -413,7 +420,10 @@ class AnimationApiClient(
   private fun storePage(key: String, page: AnimationPage) {
     if (page.items.isEmpty()) return
     synchronized(pageCacheLock) {
-      pageCache[key] = System.currentTimeMillis() to page
+      pageCache[key] =
+        System.currentTimeMillis() +
+          (if (page.complete) PAGE_CACHE_TTL_MS
+          else INCOMPLETE_PAGE_TTL_MS) to page
       while (pageCache.size > MAX_CACHED_PAGES) {
         pageCache.remove(pageCache.keys.first())
       }
@@ -486,7 +496,11 @@ class AnimationApiClient(
           val shown = cheapTitles(cached.items)
           launchTitleFetches(shown, onTitlesUpdated)
           val refreshed = cached.copy(items = shown)
-          if (shown != cached.items) storePage(cacheKey, refreshed)
+          // fix212: re-storing an incomplete page would keep
+          // pushing its 60 s expiry out on every hit.
+          if (shown != cached.items && cached.complete) {
+            storePage(cacheKey, refreshed)
+          }
           return NetworkResult.Success(refreshed)
         }
       }
@@ -668,6 +682,7 @@ class AnimationApiClient(
         AnimationPage(
           items = shown,
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
+          complete = pages.none { it.failed },
         )
       storePage(cacheKey, resultPage)
       if (prefetchNext && channels.isEmpty()) {
@@ -3001,6 +3016,7 @@ class AnimationApiClient(
     // bites when at least 6 of 9 sources already delivered 40+
     // items; otherwise the page waits up to the old 20 s cap.
     const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    const val INCOMPLETE_PAGE_TTL_MS = 60L * 1000L
     const val MAX_CACHED_PAGES = 24
     const val PREFETCH_DELAY_MS = 1_500L
     const val SOFT_DEADLINE_MS = 9_000L
