@@ -223,7 +223,7 @@ fun LazyListScope.comicGridRows(
   val rows = items.chunked(3)
   itemsIndexed(
     items = rows,
-    key = { _, row -> "${keyPrefix}_${row.first().id}" },
+    key = { _, row -> keyPrefix + "_" + row.joinToString("_") { it.id } },
   ) { _, rowItems ->
     Row(
       modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
