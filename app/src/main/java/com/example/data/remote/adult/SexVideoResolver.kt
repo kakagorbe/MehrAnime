@@ -72,6 +72,9 @@ object AdultTitles {
     if (t.none { it.isLetterOrDigit() }) return true
     if (t.count { it.isLetter() } < 2) return true
     if (t.lowercase() in genericTitles) return true
+    // fix208: a bare site name ("Pornhub" — the lite/gate
+    // page title) is not a video title.
+    if (t.lowercase() in siteSuffixes) return true
     if (isTruncated(t)) return true
     if (' ' !in t && t.count { it == '-' } >= 2) return true
     if (' ' !in t && t.count { it == '_' } >= 2) return true
@@ -920,6 +923,47 @@ class SexVideoResolver(
   }
 
   /**
+   * fix209 workB: details enrich — description/tags/uploader/
+   * date/trailer/premium from the video's own page, only when
+   * the card is incomplete. Details-page only, after details
+   * already emitted (like [borrowPoster]); lists never wait.
+   * The enriched item registers + persists, so the next open
+   * is instant. Returns the updated Anime, or null when
+   * nothing new was learned. Never throws except cancellation.
+   */
+  suspend fun enrichDetails(domainId: Int): Anime? {
+    return try {
+      val item = lookup(domainId) ?: run {
+        val seen = synchronized(lastSeenLock) { lastSeenAnime[domainId] }
+        seen?.let { rebuildFromAnime(it) }
+      } ?: return null
+      val enriched = apiClient.fetchVideoDetails(item) ?: return null
+      if (enriched == item) return null
+      register(enriched)
+      saveRegistryToDisk()
+      DiagLogger.log(
+        "ENRICH",
+        "ok domainId=$domainId source=${item.source} " +
+          "desc=${enriched.description != null} " +
+          "tags=${enriched.tags.size} " +
+          "uploader=${enriched.uploader != null} " +
+          "date=${enriched.publishedAtUnix != null} " +
+          "trailer=${enriched.isTrailer} " +
+          "premium=${enriched.isPremium}",
+      )
+      enriched.toAnime(domainId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      DiagLogger.log(
+        "ENRICH",
+        "fail domainId=$domainId err=${e::class.simpleName}",
+      )
+      null
+    }
+  }
+
+  /**
    * Resolve one sex video to playable links. The video's own source
    * first (fresh signed MP4s from its page, fetched seconds before
    * playback), then the same title on the next sources in order.
@@ -999,10 +1043,21 @@ class SexVideoResolver(
           DiagLogger.log("RESOLVE", "domainId=${anime.id} source=$streamingSource search=empty")
           continue
         }
+        // fix209 workB: a trailer/premium duplicate never
+        // stands in for the full video when a full duplicate
+        // exists on this source.
+        val duplicates =
+          candidates.filter {
+            TitleNormalizer.isDuplicate(anime.displayTitle, it.title)
+          }
         val best =
-          candidates.maxByOrNull { TitleNormalizer.score(anime.displayTitle, it.title) }
-            ?: continue
-        if (!TitleNormalizer.isDuplicate(anime.displayTitle, best.title)) {
+          duplicates
+            .filter { !it.isTrailer && !isTrailerTitle(it.title) && !it.isPremium }
+            .maxByOrNull { TitleNormalizer.score(anime.displayTitle, it.title) }
+            ?: duplicates.maxByOrNull {
+              TitleNormalizer.score(anime.displayTitle, it.title)
+            }
+        if (best == null) {
           DiagLogger.log("RESOLVE", "domainId=${anime.id} source=$streamingSource search=no-match")
           continue
         }
@@ -1313,6 +1368,24 @@ class SexVideoResolver(
           title = AdultTitles.better(effective.title, existing.title),
         )
     }
+    // fix209 workB: enriched details survive a fresh card
+    // (same rule as the thumb below); trailer is also derived
+    // from the title here, the one choke point of every list.
+    if (existing != null && existing.pageUrl == item.pageUrl) {
+      effective =
+        effective.copy(
+          description = effective.description ?: existing.description,
+          uploader = effective.uploader ?: existing.uploader,
+          publishedAtUnix =
+            effective.publishedAtUnix ?: existing.publishedAtUnix,
+          tags = effective.tags.ifEmpty { existing.tags },
+          isTrailer = effective.isTrailer || existing.isTrailer,
+          isPremium = effective.isPremium || existing.isPremium,
+        )
+    }
+    if (!effective.isTrailer && isTrailerTitle(effective.title)) {
+      effective = effective.copy(isTrailer = true)
+    }
     if (effective.thumbUrl.isNullOrBlank()) {
       existing?.thumbUrl?.takeIf { it.isNotBlank() }?.let {
         effective = effective.copy(thumbUrl = it)
@@ -1367,8 +1440,12 @@ class SexVideoResolver(
         durationSeconds = anime.durationMinutes?.times(60),
         views = anime.popularity.toLong(),
         ratingPercent = anime.averageScore,
-        publishedAtUnix = null,
+        publishedAtUnix = anime.publishedAtUnix,
         tags = anime.genres,
+        description = anime.description,
+        uploader = anime.uploaderName,
+        isTrailer = anime.isTrailer,
+        isPremium = anime.isPremium,
       )
     val registered = register(item)
     saveRegistryToDisk()
@@ -1439,6 +1516,12 @@ class SexVideoResolver(
             tags = obj.optJSONArray("tags")?.let { tagsArr ->
               (0 until tagsArr.length()).mapNotNull { tagsArr.optString(it).takeIf { s -> s.isNotBlank() } }
             } ?: emptyList(),
+            description =
+              obj.optString("description").takeIf { it.isNotBlank() },
+            uploader =
+              obj.optString("uploader").takeIf { it.isNotBlank() },
+            isTrailer = obj.optBoolean("isTrailer", false),
+            isPremium = obj.optBoolean("isPremium", false),
           )
         // Disk entries re-register under their stored domain id when
         // free, so ids stay stable across restarts.
@@ -1474,6 +1557,10 @@ class SexVideoResolver(
         val tagsArr = JSONArray()
         item.tags.forEach { tagsArr.put(it) }
         obj.put("tags", tagsArr)
+        obj.put("description", item.description ?: "")
+        obj.put("uploader", item.uploader ?: "")
+        obj.put("isTrailer", item.isTrailer)
+        obj.put("isPremium", item.isPremium)
         arr.put(obj)
       }
       File(dir, REGISTRY_CACHE_FILE).writeText(arr.toString())
@@ -1568,7 +1655,7 @@ class SexVideoResolver(
       id = domainId,
       romajiTitle = title,
       displayTitle = title,
-      description = null,
+      description = description,
       episodesCount = 1,
       durationMinutes = durationSeconds?.div(60),
       averageScore = ratingPercent,
@@ -1580,6 +1667,10 @@ class SexVideoResolver(
       coverImageUrl = thumbUrl,
       durationSeconds = durationSeconds,
       views = views,
+      uploaderName = uploader,
+      publishedAtUnix = publishedAtUnix,
+      isTrailer = isTrailer,
+      isPremium = isPremium,
       episodes =
         listOf(
           Episode(
