@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.common.NetworkFailure
+import com.example.data.remote.comic.ComicVocabulary
 import com.example.data.remote.common.NetworkResult
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicChapterProgress
@@ -36,6 +37,13 @@ data class ComicBrowseUiState(
   val isUnreachable: Boolean = false,
   val genreOptions: List<ComicGenreOption> = emptyList(),
   val isGenreLoading: Boolean = false,
+  // Vocabulary state, on the animation pattern: fixed popular
+  // chips instantly, cached-vocabulary search results plus live
+  // autocomplete suggestions for the long tail.
+  val popularOptions: List<ComicGenreOption> = emptyList(),
+  val vocabularySuggestions: List<ComicGenreOption> = emptyList(),
+  val vocabularyQuery: String = "",
+  val isVocabularyLoading: Boolean = false,
 )
 
 class ComicBrowseViewModel(
@@ -48,6 +56,8 @@ class ComicBrowseViewModel(
   private var page = 1
   private var searchJob: Job? = null
   private var queryJob: Job? = null
+  private var vocabularyJob: Job? = null
+  private var vocabularyGeneration = 0
   private var generation = 0
   private var started = false
 
@@ -84,6 +94,13 @@ class ComicBrowseViewModel(
   }
 
   fun loadGenreOptions() {
+    // Popular chips are fixed and instant, like animation.
+    if (_uiState.value.popularOptions.isEmpty()) {
+      _uiState.update {
+        it.copy(popularOptions = comicRepository.popularVocabulary())
+      }
+    }
+    loadVocabulary(_uiState.value.vocabularyQuery)
     if (_uiState.value.genreOptions.isNotEmpty() || _uiState.value.isGenreLoading) return
     _uiState.update { it.copy(isGenreLoading = true) }
     viewModelScope.launch {
@@ -96,6 +113,56 @@ class ComicBrowseViewModel(
           _uiState.update { it.copy(isGenreLoading = false) }
       }
     }
+  }
+
+  fun setVocabularyQuery(query: String) {
+    _uiState.update { it.copy(vocabularyQuery = query) }
+    loadVocabulary(query)
+  }
+
+  private fun loadVocabulary(query: String) {
+    vocabularyJob?.cancel()
+    val generation = ++vocabularyGeneration
+    _uiState.update { it.copy(isVocabularyLoading = true) }
+    vocabularyJob =
+      viewModelScope.launch {
+        if (query.isNotBlank()) delay(350L)
+        val cached =
+          try {
+            comicRepository.searchVocabulary(query)
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (generation != vocabularyGeneration) return@launch
+        // Cached results first; live suggestions merge in after,
+        // without blanking the sheet meanwhile.
+        _uiState.update {
+          it.copy(
+            vocabularySuggestions = cached,
+            isVocabularyLoading = query.isNotBlank(),
+          )
+        }
+        if (query.isBlank()) return@launch
+        val suggested =
+          try {
+            comicRepository.suggestVocabulary(query)
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (generation != vocabularyGeneration) return@launch
+        _uiState.update {
+          it.copy(
+            vocabularySuggestions =
+              ComicVocabulary.merge(emptyList(), cached + suggested)
+                .let { merged -> ComicVocabulary.search(merged, query) },
+            isVocabularyLoading = false,
+          )
+        }
+      }
   }
 
   fun refresh() {
