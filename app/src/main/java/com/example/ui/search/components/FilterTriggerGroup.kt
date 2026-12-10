@@ -147,6 +147,14 @@ fun FilterTriggerGroup(
         }
       filtered.take(maxVisibleItems.coerceAtLeast(0))
     }
+  // fix203: no artificial chip cap — the full filtered list is
+  // the data, rendering reveals it incrementally so a 23k-name
+  // vocabulary never composes at once. Typing resets the
+  // reveal; searching always reaches every option.
+  var revealCount by remember(stateKey, query) {
+    mutableStateOf(CHIP_REVEAL_PAGE)
+  }
+  val renderedItems = visibleItems.take(revealCount)
   val gold = LocalMehrColors.current.goldAccent
 
   Column(
@@ -350,12 +358,46 @@ fun FilterTriggerGroup(
             modifier = Modifier.padding(vertical = 4.dp),
           )
         } else {
-          FilterChipFlow(items = visibleItems)
+          FilterChipFlow(items = renderedItems)
+          if (renderedItems.size < visibleItems.size) {
+            Surface(
+              onClick = { revealCount += CHIP_REVEAL_PAGE * 2 },
+              shape = RoundedCornerShape(100.dp),
+              color = Color.White.copy(alpha = 0.08f),
+              border =
+                BorderStroke(
+                  1.dp,
+                  Color.White.copy(alpha = 0.14f),
+                ),
+              modifier =
+                Modifier.testTag("filter_show_more_$stateKey"),
+            ) {
+              Text(
+                text =
+                  stringResource(
+                    R.string.filter_show_more_options,
+                    toPersianNumber(
+                      visibleItems.size - renderedItems.size
+                    ),
+                  ),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier =
+                  Modifier.padding(
+                    horizontal = 14.dp,
+                    vertical = 8.dp,
+                  ),
+              )
+            }
+          }
         }
       }
     }
   }
 }
+
+/** Chips composed per reveal step (rendering only, no cap). */
+private const val CHIP_REVEAL_PAGE = 90
 
 /**
  * Search normalization for filter options: case-insensitive, Arabic
