@@ -703,14 +703,16 @@ class AdultResolver(
   /** fix203: live sex-video channel/model suggestions. */
   suspend fun suggestSexVideoChannels(
     query: String,
+    onPart: ((List<AdultChannelOption>) -> Unit)? = null,
   ): List<AdultChannelOption> =
-    sexVideo?.channelSuggestions(query) ?: emptyList()
+    sexVideo?.channelSuggestions(query, onPart) ?: emptyList()
 
   /** fix203: live animation model/channel suggestions. */
   suspend fun suggestAnimationChannels(
     query: String,
+    onPart: ((List<AdultChannelOption>) -> Unit)? = null,
   ): List<AdultChannelOption> =
-    animation?.suggestChannels(query) ?: emptyList()
+    animation?.suggestChannels(query, onPart) ?: emptyList()
 
   /** fix203: Oppai studio vocabulary (hentai channel group). */
   suspend fun hentaiStudioVocabulary():
