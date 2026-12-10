@@ -1361,13 +1361,21 @@ class AnimeRepositoryImpl(
 
   override suspend fun suggestSexVideoChannels(
     query: String,
+    onPart: ((
+      List<com.example.data.remote.adult.AdultChannelOption>
+    ) -> Unit)?,
   ): List<com.example.data.remote.adult.AdultChannelOption> =
-    adultResolver?.suggestSexVideoChannels(query) ?: emptyList()
+    adultResolver?.suggestSexVideoChannels(query, onPart)
+      ?: emptyList()
 
   override suspend fun suggestAnimationChannels(
     query: String,
+    onPart: ((
+      List<com.example.data.remote.adult.AdultChannelOption>
+    ) -> Unit)?,
   ): List<com.example.data.remote.adult.AdultChannelOption> =
-    adultResolver?.suggestAnimationChannels(query) ?: emptyList()
+    adultResolver?.suggestAnimationChannels(query, onPart)
+      ?: emptyList()
 
   override suspend fun hentaiStudioVocabulary():
     List<com.example.data.remote.adult.AdultChannelOption> =
