@@ -39,6 +39,19 @@ interface ComicRepository {
   /** The live genre/tag vocabulary of all sources, merged. */
   suspend fun getGenreOptions(): NetworkResult<List<ComicGenreOption>>
 
+  /** Fixed popular tag chips, available instantly, no network. */
+  fun popularVocabulary(): List<ComicGenreOption>
+
+  /**
+   * Search the cached merged vocabulary (tag / parody /
+   * character / artist / group); answers from cache and
+   * refreshes it in the background when stale.
+   */
+  suspend fun searchVocabulary(query: String): List<ComicGenreOption>
+
+  /** Live autocomplete suggestions for the vocabulary long tail. */
+  suspend fun suggestVocabulary(query: String): List<ComicGenreOption>
+
   suspend fun getDetails(comicId: String): NetworkResult<ComicDetails>
 
   suspend fun getChapter(
