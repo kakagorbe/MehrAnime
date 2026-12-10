@@ -88,7 +88,7 @@ android {
     applicationId = "com.mehranime.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 92
+    versionCode = 93
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -192,7 +192,6 @@ dependencies {
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
-  implementation(libs.androidx.webkit)
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.coil.compose)
