@@ -2523,7 +2523,12 @@ class SexVideoApiClient(
     // One token per quality (480m and 720m differ) — collect every
     // quality, then resolve each in-session to its CDN URL.
     val found = LinkedHashMap<Int, String>()
-    val linkRegex = Regex("get_file/8512/[0-9a-f]{40}/\\d+/\\d+_(\\d+)m\\.mp4/")
+    // fix198: FPV changed get_file shape (live 2026-12-10):
+    // 42-hex token (was 40) and a bucket segment before the id
+    // (get_file/8512/<42hex>/<bucket>/<id>/<id>_720m.mp4/). The
+    // old regex matched ZERO links, so every FPV video failed
+    // to open. Accept both shapes: 32+ hex, 1+ numeric segments.
+    val linkRegex = Regex("get_file/\\d+/[0-9a-f]{32,}/(?:\\d+/)+\\d+_(\\d+)m\\.mp4/")
     for (match in linkRegex.findAll(html)) {
       val height = match.groupValues[1].toIntOrNull() ?: continue
       if (height > MAX_ADULT_HEIGHT) continue
