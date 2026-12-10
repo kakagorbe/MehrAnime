@@ -581,7 +581,7 @@ fun SearchScreen(
                 val rows = uiState.results.chunked(3)
                 itemsIndexed(
                   items = rows,
-                  key = { _, row -> "search_grid_${row.first().id}_${row.sumOf { it.id }}" },
+                  key = { _, row -> "search_grid_" + row.joinToString("_") { it.id.toString() } },
                 ) { _, rowItems ->
                   Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -608,7 +608,7 @@ fun SearchScreen(
               } else {
                 itemsIndexed(
                   items = uiState.results,
-                  key = { index, anime -> "search_list_${index}_${anime.id}" },
+                  key = { _, anime -> "search_list_${anime.id}" },
                 ) { _, anime ->
                   val sharedKey = "search_list_poster_${anime.id}"
                   SearchAnimeListCard(
