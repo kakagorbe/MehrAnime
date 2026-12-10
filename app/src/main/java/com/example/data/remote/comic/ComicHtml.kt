@@ -162,3 +162,18 @@ internal val COMIC_TAG_BLACKLIST: Set<String> =
  */
 internal fun comicTagBlacklisted(tag: String): Boolean =
   AdultContentBlacklist.isBlockedText(tag)
+
+/** "172k" / "1.2m" / "345" -> count, 0 when unparseable. */
+internal fun comicParseCompactCount(raw: String): Long {
+  val text = raw.trim().lowercase().replace(",", "")
+  if (text.isBlank()) return 0L
+  val multiplier =
+    when {
+      text.endsWith("k") -> 1_000L
+      text.endsWith("m") -> 1_000_000L
+      else -> 1L
+    }
+  val number =
+    text.trimEnd('k', 'm', '+').trim().toDoubleOrNull() ?: return 0L
+  return (number * multiplier).toLong()
+}
