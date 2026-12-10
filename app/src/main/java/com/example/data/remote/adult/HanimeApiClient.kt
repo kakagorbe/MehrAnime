@@ -129,6 +129,29 @@ class HanimeApiClient(
   fun cachedCatalog(): List<HanimeItem>? = inMemoryCatalog
 
   /**
+   * fix212: manual-refresh catalog fetch. Forces a fresh
+   * download, but shares the SWR throttle: a refresh attempt
+   * (background or manual) inside [REFRESH_THROTTLE_MS] makes
+   * this answer from cache/SWR instead, so hammering refresh
+   * cannot re-download the 4.5 MB catalog repeatedly.
+   */
+  suspend fun fetchCatalogManual(): NetworkResult<List<HanimeItem>> {
+    val claimed =
+      synchronized(this) {
+        val now = System.currentTimeMillis()
+        if (refreshJob?.isActive == true ||
+          now - lastRefreshAttemptMs < REFRESH_THROTTLE_MS
+        ) {
+          false
+        } else {
+          lastRefreshAttemptMs = now
+          true
+        }
+      }
+    return fetchCatalog(forceRefresh = claimed)
+  }
+
+  /**
    * Full catalog dump. Serves the in-memory or on-disk cache while it is
    * fresh (30 min); on a network failure with a fresh disk cache the cache
    * is returned instead of an error.
@@ -142,6 +165,16 @@ class HanimeApiClient(
       val memory = inMemoryCatalog
       if (memory != null && now - inMemoryCatalogAtMs < CATALOG_TTL_MS) {
         DiagLogger.log("FEED", "source=HANIME result=CACHE n=${memory.size} ms=${System.currentTimeMillis() - startMs}")
+        return NetworkResult.Success(memory, fromCache = true)
+      }
+      // fix212: a stale memory copy answers + SWR at once —
+      // re-reading/parsing the same stale 4.5 MB disk file on
+      // every details/search call until the refresh lands was
+      // pure waste (the disk copy is never newer than memory
+      // in this process: both are written together).
+      if (memory != null) {
+        DiagLogger.log("FEED", "source=HANIME result=STALE-SWR n=${memory.size} ms=${System.currentTimeMillis() - startMs}")
+        kickCatalogRefresh()
         return NetworkResult.Success(memory, fromCache = true)
       }
       val disk = readDiskCache()
