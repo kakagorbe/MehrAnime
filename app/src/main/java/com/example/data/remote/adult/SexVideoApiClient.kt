@@ -6,6 +6,7 @@ import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.common.fetchTextCancellable
+import com.example.data.remote.common.fetchTextPartialCancellable
 import com.example.data.remote.streaming.normalizeQualityLabel
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -14,6 +15,7 @@ import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -252,7 +254,32 @@ data class SexVideoItem(
    * false. Default keeps all existing construction sites compiling.
    */
   val isFullVideo: Boolean = false,
+  /** fix209 workB: real description from the video page (enrich). */
+  val description: String? = null,
+  /** fix209 workB: uploader/channel/model name (enrich). */
+  val uploader: String? = null,
+  /** fix209 workB: trailer/teaser, labelled in details, never dropped. */
+  val isTrailer: Boolean = false,
+  /** fix209 workB: premium/paid video (page markers, enrich). */
+  val isPremium: Boolean = false,
 )
+
+/**
+ * fix209 workB: trailer/teaser by title — the only signal the
+ * list APIs carry (Pornhub Webmasters + FPV cards have no
+ * trailer field; live titles read "(OFFICIAL TRAILER)",
+ * "(Trailer)", "... Teaser Trailer"). Word-boundary match so
+ * "trailer park" scenes are not labelled: a bare "trailer"
+ * only counts parenthesised or as the last word.
+ */
+internal fun isTrailerTitle(title: String): Boolean {
+  val t = title.trim().lowercase()
+  if (t.isBlank()) return false
+  if ("(trailer)" in t || "(official trailer)" in t) return true
+  if ("teaser trailer" in t || "official trailer" in t) return true
+  if (t.endsWith(" trailer") || t.endsWith(" teaser")) return true
+  return false
+}
 
 /** One real playable link of a sex video. */
 data class SexVideoLink(
@@ -384,7 +411,7 @@ class SexVideoApiClient(
 
   // Session title cache key: source + pageUrl (see
   // AnimationApiClient.titleCacheKey). Blank pageUrl: no slot.
-  private fun titleCacheKey(item: SexVideoItem): String? =
+  internal fun titleCacheKey(item: SexVideoItem): String? =
     item.pageUrl.takeIf { it.isNotBlank() }
       ?.let { item.source.name + "|" + it }
 
@@ -530,6 +557,10 @@ class SexVideoApiClient(
         }
       }
     }
+    // fix208: a gate/lite bot response must not negative-
+    // cache the title for the session — the next visit may
+    // get the real page. Positive titles still cache.
+    var botResponse = false
     val title =
       try {
         withTimeoutOrNull(TITLE_FETCH_TIMEOUT_MS) {
@@ -538,6 +569,9 @@ class SexVideoApiClient(
               item.pageUrl,
               item.source.baseUrl + "/",
             )
+          botResponse =
+            "<title>Pornhub</title>" in html ||
+              (html.length < 20_000 && "ageDisclaimer" in html)
           val doc = Jsoup.parse(html, item.pageUrl)
           AdultTitles.cleanPageTitle(
             doc.selectFirst("meta[property=og:title]")
@@ -554,7 +588,7 @@ class SexVideoApiClient(
       } catch (_: Exception) {
         null
       }
-    if (cacheKey != null) {
+    if (cacheKey != null && (title != null || !botResponse)) {
       synchronized(titleCacheLock) {
         titleCache[cacheKey] = title.orEmpty()
         while (titleCache.size > MAX_CACHED_TITLES) {
@@ -660,6 +694,16 @@ class SexVideoApiClient(
       val activeSources =
         if (sources.isEmpty()) SexVideoSource.entries
         else SexVideoSource.entries.filter { it in sources }
+      // fix209 workA: a source that errors/times out used to read
+      // as an empty page, so ALL sources dying still returned
+      // Success(empty) and the UI said "no results". Count real
+      // failures (soft-deadline cancellation is not one: it
+      // rethrows CancellationException below) so an all-dead
+      // search can fail honestly. A source that answers empty
+      // (even via a parser that swallows its own error) still
+      // counts as answered — one answered source keeps the
+      // honest empty state.
+      val failedSources = AtomicInteger(0)
       val rawPerSource =
         coroutineScope {
           val jobs = activeSources.map { source ->
@@ -698,6 +742,7 @@ class SexVideoApiClient(
                   }
                 }
                 if (result == null) {
+                  failedSources.incrementAndGet()
                   DiagLogger.log("SEARCH", "source=${source.name} result=TIMEOUT ms=$SOURCE_TIMEOUT_MS")
                   emptyList()
                 } else {
@@ -711,6 +756,7 @@ class SexVideoApiClient(
               } catch (e: CancellationException) {
                 throw e
               } catch (e: Exception) {
+                failedSources.incrementAndGet()
                 DiagLogger.log(
                   "SEARCH",
                   "source=${source.name} result=FAIL err=${e::class.simpleName} " +
@@ -750,6 +796,16 @@ class SexVideoApiClient(
           countries,
           trimmedQuery,
         )
+      // fix209 workA: every picked source failed and nothing
+      // landed — that is an outage, not "no results".
+      if (mergedPage.items.isEmpty() &&
+        activeSources.isNotEmpty() &&
+        failedSources.get() >= activeSources.size
+      ) {
+        return NetworkResult.Error(
+          NetworkFailure.SourceUnavailable(),
+        )
+      }
       NetworkResult.Success(
         mergedPage.copy(
           items = strengthenTitles(mergedPage.items, onTitlesUpdated),
@@ -2306,6 +2362,14 @@ class SexVideoApiClient(
           publishedAtUnix = null,
           tags = emptyList(),
           isFullVideo = durationText.trim().startsWith("Full Video"),
+          isTrailer = isTrailerTitle(title),
+          // fix209 workB: premium badge inside the card only
+          // (the FPV premium list itself was empty live
+          // 2026-12-10; this guards a future premium card).
+          isPremium =
+            block.select("[class*=premium]").any {
+              it.text().contains("premium", ignoreCase = true)
+            },
         )
       }
     }
@@ -2387,7 +2451,7 @@ class SexVideoApiClient(
     }
   }
 
-  private suspend fun fetchFpvText(url: String): String {
+  internal suspend fun fetchFpvText(url: String): String {
     val request =
       Request.Builder()
         .url(url)
@@ -2414,6 +2478,22 @@ class SexVideoApiClient(
         .header("User-Agent", CHROME_USER_AGENT)
         .build()
     return okHttpClient.fetchTextCancellable(request)
+  }
+
+  /**
+   * fix207: [fetchText] that keeps a truncated body. Profile
+   * pages prove themselves from the head of the page
+   * (canonical, h1, video links), so a connection dying at
+   * 600 KB of 730 KB must not discard the proof.
+   */
+  internal suspend fun fetchTextTolerant(url: String): String {
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("Accept", "text/html,application/json;q=0.9,*/*;q=0.8")
+        .header("User-Agent", CHROME_USER_AGENT)
+        .build()
+    return okHttpClient.fetchTextPartialCancellable(request)
   }
 
   /**
@@ -2611,6 +2691,7 @@ class SexVideoApiClient(
       else -> NetworkFailure.Unknown(e)
     }
 
+
   internal companion object {
     // App-wide adult cap (same as Hanime/HentaiMama): nothing above
     // 720p is ever offered.
@@ -2651,5 +2732,6 @@ class SexVideoApiClient(
     const val TITLE_FETCH_TIMEOUT_MS = 6_000L
     const val TITLE_FLUSH_MS = 400L
     const val MAX_CACHED_TITLES = 2000
+    const val DETAILS_FETCH_TIMEOUT_MS = 12_000L
   }
 }
