@@ -15,6 +15,7 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.model.ComicType
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -73,9 +74,18 @@ class ThreeHentaiToComicClient(
   private var genreCache: Cached<List<ComicGenreOption>>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
-    // 1.0.81: multi-genre AND is native via the search route's
+    // 1.0.81: multi-tag AND is native via the search route's
     // tag:"..." terms (verified live: 25/25 cards carry both
-    // tag ids, a nonsense tag empties the result).
+    // tag ids, a nonsense tag empties the result). Other
+    // namespaces do NOT work in that search (live-verified:
+    // parody:"..." answers empty), so a mixed multi-pick is
+    // honestly not served here — the repository archive
+    // intersection ANDs the single archives instead.
+    if (filters.genres.size > 1 &&
+      filters.genres.any { it.group != ComicTagGroup.TAG }
+    ) {
+      return false
+    }
     if (filters.type != null && filters.type != ComicType.MANGA) {
       return false
     }
@@ -137,16 +147,21 @@ class ThreeHentaiToComicClient(
   }
 
   private fun searchUrl(filters: ComicFilters, page: Int): String {
-    val genreSlugs =
-      filters.genres.mapNotNull {
-        it.threeHentaiToSlug?.takeIf { slug -> slug.isNotBlank() }
+    val genreOptions =
+      filters.genres.filter {
+        !it.threeHentaiToSlug.isNullOrBlank()
       }
-    // 1.0.81: several genres go through the tag:"..." AND search;
-    // a single genre keeps its tag archive (slugify 404 = empty).
-    if (genreSlugs.size > 1) {
+    val genreSlugs = genreOptions.map { it.threeHentaiToSlug.orEmpty() }
+    // 1.0.81: several options go through the namespace:"..."
+    // AND search; a single option keeps its archive route
+    // (/tag/, /parody/, /character/, /artist/, /group/ —
+    // slugify 404 = empty).
+    if (genreOptions.size > 1) {
       val terms =
-        genreSlugs.map { slug -> "tag:\"${slug.replace('-', ' ')}\"" }
-          .toMutableList()
+        genreOptions.map { option ->
+          val namespace = ComicVocabulary.namespaceOf(option.group)
+          "$namespace:\"${option.threeHentaiToSlug.orEmpty().replace('-', ' ')}\""
+        }.toMutableList()
       if (filters.query.isNotBlank()) terms.add(filters.query.trim())
       val params = ArrayList<String>()
       params.add("q=${comicEncode(terms.joinToString(" "))}")
@@ -166,9 +181,12 @@ class ThreeHentaiToComicClient(
     if (page > 1) params.add("page=$page")
     val queryString =
       if (params.isEmpty()) "" else "?" + params.joinToString("&")
+    val genreSegment =
+      genreOptions.firstOrNull()
+        ?.let { ComicVocabulary.namespaceOf(it.group) } ?: "tag"
     return when {
       genreSlug != null ->
-        "$BASE/tag/${comicEncode(genreSlug)}$queryString"
+        "$BASE/$genreSegment/${comicEncode(genreSlug)}$queryString"
       filters.query.isNotBlank() -> {
         val searchParams = ArrayList<String>()
         searchParams.add("q=${comicEncode(filters.query.trim())}")
@@ -193,26 +211,58 @@ class ThreeHentaiToComicClient(
     genreCache?.takeIf { System.currentTimeMillis() - it.atMs < GENRE_CACHE_TTL_MS }
       ?.let { return NetworkResult.Success(it.value, fromCache = true) }
     return try {
-      // /tags/?sort=popular: the 300 most-used tags with labels.
-      // Blacklisted tags never become filter chips.
-      val html = okHttpClient.fetchComicHtml("$BASE/tags/?sort=popular")
-      val options =
-        FILTER_ELEM_REGEX.findAll(html)
-          .filter { it.groupValues[1] == "tag" }
-          .map { it.groupValues[2] to comicDecodeEntities(it.groupValues[4]).trim() }
-          .distinctBy { it.first }
-          .filter { (slug, label) ->
-            slug.isNotBlank() && label.isNotBlank() &&
-              !comicTagBlacklisted(slug) && !comicTagBlacklisted(label)
+      // /<type>s/?sort=popular: the 300 most-used of each
+      // dimension with labels and counts. Blacklisted items
+      // never become filter chips; a failed dimension keeps
+      // the rest.
+      val options = ArrayList<ComicGenreOption>()
+      val dimensions =
+        listOf(
+          "tags" to ComicTagGroup.TAG,
+          "parodies" to ComicTagGroup.PARODY,
+          "characters" to ComicTagGroup.CHARACTER,
+          "artists" to ComicTagGroup.ARTIST,
+        )
+      for ((route, group) in dimensions) {
+        val html =
+          try {
+            okHttpClient.fetchComicHtml("$BASE/$route/?sort=popular")
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            continue
           }
-          .map { (slug, label) ->
-            ComicGenreOption(
-              key = "3hentai-to:$slug",
-              label = label,
-              threeHentaiToSlug = slug,
-            )
-          }
-          .toList()
+        val namespace = ComicVocabulary.namespaceOf(group)
+        options.addAll(
+          FILTER_ELEM_REGEX.findAll(html)
+            .filter { it.groupValues[1] == namespace }
+            .map {
+              Triple(
+                it.groupValues[2],
+                comicDecodeEntities(it.groupValues[4]).trim(),
+                it.groupValues[3],
+              )
+            }
+            .distinctBy { it.first }
+            .filter { (slug, label, _) ->
+              slug.isNotBlank() && label.isNotBlank() &&
+                !comicTagBlacklisted(slug) && !comicTagBlacklisted(label)
+            }
+            .map { (slug, label, qty) ->
+              ComicGenreOption(
+                key = "3hentai-to:$namespace:$slug",
+                label = label,
+                threeHentaiToSlug = slug,
+                group = group,
+                count = comicParseCompactCount(qty),
+              )
+            }
+            .toList()
+        )
+      }
+      if (options.isEmpty()) {
+        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      }
       genreCache = Cached(options, System.currentTimeMillis())
       NetworkResult.Success(options)
     } catch (e: CancellationException) {
