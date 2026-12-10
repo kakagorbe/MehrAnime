@@ -174,19 +174,10 @@ data class UserSettings(
   // 1.0.18: SAF tree URI of the custom download folder, if the user
   // picked one (persisted URI permission, taken by the Settings screen).
   val customDownloadFolderUri: String? = null,
-  // 1.0.41: in-app proxy for the Adults section ONLY (default ON,
-  // default address is Amin's own proxy). Normal anime stays direct.
-  val adultProxyEnabled: Boolean = true,
+  // Private-proxy backup address for ONLY the four adult sources
+  // that block Cloudflare egress IPs (XVideos/XNXX/Eporner/
+  // xHamster). Kept from the old proxy settings so a saved custom
+  // address still works; there is no proxy UI any more — every
+  // other adult host goes through a Cloudflare Worker.
   val adultProxyAddress: String = "103.237.102.191:11111",
-  // 1.0.41: ZEUS backup proxies — the country of the backup list
-  // (default DE: Amin's own proxy is the first line of DE.txt) and
-  // the pinned backup ("" = Auto: primary first, then the country's
-  // list in order). A pinned backup becomes the ACTIVE proxy (first
-  // in the chain); the primary stays second as its fallback.
-  val backupProxyCountry: String = "DE",
-  val backupProxySelection: String = "",
-  // 1.0.43: automatic VPN detection (default ON) — when the public
-  // IP is not Iranian (a VPN is on), the in-app proxy turns off for
-  // adult traffic and everything goes direct through the VPN.
-  val autoDetectVpn: Boolean = true,
 )
