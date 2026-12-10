@@ -30,8 +30,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Cached
@@ -41,8 +39,6 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.DataSaverOn
@@ -52,17 +48,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -83,8 +72,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -92,14 +79,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.CrashLogger
 import com.example.R
-import com.example.data.remote.common.AdultProxyConfigHolder
+import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.ConnectivityProbe
 import com.example.data.remote.common.ConnectivityProbeResult
 import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.ProbeErrorKind
-import com.example.data.remote.common.ProxyEndpoint
 import com.example.data.remote.common.VpnDetector
-import com.example.data.remote.common.ZeusProxyList
 import com.example.domain.model.AppAudioLanguage
 import com.example.domain.model.AppFontStyle
 import com.example.domain.model.AppLanguage
@@ -139,18 +124,11 @@ fun SettingsScreen(
   val isRefreshingIndex by viewModel.isRefreshingIndex.collectAsStateWithLifecycle()
   val connectivityResults by viewModel.connectivityResults.collectAsStateWithLifecycle()
   val isTestingConnectivity by viewModel.isTestingConnectivity.collectAsStateWithLifecycle()
-  // 1.0.41: ZEUS backup proxies — list, load state, best-proxy test.
-  val backupProxies by viewModel.backupProxies.collectAsStateWithLifecycle()
-  val isLoadingBackupList by viewModel.isLoadingBackupList.collectAsStateWithLifecycle()
-  val backupListError by viewModel.backupListError.collectAsStateWithLifecycle()
-  val proxyTestState by viewModel.proxyTestState.collectAsStateWithLifecycle()
-  // 1.0.62: top-3 fastest healthy backups from the last test.
-  val bestProxies by viewModel.bestProxies.collectAsStateWithLifecycle()
-  // 1.0.45: single-proxy test + live proxy status (IP country + bypass).
-  val singleProxyTestState by viewModel.singleProxyTestState.collectAsStateWithLifecycle()
-  val proxyBypassActive by AdultProxyConfigHolder.bypassActiveFlow.collectAsStateWithLifecycle()
-  val ipCountryCode by VpnDetector.countryCodeFlow.collectAsStateWithLifecycle()
-  var countryMenuExpanded by remember { mutableStateOf(false) }
+  // Adult traffic (Worker): live status only — no address, no number.
+  val workerBypassActive by AdultWorkerManager.bypassActiveFlow.collectAsStateWithLifecycle()
+  val workerStatus by AdultWorkerManager.statusFlow.collectAsStateWithLifecycle()
+  val isSwitchingWorker by viewModel.isSwitchingWorker.collectAsStateWithLifecycle()
+  val publicIp by VpnDetector.ipFlow.collectAsStateWithLifecycle()
   val toastState = rememberMehrToastState()
   var activeLegalDialog by remember { mutableStateOf<SettingsLegalDialog?>(null) }
   var showClearDownloadsDialog by remember { mutableStateOf(false) }
@@ -165,7 +143,6 @@ fun SettingsScreen(
   val context = LocalContext.current
   val folderSavedMsg = stringResource(R.string.settings_download_location_folder_saved)
   val folderFailedMsg = stringResource(R.string.settings_download_location_folder_failed)
-  val proxyAddressSavedMsg = stringResource(R.string.settings_adult_proxy_address_saved)
   val crashLogEmptyMsg = stringResource(R.string.settings_crash_log_empty)
   val diagLogEmptyMsg = stringResource(R.string.settings_diag_log_empty)
   // 1.0.31: crash-logger toggle (default OFF) — read synchronously;
@@ -174,27 +151,6 @@ fun SettingsScreen(
   // 1.0.46: diagnostics-logger toggle (default OFF) — same agreement
   // as the crash logger: only on while debugging.
   var diagLogEnabled by remember { mutableStateOf(DiagLogger.isEnabled(context)) }
-
-  // 1.0.41: adult proxy address draft — the text field edits the draft;
-  // Done saves it only when it parses (ProxyEndpoint.parse), so an
-  // invalid address is never persisted. The draft resets whenever the
-  // persisted address changes (e.g. after a save).
-  var proxyAddressText by remember(settings.adultProxyAddress) {
-    mutableStateOf(settings.adultProxyAddress)
-  }
-  var proxyAddressInvalid by remember { mutableStateOf(false) }
-
-  fun saveProxyAddress() {
-    if (ProxyEndpoint.parse(proxyAddressText) == null) {
-      proxyAddressInvalid = true
-      return
-    }
-    proxyAddressInvalid = false
-    viewModel.setAdultProxyAddress(proxyAddressText.trim())
-    // 1.0.45: confirm the save — the old silent save (keyboard Done
-    // only) left the user guessing whether the address stuck.
-    toastState.show(proxyAddressSavedMsg)
-  }
 
   // 1.0.18: system folder picker for a custom download location. The
   // persistable permission is taken here (the UI layer owns the platform
@@ -317,10 +273,8 @@ fun SettingsScreen(
     }
   }
 
-  // 1.0.41: load the picked country's backup list when the screen
-  // opens or the country changes (cache first, network when needed).
-  LaunchedEffect(settings.backupProxyCountry) {
-    viewModel.loadBackupList(settings.backupProxyCountry, refresh = false)
+  LaunchedEffect(Unit) {
+    viewModel.refreshAdultTrafficStatus()
   }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -641,15 +595,13 @@ fun SettingsScreen(
         }
       }
 
-      // 3c. Adult proxy (1.0.41): in-app proxy for the Adults section
-      // ONLY — normal anime stays direct. Toggle + editable address
-      // (host:port); the Save button (or keyboard Done) saves only a
-      // parsable address, an invalid one shows an inline error and
-      // is never saved.
-      item(key = "section_adult_proxy") {
+      // 3c. Adult traffic: connection status + IP + VPN status +
+      // switch-worker button only (approved sample). The worker
+      // itself is never named or numbered here.
+      item(key = "section_adult_traffic") {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           HomeSectionHeader(
-            title = stringResource(R.string.settings_section_adult_proxy),
+            title = stringResource(R.string.settings_section_adult_traffic),
             showSeeAll = false,
           )
           SettingsGroupCard {
@@ -657,367 +609,68 @@ fun SettingsScreen(
               modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
               verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-              SettingsToggleRow(
-                icon = Icons.Outlined.VpnLock,
-                title = stringResource(R.string.settings_adult_proxy_title),
-                subtitle = stringResource(R.string.settings_adult_proxy_subtitle),
-                checked = settings.adultProxyEnabled,
-                onCheckedChange = viewModel::setAdultProxyEnabled,
-                testTag = "settings_toggle_adult_proxy",
-              )
-
-              SettingsGroupDivider()
-
-              // 1.0.43: automatic VPN detection — when the public IP
-              // is not Iranian (a VPN is on), the in-app proxy turns
-              // off and adult traffic goes direct through the VPN.
-              SettingsToggleRow(
-                icon = Icons.Outlined.Public,
-                title = stringResource(R.string.settings_auto_detect_vpn_title),
-                subtitle = stringResource(R.string.settings_auto_detect_vpn_subtitle),
-                checked = settings.autoDetectVpn,
-                onCheckedChange = viewModel::setAutoDetectVpn,
-                testTag = "settings_toggle_auto_detect_vpn",
-              )
-
-              SettingsGroupDivider()
-
-              // 1.0.45: live proxy status — which IP country the
-              // detector sees and whether the in-app proxy is
-              // actually in use right now, so a "VPN on but proxy
-              // still active" state is visible at a glance instead
-              // of guessable only from black posters.
-              val ipCode = ipCountryCode
               Text(
                 text =
                   when {
-                    !settings.adultProxyEnabled ->
-                      stringResource(R.string.settings_proxy_status_off)
-                    proxyBypassActive ->
-                      stringResource(
-                        R.string.settings_proxy_status_bypass,
-                        ipCode ?: "?",
-                      )
-                    ipCode != null ->
-                      stringResource(R.string.settings_proxy_status_on, ipCode)
-                    else -> stringResource(R.string.settings_proxy_status_unknown)
+                    workerBypassActive ->
+                      stringResource(R.string.settings_adult_traffic_direct)
+                    workerStatus.hasWorker ->
+                      stringResource(R.string.settings_adult_traffic_connected)
+                    else ->
+                      stringResource(R.string.settings_adult_traffic_unavailable)
                   },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-
-              SettingsGroupDivider()
-
-              OutlinedTextField(
-                value = proxyAddressText,
-                onValueChange = {
-                  proxyAddressText = it
-                  proxyAddressInvalid = false
-                },
-                modifier = Modifier.fillMaxWidth().testTag("settings_input_adult_proxy"),
-                label = { Text(text = stringResource(R.string.settings_adult_proxy_address_label)) },
-                placeholder = {
-                  Text(text = stringResource(R.string.settings_adult_proxy_address_hint))
-                },
-                supportingText = {
-                  if (proxyAddressInvalid) {
-                    Text(
-                      text = stringResource(R.string.settings_adult_proxy_address_invalid),
-                      color = MaterialTheme.colorScheme.error,
-                    )
-                  }
-                },
-                isError = proxyAddressInvalid,
-                singleLine = true,
-                keyboardOptions =
-                  KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Done,
-                  ),
-                keyboardActions =
-                  KeyboardActions(
-                    onDone = { saveProxyAddress() },
-                  ),
-              )
-
-              // 1.0.45: explicit Save button — the address used to
-              // save ONLY on keyboard Done, so typing it and leaving
-              // the page lost the draft (the field reset to the old
-              // saved value). The button saves the draft as typed,
-              // and the "saved" note shows when the field matches
-              // the saved address.
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Button(
-                  onClick = { saveProxyAddress() },
-                  modifier = Modifier.testTag("settings_save_adult_proxy"),
-                ) {
-                  Text(text = stringResource(R.string.settings_adult_proxy_save_button))
-                }
-                if (proxyAddressText.trim() == settings.adultProxyAddress) {
-                  Text(
-                    text = stringResource(R.string.settings_adult_proxy_saved),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                  )
-                }
-              }
-
-              // 1.0.45: test THIS proxy — the address as typed (even
-              // unsaved), with a real request through it. Reports
-              // working + ms, or failed. Separate result state from
-              // the best-proxy test below, so the two never overwrite
-              // each other's line.
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                OutlinedButton(
-                  onClick = { viewModel.runSingleProxyTest(proxyAddressText) },
-                  enabled =
-                    singleProxyTestState !is SettingsViewModel.ProxyTestUiState.Testing,
-                  modifier = Modifier.testTag("settings_test_single_proxy"),
-                ) {
-                  Text(text = stringResource(R.string.settings_proxy_test_single_button))
-                }
-                if (singleProxyTestState is SettingsViewModel.ProxyTestUiState.Testing) {
-                  CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                  Text(
-                    text = stringResource(R.string.settings_backup_testing),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-              }
-              val singleTestDone =
-                singleProxyTestState as? SettingsViewModel.ProxyTestUiState.Done
-              if (singleTestDone != null) {
-                Text(
-                  text = singleTestDone.message,
-                  style = MaterialTheme.typography.bodyMedium,
-                  color =
-                    if (singleTestDone.success) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.error,
-                )
-              }
-
-              SettingsGroupDivider()
-
-              // 1.0.41: ZEUS backup proxies — country picker (all 62
-              // countries the repo has; default DE).
-              Text(
-                text = stringResource(R.string.settings_backup_country_label),
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface,
               )
-              ExposedDropdownMenuBox(
-                expanded = countryMenuExpanded,
-                onExpandedChange = { countryMenuExpanded = it },
-              ) {
-                OutlinedTextField(
-                  value =
-                    "${ZeusProxyList.countryName(settings.backupProxyCountry)} " +
-                      "(${settings.backupProxyCountry})",
-                  onValueChange = {},
-                  readOnly = true,
-                  modifier = Modifier.fillMaxWidth()
-                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                    .testTag("settings_backup_country"),
-                  trailingIcon = {
-                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = countryMenuExpanded)
-                  },
-                  singleLine = true,
-                )
-                ExposedDropdownMenu(
-                  expanded = countryMenuExpanded,
-                  onDismissRequest = { countryMenuExpanded = false },
-                ) {
-                  ZeusProxyList.COUNTRIES.forEach { code ->
-                    DropdownMenuItem(
-                      text = {
-                        Text(text = "${ZeusProxyList.countryName(code)} ($code)")
-                      },
-                      onClick = {
-                        countryMenuExpanded = false
-                        viewModel.setBackupCountry(code)
-                      },
-                    )
-                  }
-                }
-              }
-
               Text(
-                text = stringResource(R.string.settings_backup_public_note),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-
-              // 1.0.41: backup list — Auto first, then the country's
-              // proxies (masked: the password never appears). Tapping
-              // a row pins it as the ACTIVE proxy (first in the
-              // chain); Auto leaves the primary first.
-              Text(
-                text = stringResource(R.string.settings_backup_list_title),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              if (isLoadingBackupList && backupProxies.isEmpty()) {
-                Row(
-                  modifier = Modifier.fillMaxWidth(),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                  Text(
-                    text = stringResource(R.string.settings_backup_loading),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-              } else {
-                Column(
-                  modifier = Modifier.fillMaxWidth()
-                    .heightIn(max = 220.dp)
-                    .verticalScroll(rememberScrollState()),
-                ) {
-                  val selectedUrl = settings.backupProxySelection
-                  Row(
-                    modifier = Modifier.fillMaxWidth()
-                      .clickable { viewModel.setBackupSelection("") }
-                      .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                    RadioButton(
-                      selected = selectedUrl.isBlank(),
-                      onClick = { viewModel.setBackupSelection("") },
-                    )
-                    Text(
-                      text = stringResource(R.string.settings_backup_auto),
-                      style = MaterialTheme.typography.bodyMedium,
-                      color = MaterialTheme.colorScheme.onSurface,
-                    )
-                  }
-                  backupProxies.forEach { endpoint ->
-                    val url = endpoint.toUrl()
-                    Row(
-                      modifier = Modifier.fillMaxWidth()
-                        .clickable { viewModel.setBackupSelection(url) }
-                        .padding(vertical = 4.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                      RadioButton(
-                        selected = selectedUrl == url,
-                        onClick = { viewModel.setBackupSelection(url) },
-                      )
-                      Text(
-                        text = endpoint.masked(),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                      )
+                text =
+                  publicIp?.let { ip ->
+                    val code = ipCountryCode
+                    if (code != null) {
+                      stringResource(R.string.settings_adult_traffic_ip, "$ip ($code)")
+                    } else {
+                      stringResource(R.string.settings_adult_traffic_ip, ip)
                     }
-                  }
-                  if (backupProxies.isEmpty()) {
-                    Text(
-                      text = stringResource(R.string.settings_backup_empty),
-                      style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                  }
-                }
-              }
-              if (backupListError) {
-                Text(
-                  text = stringResource(R.string.settings_backup_error),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.error,
-                )
-              }
-              TextButton(
-                onClick = viewModel::refreshBackupList,
-                enabled = !isLoadingBackupList,
-                modifier = Modifier.testTag("settings_backup_refresh"),
-              ) {
-                Text(text = stringResource(R.string.settings_backup_refresh))
-              }
-
-              SettingsGroupDivider()
-
-              // 1.0.41: best-proxy test — tests the primary + the
-              // picked country's list and pins the fastest working
-              // one. Only the winner is shown (no per-proxy rows).
+                  } ?: stringResource(R.string.settings_adult_traffic_ip_unknown),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Text(
+                text =
+                  when {
+                    workerBypassActive ->
+                      stringResource(R.string.settings_adult_traffic_vpn_on)
+                    ipCountryCode != null ->
+                      stringResource(R.string.settings_adult_traffic_vpn_off)
+                    else ->
+                      stringResource(R.string.settings_adult_traffic_vpn_unknown)
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 Button(
-                  onClick = viewModel::runBestProxyTest,
-                  enabled = proxyTestState !is SettingsViewModel.ProxyTestUiState.Testing,
-                  modifier = Modifier.testTag("settings_backup_test"),
+                  onClick = viewModel::switchWorker,
+                  enabled = !isSwitchingWorker && !workerBypassActive,
+                  modifier = Modifier.testTag("settings_switch_worker"),
                 ) {
-                  Text(text = stringResource(R.string.settings_backup_test_button))
-                }
-                if (proxyTestState is SettingsViewModel.ProxyTestUiState.Testing) {
-                  CircularProgressIndicator(modifier = Modifier.size(20.dp))
                   Text(
-                    text = stringResource(R.string.settings_backup_testing),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text =
+                      stringResource(
+                        if (isSwitchingWorker) {
+                          R.string.settings_adult_traffic_switching
+                        } else {
+                          R.string.settings_adult_traffic_switch
+                        },
+                      ),
                   )
                 }
-              }
-              val testDone = proxyTestState as? SettingsViewModel.ProxyTestUiState.Done
-              if (testDone != null) {
-                Text(
-                  text = testDone.message,
-                  style = MaterialTheme.typography.bodyMedium,
-                  color =
-                    if (testDone.success) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.error,
-                )
-              }
-              // 1.0.62: top-3 fastest healthy backups from the last
-              // test (never the active proxy). Tapping a row applies
-              // it; the test itself applies nothing anymore. Only the
-              // MASKED address + ping are shown — never credentials.
-              if (bestProxies.isNotEmpty()) {
-                Text(
-                  text = stringResource(R.string.settings_backup_top_title),
-                  style = MaterialTheme.typography.labelLarge,
-                  color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                  text = stringResource(R.string.settings_backup_top_hint),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                bestProxies.forEachIndexed { index, outcome ->
-                  Row(
-                    modifier = Modifier.fillMaxWidth()
-                      .clickable { viewModel.applyBestProxy(outcome) }
-                      .padding(vertical = 4.dp)
-                      .testTag("settings_best_proxy_$index"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                    Text(
-                      text = outcome.endpoint.masked(),
-                      style = MaterialTheme.typography.bodyMedium,
-                      color = MaterialTheme.colorScheme.onSurface,
-                      modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                      text = "${outcome.latencyMs ?: 0L}ms",
-                      style = MaterialTheme.typography.bodyMedium,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                  }
+                if (isSwitchingWorker) {
+                  CircularProgressIndicator(modifier = Modifier.size(20.dp))
                 }
               }
             }
@@ -1150,7 +803,7 @@ fun SettingsScreen(
               SettingsGroupDivider()
 
               // 1.0.46: diagnostics-logger toggle (default OFF). ON
-              // records proxy, image and feed events into a ring
+              // records worker, image and feed events into a ring
               // buffer; OFF auto-saves the buffer to Downloads
               // first. Nothing is recorded while off.
               SettingsToggleRow(
