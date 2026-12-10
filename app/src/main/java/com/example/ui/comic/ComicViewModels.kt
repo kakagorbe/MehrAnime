@@ -13,6 +13,7 @@ import com.example.domain.model.ComicDetails
 import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.repository.ComicRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -44,6 +45,14 @@ data class ComicBrowseUiState(
   val vocabularySuggestions: List<ComicGenreOption> = emptyList(),
   val vocabularyQuery: String = "",
   val isVocabularyLoading: Boolean = false,
+  // fix203: per-dimension live search (parody / character /
+  // artist / group) — typing inside a dimension group searches
+  // the whole cached vocabulary plus live autocomplete for
+  // that dimension, not just its popular slice.
+  val dimensionQueries: Map<ComicTagGroup, String> = emptyMap(),
+  val dimensionSuggestions:
+    Map<ComicTagGroup, List<ComicGenreOption>> = emptyMap(),
+  val dimensionLoading: Set<ComicTagGroup> = emptySet(),
 )
 
 class ComicBrowseViewModel(
@@ -58,6 +67,8 @@ class ComicBrowseViewModel(
   private var queryJob: Job? = null
   private var vocabularyJob: Job? = null
   private var vocabularyGeneration = 0
+  private val dimensionJobs = HashMap<ComicTagGroup, Job?>()
+  private val dimensionGenerations = HashMap<ComicTagGroup, Int>()
   private var generation = 0
   private var started = false
 
@@ -113,6 +124,80 @@ class ComicBrowseViewModel(
           _uiState.update { it.copy(isGenreLoading = false) }
       }
     }
+  }
+
+  /** fix203: typing inside one dimension filter group. */
+  fun setDimensionQuery(group: ComicTagGroup, query: String) {
+    _uiState.update {
+      it.copy(
+        dimensionQueries = it.dimensionQueries + (group to query),
+      )
+    }
+    loadDimension(group, query)
+  }
+
+  private fun loadDimension(group: ComicTagGroup, query: String) {
+    dimensionJobs[group]?.cancel()
+    val generation = (dimensionGenerations[group] ?: 0) + 1
+    dimensionGenerations[group] = generation
+    if (query.isBlank()) {
+      _uiState.update {
+        it.copy(
+          dimensionSuggestions =
+            it.dimensionSuggestions - group,
+          dimensionLoading = it.dimensionLoading - group,
+        )
+      }
+      return
+    }
+    _uiState.update {
+      it.copy(dimensionLoading = it.dimensionLoading + group)
+    }
+    dimensionJobs[group] =
+      viewModelScope.launch {
+        delay(350L)
+        val cached =
+          try {
+            comicRepository.searchVocabulary(query)
+              .filter { it.group == group }
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (dimensionGenerations[group] != generation) {
+          return@launch
+        }
+        _uiState.update {
+          it.copy(
+            dimensionSuggestions =
+              it.dimensionSuggestions + (group to cached),
+          )
+        }
+        val suggested =
+          try {
+            comicRepository.suggestVocabulary(query)
+              .filter { it.group == group }
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            emptyList()
+          }
+        if (dimensionGenerations[group] != generation) {
+          return@launch
+        }
+        _uiState.update {
+          it.copy(
+            dimensionSuggestions =
+              it.dimensionSuggestions + (group to
+                ComicVocabulary.merge(emptyList(), cached + suggested)
+                  .let { merged ->
+                    ComicVocabulary.search(merged, query)
+                  }),
+            dimensionLoading = it.dimensionLoading - group,
+          )
+        }
+      }
   }
 
   fun setVocabularyQuery(query: String) {
