@@ -89,6 +89,9 @@ interface AnimeRepository {
     brands: Set<String> = emptySet(),
     // fix203: picked Oppai studios, unioned with brand rows.
     studios: Set<String> = emptySet(),
+    // fix212: manual refresh bypasses the Hanime catalog cache
+    // (throttled in the client, so repeats stay cheap).
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome>
 
   /**
@@ -134,6 +137,8 @@ interface AnimeRepository {
     // whose weak title improved after the page returned.
     // Patch by id only — never append, never reorder.
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    // fix212: manual refresh/retry bypasses the page cache.
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -153,6 +158,7 @@ interface AnimeRepository {
       emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /**
@@ -166,6 +172,7 @@ interface AnimeRepository {
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -177,6 +184,7 @@ interface AnimeRepository {
   suspend fun getSexVideoFullVideoFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -187,6 +195,7 @@ interface AnimeRepository {
   suspend fun getSexVideoBrazzersFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -197,6 +206,7 @@ interface AnimeRepository {
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoFeedPage>
 
   /**
@@ -212,6 +222,7 @@ interface AnimeRepository {
       emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
 
   /** Fixed popular Animation chips; no network. */
@@ -281,7 +292,9 @@ interface AnimeRepository {
    * Manual-only: called only after the password gate unlocks the
    * section.
    */
-  suspend fun getAdultSectionFeeds(): NetworkResult<AdultHomeFeeds>
+  suspend fun getAdultSectionFeeds(
+    forceRefresh: Boolean = false,
+  ): NetworkResult<AdultHomeFeeds>
 
   /**
    * 1.0.10: browse on Animex `/items` (AniList is gone). [sort] mapping:
@@ -379,6 +392,20 @@ interface AnimeRepository {
    * Default keeps other implementations compiling.
    */
   suspend fun enrichSexVideoDetails(animeId: Int): Anime? = null
+
+  /**
+   * fix212: background episode union for a NORMAL anime
+   * (Filmjoo/Animex/Bolbol id). The details page shows its own
+   * source's episodes immediately; this then asks the OTHER
+   * normal sources for the same title (strict identity match)
+   * and returns the anime with the union of episodes, so a
+   * newest episode only one source has still appears. Null
+   * when nothing was added (or the id is not a normal anime) —
+   * the caller then leaves the page untouched. Never delays
+   * details; playback resolve already races every source.
+   * Default keeps other implementations compiling.
+   */
+  suspend fun enrichNormalEpisodes(anime: Anime): Anime? = null
 
   /**
    * 1.0.49 (Fix 1): current thumbs for the given sex-video domain
