@@ -73,16 +73,34 @@ object CoilImageConfig {
               // all of them, including hero banners.
               val shouldDownscale =
                 isDataSaverEnabled && isCoverThumbnail(request.data)
+              // fix211: Pornhub thumb CDN (pix-cdn77) 403s
+              // without a pornhub Referer — live-probed
+              // 2026-12-11 (200 image/jpeg with it). Signed
+              // pix-fl URLs do not need it; sending it to every
+              // phncdn host is harmless.
+              val refererRequest =
+                if ((request.data as? String)
+                    ?.contains("phncdn.com") == true
+                ) {
+                  request.newBuilder()
+                    .setHeader(
+                      "Referer",
+                      "https://www.pornhub.com/",
+                    )
+                    .build()
+                } else {
+                  request
+                }
               val resizedRequest =
                 if (shouldDownscale) {
-                  request
+                  refererRequest
                     .newBuilder()
                     .allowRgb565(true)
                     .size(width = 360, height = 540)
                     .precision(Precision.INEXACT)
                     .build()
                 } else {
-                  request
+                  refererRequest
                 }
               val result = chain.proceed(resizedRequest)
               // 1.0.47: retries ONLY for real network/HTTP failures.
