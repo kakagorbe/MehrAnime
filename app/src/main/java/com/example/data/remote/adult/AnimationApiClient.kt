@@ -201,13 +201,17 @@ class AnimationApiClient(
     )
 
   /**
-   * fix199 work8: animation channel/creator vocabulary —
-   * rule34video + rule34.tube model indexes (the dedicated
-   * sources' creators) plus the xHamster/Eporner channel
-   * indexes reused from the sex-video vocabulary. Cached for
-   * the session; the filter search runs locally over it.
-   * porn3dx creators, XVideos channels and the three hentai
-   * sources have no proven server listing — not faked.
+   * fix199 work8 + fix204: animation channel/creator
+   * vocabulary — rule34video + rule34.tube model indexes
+   * (the dedicated sources' creators) plus every cross-section
+   * tube channel/model index reused from the sex-video
+   * vocabulary (xHamster, Eporner, Pornhub, RedTube stars,
+   * PornTrex, Tube8). Cached for the session; the filter
+   * search runs locally over it, and live suggestions cover
+   * the long tail (ChannelSuggest). YouJizz creators join via
+   * live suggestions (letter index, no base vocabulary).
+   * porn3dx creators, XNXX channels and the three
+   * hentai sources have no proven server listing — not faked.
    */
   suspend fun channelVocabulary(): List<AdultChannelOption> {
     AdultChannelVocabularyCache.get("animation")?.let { return it }
@@ -234,13 +238,12 @@ class AnimationApiClient(
             channelVocabPart {
               sexVideo?.fetchChannelVocabulary()
                 ?.filter {
-                  it.sexVideoSource == SexVideoSource.XHAMSTER ||
-                    it.sexVideoSource == SexVideoSource.EPORNER ||
-                    // fix203: Pornhub channels/models join the
-                    // animation vocabulary; their listings prove
-                    // animation from detail tags like the other
-                    // cross-section channels.
-                    it.sexVideoSource == SexVideoSource.PORNHUB
+                  // fix203/fix204: every cross-section tube
+                  // channel/model index joins the animation
+                  // vocabulary; their listings prove animation
+                  // from detail tags in verifyCandidates, so a
+                  // general channel's real film never leaks in.
+                  it.sexVideoSource in ANIMATION_CHANNEL_SOURCES
                 }
                 ?.map {
                   AdultChannels.animationOption(
@@ -338,10 +341,10 @@ class AnimationApiClient(
   /**
    * One picked channel's listing as an animation source page.
    * Dedicated-source models are animation by construction;
-   * xHamster/Eporner channel pages are NOT (a general channel
-   * mixes real film), so their items still prove animation
-   * from detail tags in verifyCandidates, exactly like the
-   * keyword-search candidates of those sources.
+   * cross-section tube channel/model pages are NOT (a general
+   * channel mixes real film), so their items still prove
+   * animation from detail tags in verifyCandidates, exactly
+   * like the keyword-search candidates of those sources.
    */
   private suspend fun channelPage(
     channel: AdultChannelOption,
@@ -355,7 +358,7 @@ class AnimationApiClient(
         rule34VideoPage(query, selected, page, channel.slug)
       "RULE34TUBE" ->
         rule34TubePage(query, selected, page, channel.slug)
-      "XHAMSTER", "EPORNER", "PORNHUB" -> {
+      in ANIMATION_CHANNEL_SOURCE_NAMES -> {
         val client = sexVideo
           ?: return SourcePage(emptyList(), 0, false, failed = true)
         val raw =
@@ -554,6 +557,10 @@ class AnimationApiClient(
               async { verifiedSource { tubeAnimationPage(SexVideoSource.XNXX, query, cleanSelected, safePage) } },
               async { verifiedSource { tubeAnimationPage(SexVideoSource.YOUJIZZ, query, cleanSelected, safePage) } },
               async { verifiedSource { tubeAnimationPage(SexVideoSource.TUBE8, query, cleanSelected, safePage) } },
+              // fix204 matrix audit: FPV animation category and
+              // Thumbzilla cartoon category proved pure live.
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.FREEPORNVIDEOS, query, cleanSelected, safePage) } },
+              async { verifiedSource { tubeAnimationPage(SexVideoSource.THUMBZILLA, query, cleanSelected, safePage) } },
             )
             }
           var emittedDone = 0
@@ -1608,7 +1615,9 @@ class AnimationApiClient(
     val proven =
       source == SexVideoSource.PORNHUB ||
         source == SexVideoSource.REDTUBE ||
-        (source == SexVideoSource.PORNTREX && query.isBlank())
+        (source == SexVideoSource.PORNTREX && query.isBlank()) ||
+        ((source == SexVideoSource.FREEPORNVIDEOS ||
+          source == SexVideoSource.THUMBZILLA) && query.isBlank())
     val candidates = if (proven) raw else raw.take(24)
     return SourcePage(
       items = filterByQuery(candidates, query),
@@ -1635,6 +1644,9 @@ class AnimationApiClient(
           SexVideoSource.XNXX -> StreamingSource.XNXX
           SexVideoSource.YOUJIZZ -> StreamingSource.YOUJIZZ
           SexVideoSource.TUBE8 -> StreamingSource.TUBE8
+          SexVideoSource.FREEPORNVIDEOS ->
+            StreamingSource.FREEPORNVIDEOS
+          SexVideoSource.THUMBZILLA -> StreamingSource.THUMBZILLA
           else -> StreamingSource.XVIDEOS
         },
       rawId = rawId,
@@ -2929,6 +2941,24 @@ class AnimationApiClient(
     }
 
   private companion object {
+    // fix204: cross-section tubes whose channel/model listings
+    // serve the animation channel filter (proof from detail
+    // tags). XNXX/XVideos have no proven server listing.
+    val ANIMATION_CHANNEL_SOURCES =
+      setOf(
+        SexVideoSource.XHAMSTER,
+        SexVideoSource.EPORNER,
+        SexVideoSource.PORNHUB,
+        SexVideoSource.REDTUBE,
+        SexVideoSource.PORNTREX,
+        SexVideoSource.TUBE8,
+        SexVideoSource.YOUJIZZ,
+        SexVideoSource.XVIDEOS,
+        SexVideoSource.FREEPORNVIDEOS,
+        SexVideoSource.THUMBZILLA,
+      )
+    val ANIMATION_CHANNEL_SOURCE_NAMES =
+      ANIMATION_CHANNEL_SOURCES.map { it.name }.toSet()
     const val RULE34VIDEO_BASE = "https://rule34video.com"
     const val PORN3DX_BASE = "https://porn3dx.com"
     const val RULEVID_BASE = "https://rulevid.com"
