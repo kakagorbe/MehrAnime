@@ -159,6 +159,10 @@ data class AdultGenreCount(
 data class AdultSearchOutcome(
   val results: List<Anime>,
   val genreCounts: List<AdultGenreCount>,
+  // fix199 work8: whole-catalog brand counts (the hentai
+  // «چنل» group), same shape as genreCounts. Default keeps
+  // every other construction site compiling.
+  val brandCounts: List<AdultGenreCount> = emptyList(),
 )
 
 /**
@@ -250,18 +254,49 @@ class AdultResolver(
   private val fallbackRegistry = LinkedHashMap<Int, HentaiFallbackEntry>()
   private var fallbackRegistryLoadedFromDisk = false
 
-  private fun registerFallback(entry: HentaiFallbackEntry): HentaiFallbackEntry {
-    var domainId = entry.domainId
-    // Hash collision with a DIFFERENT episode: nudge down inside the
-    // range until the id is free (or already this episode). Bounded:
-    // the range holds ~6M ids and a search holds tens of rows.
+  // One lock for EVERY fallback-registry access (register, lookup,
+  // disk load/save, title sinks): the map is shared by hentai
+  // fallback + animation and mutated from background title scopes
+  // while searches/details read it. Declared here, before first
+  // use in class-init order.
+  private val animationRegistryLock = Any()
+
+  private fun registerFallback(entry: HentaiFallbackEntry): HentaiFallbackEntry =
+    synchronized(animationRegistryLock) { registerFallbackLocked(entry) }
+
+  private fun registerFallbackLocked(entry: HentaiFallbackEntry): HentaiFallbackEntry {
+    // Disk first: a fresh process must see the persisted entries
+    // before minting, or a new item can take a persisted item's id
+    // and that item's card/history then opens THIS item's
+    // title/details (bare-id lookup cannot tell them apart).
+    loadFallbackRegistryFromDisk()
+    // Stable identity: the same pageUrl keeps the id it was first
+    // handed, even if the collision partner that forced a nudge
+    // has since been evicted. Re-minting the base id here is what
+    // left already-shown cards pointing at a different entry
+    // (wrong title/details, dead playback).
+    val stableId =
+      fallbackRegistry.values.firstOrNull {
+        it.pageUrl == entry.pageUrl && it.isAnimation == entry.isAnimation
+      }?.domainId
+    var domainId = stableId ?: entry.domainId
+    // Hash collision with a DIFFERENT episode: nudge inside the
+    // entry's OWN section range until the id is free (or already
+    // this episode). Bounded: the range holds ~6M ids and a
+    // search holds tens of rows.
+    val base =
+      if (entry.isAnimation) SourceIds.ANIMATION_BASE
+      else SourceIds.HENTAI_FALLBACK_BASE
+    val range =
+      if (entry.isAnimation) SourceIds.ANIMATION_RANGE
+      else SourceIds.HENTAI_FALLBACK_RANGE
     var guard = 0
     while (
       fallbackRegistry[domainId]?.pageUrl != null &&
         fallbackRegistry[domainId]?.pageUrl != entry.pageUrl &&
         guard < 10_000
     ) {
-      domainId--
+      domainId = SourceIds.nudgedId(domainId, base, range)
       guard++
     }
     val existing = fallbackRegistry[domainId]
@@ -309,11 +344,12 @@ class AdultResolver(
     return effective
   }
 
-  private fun lookupFallback(domainId: Int): HentaiFallbackEntry? {
-    fallbackRegistry[domainId]?.let { return it }
-    loadFallbackRegistryFromDisk()
-    return fallbackRegistry[domainId]
-  }
+  private fun lookupFallback(domainId: Int): HentaiFallbackEntry? =
+    synchronized(animationRegistryLock) {
+      fallbackRegistry[domainId]?.let { return@synchronized it }
+      loadFallbackRegistryFromDisk()
+      fallbackRegistry[domainId]
+    }
 
   private fun loadFallbackRegistryFromDisk() {
     if (fallbackRegistryLoadedFromDisk) return
@@ -363,7 +399,10 @@ class AdultResolver(
     }
   }
 
-  private fun saveFallbackRegistryToDisk() {
+  private fun saveFallbackRegistryToDisk() =
+    synchronized(animationRegistryLock) { saveFallbackRegistryToDiskLocked() }
+
+  private fun saveFallbackRegistryToDiskLocked() {
     val dir = registryDir ?: return
     try {
       dir.mkdirs()
@@ -412,6 +451,9 @@ class AdultResolver(
             episodeNumber = index + 1,
             title = episodeTitles.getOrNull(index).orEmpty(),
             thumbnailUrl = posterUrl,
+            // Identity carrier: card patches verify this URL
+            // before borrowing a registry title/cover by bare id.
+            externalSiteUrl = pageUrl,
           )
         }
       } else {
@@ -421,6 +463,7 @@ class AdultResolver(
             episodeNumber = episodeNumber,
             title = "",
             thumbnailUrl = posterUrl,
+            externalSiteUrl = pageUrl,
           ),
         )
       }
@@ -480,9 +523,8 @@ class AdultResolver(
     )
 
   // Title patches register from the client's background
-  // scope while pages register from caller scopes; the
-  // fallback registry map itself is not thread-safe.
-  private val animationRegistryLock = Any()
+  // scope while pages register from caller scopes; all of it
+  // runs under animationRegistryLock (declared with the registry).
 
   /**
    * Sink for the animation client's background title
@@ -585,6 +627,7 @@ class AdultResolver(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
@@ -597,6 +640,7 @@ class AdultResolver(
             query,
             selected,
             page,
+            channels = channels,
             onPartial =
               if (onPartial == null) {
                 null
@@ -645,6 +689,16 @@ class AdultResolver(
     query: String,
   ): List<AnimationVocabularyOption> =
     animation?.suggestVocabulary(query) ?: emptyList()
+
+  /** fix199 work8: animation channel/creator vocabulary. */
+  suspend fun animationChannelVocabulary():
+    List<AdultChannelOption> =
+    animation?.channelVocabulary() ?: emptyList()
+
+  /** fix199 work8: sex-video channel vocabulary. */
+  suspend fun sexVideoChannelVocabulary():
+    List<AdultChannelOption> =
+    sexVideo?.channelVocabulary() ?: emptyList()
 
   private suspend fun fetchAnimationDetails(
     entry: HentaiFallbackEntry,
@@ -780,6 +834,7 @@ class AdultResolver(
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<SexVideoSource> = emptySet(),
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
@@ -789,8 +844,8 @@ class AdultResolver(
       when (
         val result =
           resolver.search(
-            query, genres, countries, sources, onPartial,
-            onTitlesUpdated,
+            query, genres, countries, sources, channels,
+            onPartial, onTitlesUpdated,
           )
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -817,6 +872,7 @@ class AdultResolver(
     countries: Set<String>,
     page: Int,
     sources: Set<SexVideoSource> = emptySet(),
+    channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoSearchOutcome> {
@@ -831,6 +887,7 @@ class AdultResolver(
             countries,
             page,
             sources,
+            channels,
             onPartial,
             onTitlesUpdated,
           )
@@ -953,7 +1010,11 @@ class AdultResolver(
           SourceIds.isAnimationId(domainId) ||
             SourceIds.isHentaiFallbackId(domainId)
         ) {
-          lookupFallback(domainId)?.let { out[domainId] = it.toAnime() }
+          lookupFallback(domainId)
+            ?.takeIf { entry ->
+              entry.isAnimation == SourceIds.isAnimationId(domainId)
+            }
+            ?.let { out[domainId] = it.toAnime() }
         }
       }
       val sexVideoIds =
@@ -1006,6 +1067,12 @@ class AdultResolver(
         val entry =
           lookupFallback(animeId)
             ?: return NetworkResult.Error(NetworkFailure.NotFound())
+        // An entry whose section disagrees with the id range is a
+        // stale/crossed registration: never serve its title/details
+        // under this id.
+        if (entry.isAnimation != SourceIds.isAnimationId(animeId)) {
+          return NetworkResult.Error(NetworkFailure.NotFound())
+        }
         if (entry.isAnimation) return fetchAnimationDetails(entry)
         return NetworkResult.Success(entry.toAnime())
       }
@@ -1177,6 +1244,7 @@ class AdultResolver(
   suspend fun searchCatalog(
     query: String,
     genres: Set<String>,
+    brands: Set<String> = emptySet(),
   ): NetworkResult<AdultSearchOutcome> {
     return try {
       val items =
@@ -1196,11 +1264,37 @@ class AdultResolver(
               .thenBy { it.key },
           )
           .map { AdultGenreCount(tag = it.key, count = it.value) }
+      // fix199 work8: brands are the hentai channel dimension.
+      // Every catalog item carries its real brand (174 brands
+      // over 3,484 titles, live 2026-12-10), so the vocabulary
+      // and the exact filter both come from the catalog itself
+      // — no extra fetch, nothing invented. Blocked brand
+      // names never reach the filter sheet.
+      val brandCounts =
+        items
+          .map { it.brand.trim() }
+          .filter { it.isNotBlank() }
+          .groupingBy { it }
+          .eachCount()
+          .entries
+          .sortedWith(
+            compareByDescending<Map.Entry<String, Int>> { it.value }
+              .thenBy { it.key },
+          )
+          .map { AdultGenreCount(tag = it.key, count = it.value) }
+          .filter {
+            !AdultChannels.isBlocked(
+              AdultChannels.brandOption(it.tag, it.count),
+            )
+          }
       val normalizedQuery = TitleNormalizer.normalizeSearchText(query.trim())
       val queryTokens =
         normalizedQuery.split(' ').filter { it.length >= 2 }
       val matched =
         items.filter { item ->
+          if (brands.isNotEmpty() && item.brand.trim() !in brands) {
+            return@filter false
+          }
           if (genres.isNotEmpty() && !genres.all { it in item.tags }) {
             return@filter false
           }
@@ -1249,6 +1343,7 @@ class AdultResolver(
         AdultSearchOutcome(
           results = sorted.map { it.toAnime() },
           genreCounts = genreCounts,
+          brandCounts = brandCounts,
         ),
       )
     } catch (e: CancellationException) {
@@ -2799,6 +2894,6 @@ class AdultResolver(
     // 1.0.59: fallback registry persistence (same shape as the
     // sex-video registry).
     const val FALLBACK_REGISTRY_FILE = "hentai_fallback_registry.json"
-    const val FALLBACK_REGISTRY_MAX_ITEMS = 500
+    const val FALLBACK_REGISTRY_MAX_ITEMS = 2000
   }
 }
