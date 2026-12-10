@@ -129,6 +129,7 @@ fun SettingsScreen(
   val workerStatus by AdultWorkerManager.statusFlow.collectAsStateWithLifecycle()
   val isSwitchingWorker by viewModel.isSwitchingWorker.collectAsStateWithLifecycle()
   val publicIp by VpnDetector.ipFlow.collectAsStateWithLifecycle()
+  val ipCountryCode by VpnDetector.countryCodeFlow.collectAsStateWithLifecycle()
   val toastState = rememberMehrToastState()
   var activeLegalDialog by remember { mutableStateOf<SettingsLegalDialog?>(null) }
   var showClearDownloadsDialog by remember { mutableStateOf(false) }
