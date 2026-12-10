@@ -416,9 +416,9 @@ class HomeViewModel(
     viewModelScope.launch {
       // 1.0.43: re-check the IP country before the probe when the
       // cached answer is stale (10 min TTL) — a VPN turned on since
-      // the last check bypasses the in-app proxy, so the probe goes
+      // the last check bypasses the worker, so the probe goes
       // direct through the VPN instead of double-hopping through the
-      // proxy and failing. No-op when the cache is fresh.
+      // worker and failing. No-op when the cache is fresh.
       VpnDetector.refreshIfStale()
       val reachable =
         runCatching { animeRepository.probeAdultReachability() }.getOrDefault(false)
