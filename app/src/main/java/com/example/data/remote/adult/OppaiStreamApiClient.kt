@@ -8,6 +8,7 @@ import com.example.data.remote.common.fetchTextCancellable
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import kotlinx.coroutines.CancellationException
 import okhttp3.FormBody
@@ -110,6 +111,72 @@ class OppaiStreamApiClient(
           .post(formBody)
           .build()
       val body = okHttpClient.fetchTextCancellable(request)
+      NetworkResult.Success(parseEpisodes(body))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /**
+   * fix203: the whole studio vocabulary — /studios is one page
+   * with every studio (125 live-probed 2026-12-10), linked as
+   * /studio/<name>. Best-effort plain list for the filter
+   * sheet; a failure reads as no studios, never an error.
+   */
+  suspend fun fetchStudios(): List<String> {
+    return try {
+      val doc = Jsoup.parse(fetchHtml("$OPPAI_BASE/studios"), OPPAI_BASE)
+      val names = LinkedHashMap<String, String>()
+      for (link in doc.select("a[href]")) {
+        val href = link.attr("href").trim()
+        val markerAt = href.indexOf("/studio/")
+        if (markerAt < 0) continue
+        val raw =
+          href.substring(markerAt + "/studio/".length)
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+        if (raw.isBlank()) continue
+        val decoded =
+          try {
+            URLDecoder.decode(raw, "UTF-8")
+          } catch (_: Exception) {
+            raw
+          }
+        // The URL segment is the studio identity the listing
+        // route needs; link text may carry count noise.
+        names.getOrPut(decoded.lowercase()) { decoded }
+      }
+      names.values.toList()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  /**
+   * fix203: one studio's episode list (/studio/<name>, proven
+   * 200 with episode cards). Same card shape as search.
+   */
+  suspend fun fetchStudioEpisodes(
+    studio: String,
+  ): List<OppaiEpisode> {
+    return try {
+      val encoded =
+        URLEncoder.encode(studio, "UTF-8").replace("+", "%20")
+      parseEpisodes(fetchHtml("$OPPAI_BASE/studio/$encoded"))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  private fun parseEpisodes(body: String): List<OppaiEpisode> {
       val doc = Jsoup.parse(body, OPPAI_BASE)
       val byUrl = LinkedHashMap<String, OppaiEpisode>()
       for (element in doc.select("a.episode[href*=\\\"/watch/\\\"]")) {
@@ -128,12 +195,7 @@ class OppaiStreamApiClient(
           OppaiEpisode(title = title, url = link, episodeNumber = number)
         }
       }
-      NetworkResult.Success(byUrl.values.toList())
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
+      return byUrl.values.toList()
   }
 
   /**
