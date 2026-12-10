@@ -311,11 +311,15 @@ class SexVideoResolver(
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val prefetching = HashSet<String>()
 
+  // fix212: Pair.first is the entry's EXPIRY. A complete page
+  // keeps the 5-min TTL; an incomplete one (a source cut at
+  // the soft deadline) only 60 s, so the cut source's newest
+  // items surface on the next load instead of after 5 minutes.
   @Suppress("UNCHECKED_CAST")
   private fun <T> cachedPage(key: String): T? =
     synchronized(pageCacheLock) {
       val entry = pageCache[key] ?: return@synchronized null
-      if (System.currentTimeMillis() - entry.first >= PAGE_CACHE_TTL_MS) {
+      if (System.currentTimeMillis() >= entry.first) {
         pageCache.remove(key)
         null
       } else {
@@ -323,9 +327,12 @@ class SexVideoResolver(
       }
     }
 
-  private fun storePage(key: String, value: Any) {
+  private fun storePage(key: String, value: Any, complete: Boolean = true) {
     synchronized(pageCacheLock) {
-      pageCache[key] = System.currentTimeMillis() to value
+      pageCache[key] =
+        System.currentTimeMillis() +
+          (if (complete) PAGE_CACHE_TTL_MS else INCOMPLETE_PAGE_TTL_MS) to
+          value
       while (pageCache.size > MAX_CACHED_PAGES) {
         pageCache.remove(pageCache.keys.first())
       }
@@ -428,7 +435,7 @@ class SexVideoResolver(
           if (homeFeeds.trending.isNotEmpty() ||
             homeFeeds.newest.isNotEmpty()
           ) {
-            storePage(FEEDS_CACHE_KEY, homeFeeds)
+            storePage(FEEDS_CACHE_KEY, homeFeeds, result.data.complete)
           }
           NetworkResult.Success(homeFeeds, result.fromCache)
         }
@@ -454,6 +461,7 @@ class SexVideoResolver(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> =
     searchPage(
       query,
@@ -464,6 +472,7 @@ class SexVideoResolver(
       channels = channels,
       onPartial = onPartial,
       onTitlesUpdated = onTitlesUpdated,
+      forceRefresh = forceRefresh,
     )
 
   /**
@@ -480,6 +489,7 @@ class SexVideoResolver(
     channels: Set<AdultChannelOption> = emptySet(),
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> =
     searchPageInternal(
       query,
@@ -491,6 +501,7 @@ class SexVideoResolver(
       true,
       onPartial,
       onTitlesUpdated,
+      forceRefresh,
     )
 
   private suspend fun searchPageInternal(
@@ -503,6 +514,7 @@ class SexVideoResolver(
     prefetchNext: Boolean,
     onPartial: ((SexVideoSearchOutcome) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoSearchOutcome> {
     val cacheKey =
       "search|" + query.trim().lowercase() + "|" +
@@ -511,7 +523,7 @@ class SexVideoResolver(
         sources.map { it.name }.sorted().joinToString(",") + "|" +
         channels.map { it.key }.sorted().joinToString(",") +
         "|" + page
-    cachedPage<SexVideoSearchOutcome>(cacheKey)?.let { cached ->
+    if (!forceRefresh) cachedPage<SexVideoSearchOutcome>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
           searchPageInternal(
@@ -567,7 +579,9 @@ class SexVideoResolver(
               results = results,
               hasMore = result.data.hasMore,
             )
-          if (results.isNotEmpty()) storePage(cacheKey, outcome)
+          if (results.isNotEmpty()) {
+            storePage(cacheKey, outcome, result.data.complete)
+          }
           if (prefetchNext && outcome.hasMore) {
             prefetch(cacheKey + "|next") {
               searchPageInternal(
@@ -597,8 +611,11 @@ class SexVideoResolver(
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> =
-    fetchFeedPageInternal(trending, page, true, onPartial, onTitlesUpdated)
+    fetchFeedPageInternal(
+      trending, page, true, onPartial, onTitlesUpdated, forceRefresh,
+    )
 
   private suspend fun fetchFeedPageInternal(
     trending: Boolean,
@@ -606,9 +623,10 @@ class SexVideoResolver(
     prefetchNext: Boolean,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "feed|" + trending + "|" + page
-    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+    if (!forceRefresh) cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
           fetchFeedPageInternal(trending, page + 1, false)
@@ -654,7 +672,9 @@ class SexVideoResolver(
           rememberAnime(animes)
           val feedPage =
             SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
-          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (animes.isNotEmpty()) {
+            storePage(cacheKey, feedPage, result.data.complete)
+          }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
               fetchFeedPageInternal(trending, page + 1, false)
@@ -681,16 +701,18 @@ class SexVideoResolver(
   suspend fun fetchFullVideoFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> =
-    fetchFullVideoFeedPageInternal(page, true, onTitlesUpdated)
+    fetchFullVideoFeedPageInternal(page, true, onTitlesUpdated, forceRefresh)
 
   private suspend fun fetchFullVideoFeedPageInternal(
     page: Int,
     prefetchNext: Boolean,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "full|" + page
-    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+    if (!forceRefresh) cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
           fetchFullVideoFeedPageInternal(page + 1, false)
@@ -719,7 +741,9 @@ class SexVideoResolver(
           rememberAnime(animes)
           val feedPage =
             SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
-          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (animes.isNotEmpty()) {
+            storePage(cacheKey, feedPage, result.data.complete)
+          }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
               fetchFullVideoFeedPageInternal(page + 1, false)
@@ -743,16 +767,18 @@ class SexVideoResolver(
   suspend fun fetchBrazzersFeedPage(
     page: Int,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> =
-    fetchBrazzersFeedPageInternal(page, true, onTitlesUpdated)
+    fetchBrazzersFeedPageInternal(page, true, onTitlesUpdated, forceRefresh)
 
   private suspend fun fetchBrazzersFeedPageInternal(
     page: Int,
     prefetchNext: Boolean,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
     val cacheKey = "brazzers|" + page
-    cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
+    if (!forceRefresh) cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
           fetchBrazzersFeedPageInternal(page + 1, false)
@@ -781,7 +807,9 @@ class SexVideoResolver(
           rememberAnime(animes)
           val feedPage =
             SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
-          if (animes.isNotEmpty()) storePage(cacheKey, feedPage)
+          if (animes.isNotEmpty()) {
+            storePage(cacheKey, feedPage, result.data.complete)
+          }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
               fetchBrazzersFeedPageInternal(page + 1, false)
@@ -1690,6 +1718,8 @@ class SexVideoResolver(
   private companion object {
     const val FEEDS_CACHE_KEY = "feeds"
     const val PAGE_CACHE_TTL_MS = 5L * 60L * 1000L
+    // fix212: incomplete page (cut source) cache TTL.
+    const val INCOMPLETE_PAGE_TTL_MS = 60L * 1000L
     const val MAX_CACHED_PAGES = 24
     const val PREFETCH_DELAY_MS = 1_500L
     const val REGISTRY_CACHE_FILE = "sexvideo_registry.json"
