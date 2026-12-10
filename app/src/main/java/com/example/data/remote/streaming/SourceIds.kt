@@ -108,6 +108,20 @@ object SourceIds {
   fun isAnimationId(domainId: Int): Boolean =
     domainId in -(ANIMATION_BASE + ANIMATION_RANGE)..-ANIMATION_BASE
 
+  /**
+   * Collision nudge that NEVER leaves the id's own section range:
+   * one step down, wrapping from the far end back to the base end.
+   * The old bare `domainId--` walked a sex-video id into the
+   * hentai-fallback range, a hentai id into the animation range
+   * and an animation id out of every range, so kindOf() then
+   * routed details/patches to another section (or nowhere).
+   */
+  fun nudgedId(domainId: Int, base: Int, range: Int): Int {
+    val farEnd = -(base + range)
+    val baseEnd = -base
+    return if (domainId - 1 < farEnd) baseEnd else domainId - 1
+  }
+
   /** Inverse of [filmjooDomainId], or null when [domainId] is not a Filmjoo id. */
   fun filmjooMediaId(domainId: Int): Int? =
     if (domainId in -1_999_999..-1_000_001) -domainId - FILMJOO_BASE else null
