@@ -1,6 +1,5 @@
 package com.example.data.remote.adult
 
-import com.example.data.remote.common.AdultProxyHosts
 import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.VpnDetector
 import com.example.data.remote.common.executeCancellable
@@ -44,12 +43,11 @@ enum class SubscriptionCheckResult {
  * UNREACHABLE, not INVALID.
  *
  * Routing: the request goes through the SHARED streaming client
- * ([NetworkModule.provideStreamingOkHttpClient]) — no second proxy
- * stack. The Worker host is registered with
- * [AdultProxyHosts.rememberSubscriptionWorkerHost], so the shared
- * client's [AdultProxySelector] routes it exactly like adult
- * traffic: through the proxy chain while the proxy is on, DIRECT
- * while the VPN bypass is on. A derived client bounds the call
+ * ([NetworkModule.provideStreamingOkHttpClient]) but is NOT adult
+ * traffic: the subscription hosts are never registered as adult
+ * hosts, so the worker interceptor leaves them DIRECT (panel domain
+ * first, original Worker address as fallback — unchanged). A
+ * derived client bounds the call
  * (10 s connect/read, 20 s call) — the shared client's 60 s call
  * timeout is too long for a password prompt.
  *
@@ -116,13 +114,9 @@ class SubscriptionKeyChecker(
     key: String,
     attemptClient: OkHttpClient,
   ): SubscriptionCheckResult {
-    // 1.0.43: re-check the IP country before the request when the
-    // cached answer is stale (10 min TTL) — a VPN turned on since
-    // the last check bypasses the in-app proxy, so the check goes
-    // direct through the VPN instead of double-hopping through the
-    // proxy and failing. No-op when the cache is fresh.
+    // Keep the VPN-bypass answer fresh for the adult traffic that
+    // follows a successful unlock. No-op when the cache is fresh.
     VpnDetector.refreshIfStale()
-    AdultProxyHosts.rememberSubscriptionWorkerHost(base)
     val bodyJson = JSONObject().put("key", key).toString()
     val request =
       Request.Builder()
