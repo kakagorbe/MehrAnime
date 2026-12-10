@@ -140,8 +140,17 @@ fun FilterTriggerGroup(
             items
           } else {
             items.filter { item ->
-              val haystack = normalizeFilterSearchText(item.searchText)
-              tokens.all { token -> token in haystack }
+              // fix205: short tokens must start a word, so
+              // "ntr" no longer matches country/entry/etc.
+              val words =
+                normalizeFilterSearchText(item.searchText)
+                  .split(' ')
+                  .filter { it.isNotBlank() }
+              tokens.all { token ->
+                words.any { it.startsWith(token) } ||
+                  (token.length >= 4 &&
+                    words.any { token in it })
+              }
             }
           }
         }
@@ -342,7 +351,12 @@ fun FilterTriggerGroup(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-        if (isLoading && visibleItems.isEmpty()) {
+        // fix205: live search keeps a visible loading row
+        // even over cached matches, so the sheet never looks
+        // finished while sources are still answering.
+        if (isLoading &&
+          (visibleItems.isEmpty() || loadingText != null)
+        ) {
           Text(
             text = loadingText
               ?: stringResource(R.string.filter_no_options_found),
@@ -350,14 +364,15 @@ fun FilterTriggerGroup(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 4.dp),
           )
-        } else if (visibleItems.isEmpty()) {
+        }
+        if (visibleItems.isEmpty() && !isLoading) {
           Text(
             text = emptyText ?: stringResource(R.string.filter_no_options_found),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 4.dp),
           )
-        } else {
+        } else if (visibleItems.isNotEmpty()) {
           FilterChipFlow(items = renderedItems)
           if (renderedItems.size < visibleItems.size) {
             Surface(
