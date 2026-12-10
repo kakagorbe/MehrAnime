@@ -258,7 +258,7 @@
     <string name="settings_about_desc">مهر انیمه یک پخش‌کننده سینمایی انیمه و انیمیشن با پشتیبانی کامل از زبان فارسی، زیرنویس فارسی و دانلود آفلاین است.</string>
     <string name="settings_about_maker">سازنده</string>
     <string name="settings_crash_log_title">ارسال گزارش کرش</string>
-    <string name="settings_crash_log_subtitle">ارسال فایل گزارش آخرین کرش برای بررسی علت</string>
+    <string name="settings_crash_log_subtitle">گزارش آخرین کرش خودکار برای سازنده ارسال می‌شود</string>
 
     <!-- Adult traffic via worker: status + IP + VPN + switch only. -->
     <string name="settings_section_adult_traffic">ترافیک بزرگسالان</string>
@@ -280,16 +280,17 @@
 
     <string name="settings_crash_log_empty">هنوز گزارش کرشی ثبت نشده است</string>
     <string name="settings_crash_log_enabled_title">ثبت گزارش کرش</string>
-    <string name="settings_crash_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — بعد از کرش، گزارش تو دانلودها ساخته می‌شود</string>
+    <string name="settings_crash_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — بعد از کرش، گزارش خودکار برای سازنده ارسال می‌شود</string>
     <!-- 1.0.46: diagnostics log (worker / images / feeds) -->
     <string name="settings_diag_log_enabled_title">ثبت لاگ تشخیص</string>
     <string name="settings_diag_log_enabled_subtitle">فقط برای عیب‌یابی روشن کنید — ترافیک بزرگسالان، عکس‌ها و فهرست‌ها ثبت می‌شوند</string>
     <string name="settings_diag_log_save_title">ذخیره لاگ تشخیص</string>
     <string name="settings_diag_log_save_subtitle">ذخیره لاگ ثبت‌شده در دانلودها</string>
     <string name="settings_diag_log_title">ارسال لاگ تشخیص</string>
-    <string name="settings_diag_log_subtitle">ارسال فایل آخرین لاگ تشخیص برای بررسی علت</string>
+    <string name="settings_diag_log_subtitle">لاگ تشخیص خودکار برای سازنده ارسال می‌شود</string>
     <string name="settings_diag_log_saved">لاگ تشخیص ذخیره شد: %1$s</string>
     <string name="settings_diag_log_empty">هنوز لاگی ثبت نشده است</string>
+    <string name="settings_report_send_queued">گزارش در صف ارسال قرار گرفت و خودکار برای سازنده فرستاده می‌شود</string>
 
     <!-- Phase 9 Library Screen -->
     <string name="library_title">کتابخانه من</string>
@@ -539,7 +540,7 @@
     <string name="player_seek_forward_feedback">۱۰ ثانیه جلوتر</string>
     <string name="player_seek_backward_feedback">۱۰ ثانیه عقب‌تر</string>
     <string name="player_report_broken_link">گزارش لینک خراب</string>
-    <string name="player_report_broken_link_done">گزارش ثبت شد.</string>
+    <string name="player_report_broken_link_done">گزارش ثبت شد و برای سازنده ارسال می‌شود.</string>
     <string name="player_report_broken_link_failed">ثبت گزارش ناموفق بود؛ دوباره تلاش کنید.</string>
     <string name="cd_previous_episode">قسمت قبلی</string>
     <string name="cd_next_episode">قسمت بعدی</string>
@@ -559,7 +560,7 @@
     <string name="details_continue_banner_subtitle">%1$s٪ دیده شده · %2$s دقیقه مونده</string>
     <string name="details_continue_banner_subtitle_percent">%1$s٪ دیده شده</string>
     <string name="details_report_broken_link">گزارش لینک خراب</string>
-    <string name="details_report_broken_link_done">گزارشت ثبت شد، ممنون</string>
+    <string name="details_report_broken_link_done">گزارشت ثبت شد و برای سازنده ارسال می‌شود، ممنون</string>
     <string name="details_report_broken_link_failed">ثبت گزارش ناموفق بود؛ دوباره تلاش کنید.</string>
     <string name="details_download_quality_title">کیفیت دانلود</string>
     <string name="details_download_menu_method_title">روش دانلود</string>
@@ -665,6 +666,10 @@
     <string name="adult_search_filter_country">کشور</string>
     <string name="adult_search_filter_country_search_hint">جستجوی کشور…</string>
     <string name="adult_search_filter_source">منبع</string>
+    <string name="adult_search_filter_channel">چنل</string>
+    <string name="adult_search_filter_channel_hint">جستجوی چنل…</string>
+    <string name="adult_search_no_channels">چنلی پیدا نشد</string>
+    <string name="adult_search_channels_loading">در حال بارگذاری چنل‌ها…</string>
     <string name="adult_search_no_countries">کشوری پیدا نشد</string>
     <string name="comics_title">کمیک هنتای</string>
     <string name="comic_search_hint">جستجوی کمیک…</string>
@@ -699,6 +704,14 @@
     <string name="comic_filter_language">زبان</string>
     <string name="comic_filter_sort">مرتب‌سازی</string>
     <string name="comic_filter_genres_loading">در حال بارگذاری ژانرها…</string>
+    <string name="comic_filter_popular_tags">تگ‌های محبوب</string>
+    <string name="comic_filter_parody">پارودی</string>
+    <string name="comic_filter_character">شخصیت</string>
+    <string name="comic_filter_artist">هنرمند</string>
+    <string name="comic_filter_all_tags">همه تگ‌ها و دسته‌ها</string>
+    <string name="comic_vocabulary_search_hint">جستجوی تگ، پارودی، شخصیت یا هنرمند</string>
+    <string name="comic_vocabulary_loading">در حال آوردن تگ‌ها…</string>
+    <string name="comic_vocabulary_empty">تگی پیدا نشد</string>
     <string name="comic_chapters">فصل‌ها</string>
     <string name="comic_chapters_count">%1$s فصل</string>
     <string name="comic_pages_count">%1$s صفحه</string>
