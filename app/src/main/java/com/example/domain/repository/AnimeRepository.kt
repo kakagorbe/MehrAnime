@@ -84,6 +84,9 @@ interface AnimeRepository {
   suspend fun searchAdultCatalog(
     query: String,
     genres: Set<String>,
+    // fix199 work8: picked Hanime brands (the hentai channel
+    // group); empty = no brand restriction.
+    brands: Set<String> = emptySet(),
   ): NetworkResult<com.example.data.remote.adult.AdultSearchOutcome>
 
   /**
@@ -120,6 +123,9 @@ interface AnimeRepository {
     genres: Set<String>,
     countries: Set<String>,
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
+    // fix199 work8: picked channels restrict to their listings.
+    channels: Set<com.example.data.remote.adult.AdultChannelOption> =
+      emptySet(),
     // Staged loading: merged snapshot as each source lands.
     onPartial: ((List<Anime>) -> Unit)? = null,
     // Background title strengthening: batches of shown cards
@@ -141,6 +147,8 @@ interface AnimeRepository {
     countries: Set<String>,
     page: Int,
     sources: Set<com.example.data.remote.adult.SexVideoSource> = emptySet(),
+    channels: Set<com.example.data.remote.adult.AdultChannelOption> =
+      emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
@@ -198,6 +206,8 @@ interface AnimeRepository {
     query: String,
     selected: List<com.example.data.remote.adult.AnimationVocabularyOption>,
     page: Int,
+    channels: Set<com.example.data.remote.adult.AdultChannelOption> =
+      emptySet(),
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<com.example.data.remote.adult.SexVideoSearchOutcome>
@@ -215,6 +225,14 @@ interface AnimeRepository {
   suspend fun suggestAnimationVocabulary(
     query: String,
   ): List<com.example.data.remote.adult.AnimationVocabularyOption>
+
+  /** fix199 work8: sex-video channel vocabulary (cached). */
+  suspend fun sexVideoChannelVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption>
+
+  /** fix199 work8: animation channel/creator vocabulary. */
+  suspend fun animationChannelVocabulary():
+    List<com.example.data.remote.adult.AdultChannelOption>
 
   /** 1.0.17: true when the adult sources answer from this network. */
   suspend fun probeAdultReachability(): Boolean
@@ -445,13 +463,14 @@ interface AnimeRepository {
   ): NetworkResult<ResolvedStreamsResult>
 
   /**
-   * 1.0.2: stores a "broken link" report for an episode that would not play.
-   * The implementation only inserts a row into the local `broken_link_reports`
-   * table — there is NO server receiving these reports (yet): they stay on
-   * the user's phone and there is no admin view for them. [sourceName] is
-   * internal only and must never be shown in the UI (source names are not
-   * named in the app). Callers (player / details) pass the source that was
-   * active when playback failed, or null when unknown.
+   * Stores a "broken link" report for an episode that would not play:
+   * a row in the local `broken_link_reports` table, plus a queued
+   * delivery to Amin on Telegram through the subscription Worker
+   * (ReportSender; no bot token in the app). [sourceName] is internal
+   * only and must never be shown in the UI (source names are not named
+   * in the app) — it is sent only inside Amin's own report message.
+   * Callers (player / details) pass the source that was active when
+   * playback failed, or null when unknown.
    */
   suspend fun reportBrokenLink(
     animeId: Int,
