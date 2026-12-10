@@ -700,6 +700,40 @@ class AdultResolver(
     List<AdultChannelOption> =
     sexVideo?.channelVocabulary() ?: emptyList()
 
+  /** fix203: live sex-video channel/model suggestions. */
+  suspend fun suggestSexVideoChannels(
+    query: String,
+  ): List<AdultChannelOption> =
+    sexVideo?.channelSuggestions(query) ?: emptyList()
+
+  /** fix203: live animation model/channel suggestions. */
+  suspend fun suggestAnimationChannels(
+    query: String,
+  ): List<AdultChannelOption> =
+    animation?.suggestChannels(query) ?: emptyList()
+
+  /** fix203: Oppai studio vocabulary (hentai channel group). */
+  suspend fun hentaiStudioVocabulary():
+    List<AdultChannelOption> =
+    oppaiStream?.fetchStudios()
+      ?.map { AdultChannels.studioOption(it) }
+      ?.let { AdultChannels.clean(it) }
+      ?: emptyList()
+
+  // fix203 bridges for ChannelSuggest.oppaiStudioRows.
+  internal val oppaiStreamClient: OppaiStreamApiClient?
+    get() = oppaiStream
+
+  internal fun registerFallbackEntry(
+    entry: HentaiFallbackEntry,
+  ): HentaiFallbackEntry = registerFallback(entry)
+
+  internal fun saveFallbackRegistry() = saveFallbackRegistryToDisk()
+
+  internal fun fallbackEntryToAnime(
+    entry: HentaiFallbackEntry,
+  ): Anime = entry.toAnime()
+
   private suspend fun fetchAnimationDetails(
     entry: HentaiFallbackEntry,
   ): NetworkResult<Anime> {
@@ -1245,6 +1279,9 @@ class AdultResolver(
     query: String,
     genres: Set<String>,
     brands: Set<String> = emptySet(),
+    // fix203: picked Oppai studios (hentai channel group);
+    // their episode rows union with the Hanime brand rows.
+    studios: Set<String> = emptySet(),
   ): NetworkResult<AdultSearchOutcome> {
     return try {
       val items =
@@ -1341,7 +1378,9 @@ class AdultResolver(
         }
       NetworkResult.Success(
         AdultSearchOutcome(
-          results = sorted.map { it.toAnime() },
+          results =
+            sorted.map { it.toAnime() } +
+              oppaiStudioRows(studios, query, genres),
           genreCounts = genreCounts,
           brandCounts = brandCounts,
         ),
