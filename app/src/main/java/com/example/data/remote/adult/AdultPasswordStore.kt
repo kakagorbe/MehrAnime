@@ -43,8 +43,33 @@ class AdultPasswordStore {
    * read the same flag, so unlocking once unlocks both for the
    * session; closing the app locks both again.
    */
-  var isUnlockedThisSession: Boolean = false
+  private var unlocked: Boolean = false
+
+  /**
+   * fix209 workA: when the subscription unlock ends (epoch ms);
+   * null for the fixed password (no expiry) or a Worker answer
+   * without an expiry. The entered key itself is never kept.
+   */
+  var unlockExpiresAtMs: Long? = null
     private set
+
+  val isUnlockedThisSession: Boolean
+    get() = unlocked && !isSubscriptionExpired()
+
+  /** True when a subscription unlock has run out. */
+  fun isSubscriptionExpired(
+    nowMs: Long = System.currentTimeMillis(),
+  ): Boolean {
+    val expiresAt = unlockExpiresAtMs ?: return false
+    return unlocked && nowMs >= expiresAt
+  }
+
+  /** Lock again (subscription expiry); fixed unlocks unaffected
+   *  unless this is called explicitly. */
+  fun lock() {
+    unlocked = false
+    unlockExpiresAtMs = null
+  }
 
   /**
    * 1.0.53: the subscription Worker. [SubscriptionKeyChecker] does
@@ -70,13 +95,27 @@ class AdultPasswordStore {
   suspend fun verifyPasswordOrSubscription(password: String): PasswordCheckOutcome {
     if (verify(password)) return PasswordCheckOutcome.OK
     if (!isSubscriptionConfigured) return PasswordCheckOutcome.WRONG
-    return when (subscriptionChecker.check(SUBSCRIPTION_URLS, password)) {
-      SubscriptionCheckResult.VALID -> {
-        isUnlockedThisSession = true
-        PasswordCheckOutcome.OK
+    return when (
+      val result = subscriptionChecker.check(SUBSCRIPTION_URLS, password)
+    ) {
+      is SubscriptionCheckResult.Valid -> {
+        val expiresAt = result.expiresAtMs
+        if (expiresAt != null &&
+          expiresAt <= System.currentTimeMillis()
+        ) {
+          // Worker said valid but already expired (clock skew /
+          // just ran out): never unlock into an instant re-lock.
+          PasswordCheckOutcome.SUBSCRIPTION_INVALID
+        } else {
+          unlocked = true
+          unlockExpiresAtMs = expiresAt
+          PasswordCheckOutcome.OK
+        }
       }
-      SubscriptionCheckResult.INVALID -> PasswordCheckOutcome.SUBSCRIPTION_INVALID
-      SubscriptionCheckResult.UNREACHABLE -> PasswordCheckOutcome.UNREACHABLE
+      SubscriptionCheckResult.Invalid ->
+        PasswordCheckOutcome.SUBSCRIPTION_INVALID
+      SubscriptionCheckResult.Unreachable ->
+        PasswordCheckOutcome.UNREACHABLE
     }
   }
 
@@ -88,7 +127,11 @@ class AdultPasswordStore {
         actualHex.toByteArray(Charsets.UTF_8),
         EXPECTED_HASH_HEX.toByteArray(Charsets.UTF_8),
       )
-    if (ok) isUnlockedThisSession = true
+    if (ok) {
+      unlocked = true
+      // Fixed password: no expiry, even over an old subscription.
+      unlockExpiresAtMs = null
+    }
     return ok
   }
 
