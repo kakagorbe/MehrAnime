@@ -55,6 +55,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.R
+import com.example.data.remote.adult.AdultChannelOption
+import com.example.data.remote.adult.AdultChannels
 import com.example.data.remote.adult.AnimationVocabularyGroup
 import com.example.data.remote.adult.AnimationVocabularyOption
 import com.example.data.remote.adult.SexVideoGenres
@@ -324,6 +326,10 @@ fun AdultSearchScreen(
               },
           )
           }
+          // fix199 work8: the channel/creator group on every
+          // video tab — Hanime brands / sex-video channels /
+          // animation creators (vocabulary switches by tab).
+          ChannelFilterGroup(uiState = uiState, viewModel = viewModel)
           // 1.0.35: the country group exists ONLY on the sex-video tab —
           // hentai carries no country data, so it is hidden there rather
           // than faked. The 18 countries are the proven nationality
@@ -388,7 +394,7 @@ fun AdultSearchScreen(
       }
     }
 
-    if (uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty() || uiState.isSourceFilterActive) {
+    if (uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty() || uiState.isSourceFilterActive || uiState.selectedChannels.isNotEmpty()) {
       val chips =
         uiState.selectedGenres.sorted().map { tag ->
           ActiveFilterChip(
@@ -420,7 +426,19 @@ fun AdultSearchScreen(
               label = sexVideoSourceDisplayName(source),
               onRemove = { viewModel.removeSource(source) },
             )
-          }
+          } +
+          // fix199 work8: one removable chip per picked channel.
+          // The label is the channel name alone — the site name
+          // stays inside the filter sheet (standing rule).
+          uiState.selectedChannels
+            .sortedBy { it.label.lowercase() }
+            .map { channel ->
+              ActiveFilterChip(
+                key = "channel_${channel.key}",
+                label = channel.label,
+                onRemove = { viewModel.removeChannel(channel) },
+              )
+            }
       ActiveFilterChips(
         chips = chips,
         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
@@ -464,6 +482,7 @@ fun AdultSearchScreen(
             uiState.selectedGenres,
             uiState.selectedCountries,
             uiState.selectedSources,
+            uiState.selectedChannels,
           ),
       )
     Box(
@@ -518,7 +537,9 @@ fun AdultSearchScreen(
 
         uiState.results.isEmpty() -> {
           val hasFilters =
-            uiState.selectedGenres.isNotEmpty() || uiState.selectedCountries.isNotEmpty()
+            uiState.selectedGenres.isNotEmpty() ||
+              uiState.selectedCountries.isNotEmpty() ||
+              uiState.selectedChannels.isNotEmpty()
           MehrLottieEmptyState(
             title = stringResource(R.string.search_empty_title),
             subtitle = stringResource(R.string.search_empty_subtitle),
@@ -555,9 +576,9 @@ fun AdultSearchScreen(
               // the full title (the poster grid cut it to 2 lines).
               itemsIndexed(
                 items = uiState.results,
-                key = { _, anime -> "adult_wide_${anime.id}" },
+                key = { _, anime -> "adult_wide_${uiState.tab.name}_${anime.id}" },
               ) { _, anime ->
-                val sharedKey = "adult_search_poster_${anime.id}"
+                val sharedKey = "adult_search_${uiState.tab.name}_poster_${anime.id}"
                 AnimationWideCard(
                   anime = anime,
                   sharedKey = sharedKey,
@@ -571,14 +592,14 @@ fun AdultSearchScreen(
             val rows = uiState.results.chunked(3)
             itemsIndexed(
               items = rows,
-              key = { _, row -> "adult_search_grid_${row.first().id}_${row.sumOf { it.id }}" },
+              key = { _, row -> "adult_search_grid_${uiState.tab.name}_" + row.joinToString("_") { it.id.toString() } },
             ) { _, rowItems ->
               Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
               ) {
                 rowItems.forEach { anime ->
-                  val sharedKey = "adult_search_poster_${anime.id}"
+                  val sharedKey = "adult_search_${uiState.tab.name}_poster_${anime.id}"
                   AnimePosterGridCard(
                     anime = anime,
                     showEpisodeBadge = false,
@@ -620,6 +641,72 @@ private fun animationOptionItem(
     onToggle = onToggle,
     searchText = option.searchText,
   )
+
+/**
+ * fix199 work8: the «چنل» trigger group, shared by the three
+ * video tabs. Options are the tab's real channel vocabulary
+ * (Hanime brands with catalog counts / sex-video channel
+ * indexes / animation creators), searched locally inside the
+ * trigger like every other group. The site name rides the
+ * chip label ONLY here in the sheet, so two same-named
+ * channels from different sources stay distinguishable;
+ * active chips outside show the channel name alone.
+ * Picked-but-unlisted options stay pinned at the top so a
+ * selection never becomes invisible.
+ */
+@Composable
+private fun ChannelFilterGroup(
+  uiState: AdultSearchUiState,
+  viewModel: AdultSearchViewModel,
+) {
+  val vocabulary: List<AdultChannelOption> =
+    when (uiState.tab) {
+      AdultSearchTab.HENTAI ->
+        uiState.brandCounts.map {
+          AdultChannels.brandOption(it.tag, it.count)
+        }
+      AdultSearchTab.SEX_VIDEO -> uiState.sexChannelVocabulary
+      AdultSearchTab.ANIMATION ->
+        uiState.animationChannelVocabulary
+      AdultSearchTab.COMIC -> emptyList()
+    }
+  val listedKeys = vocabulary.map { it.key }.toSet()
+  val pinned =
+    uiState.draftChannels.filter { it.key !in listedKeys }
+  val options = pinned + vocabulary
+  FilterTriggerGroup(
+    title = stringResource(R.string.adult_search_filter_channel),
+    icon = FilterTriggerIcon.SOURCE,
+    selectedCount = uiState.draftChannels.size,
+    stateKey = "adult_channel_${uiState.tab.name.lowercase()}",
+    searchHint =
+      stringResource(R.string.adult_search_filter_channel_hint),
+    emptyText =
+      stringResource(R.string.adult_search_no_channels),
+    isLoading = uiState.isChannelVocabularyLoading,
+    loadingText =
+      stringResource(R.string.adult_search_channels_loading),
+    maxVisibleItems = 80,
+    items =
+      options.map { option ->
+        FilterSheetItem(
+          key = option.key,
+          label =
+            if (uiState.tab == AdultSearchTab.HENTAI) {
+              option.label
+            } else {
+              option.label + " · " + option.sourceLabel
+            },
+          count = option.count,
+          selected = option in uiState.draftChannels,
+          onToggle = { viewModel.toggleDraftChannel(option) },
+          searchText =
+            option.label + " " + option.sourceLabel + " " +
+              option.slug.replace('-', ' '),
+        )
+      },
+  )
+}
 
 @Composable
 private fun AnimationFilterGroups(
