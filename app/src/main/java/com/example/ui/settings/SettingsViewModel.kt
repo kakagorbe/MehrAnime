@@ -7,15 +7,11 @@ import androidx.lifecycle.viewModelScope
 import coil.annotation.ExperimentalCoilApi
 import coil.imageLoader
 import com.example.R
+import com.example.data.remote.common.AdultWorkerManager
 import com.example.data.remote.common.ConnectivityProbe
+import com.example.data.remote.common.VpnDetector
 import com.example.data.remote.common.ConnectivityProbeResult
-import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.NetworkResult
-import com.example.data.remote.common.ProxyEndpoint
-import com.example.data.remote.common.ProxyTester
-import com.example.data.remote.common.ProxyTestOutcome
-import com.example.data.remote.common.ZeusProxyList
-import kotlinx.coroutines.Job
 import com.example.domain.model.AppAudioLanguage
 import com.example.domain.model.AppFontStyle
 import com.example.domain.model.AppLanguage
@@ -77,50 +73,9 @@ class SettingsViewModel(
   private val _isTestingConnectivity = MutableStateFlow(false)
   val isTestingConnectivity: StateFlow<Boolean> = _isTestingConnectivity.asStateFlow()
 
-  // 1.0.41: ZEUS backup-proxy list for the picked country (cached
-  // list first, refreshed on demand). Empty = not loaded yet.
-  private val _backupProxies = MutableStateFlow<List<ProxyEndpoint>>(emptyList())
-  val backupProxies: StateFlow<List<ProxyEndpoint>> = _backupProxies.asStateFlow()
-
-  private val _isLoadingBackupList = MutableStateFlow(false)
-  val isLoadingBackupList: StateFlow<Boolean> = _isLoadingBackupList.asStateFlow()
-
-  private val _backupListError = MutableStateFlow(false)
-  val backupListError: StateFlow<Boolean> = _backupListError.asStateFlow()
-
-  // 1.0.41: best-proxy test result. 1.0.62: the test NO LONGER
-  // auto-applies anything — it fills bestProxies (top 3, see below)
-  // and the user taps a row to apply it (Amin's call, 2026-12-05,
-  // reversing the 1.0.41 "only the winner" call).
-  sealed interface ProxyTestUiState {
-    data object Idle : ProxyTestUiState
-
-    data object Testing : ProxyTestUiState
-
-    data class Done(val message: String, val success: Boolean) : ProxyTestUiState
-  }
-
-  private val _proxyTestState = MutableStateFlow<ProxyTestUiState>(ProxyTestUiState.Idle)
-  val proxyTestState: StateFlow<ProxyTestUiState> = _proxyTestState.asStateFlow()
-
-  private var proxyTestJob: Job? = null
-
-  // 1.0.62: top-3 healthy backups from the last best-proxy test,
-  // excluding the currently active proxy. Empty = no test yet, or
-  // no healthy backup. Cleared when a new test starts; a row leaves
-  // the list once the user applies it.
-  private val _bestProxies = MutableStateFlow<List<ProxyTestOutcome>>(emptyList())
-  val bestProxies: StateFlow<List<ProxyTestOutcome>> = _bestProxies.asStateFlow()
-
-  // 1.0.45: single-proxy test result — the same Idle/Testing/Done
-  // shape as the best-proxy test, but a SEPARATE state, so the two
-  // buttons never overwrite each other's result line.
-  private val _singleProxyTestState =
-    MutableStateFlow<ProxyTestUiState>(ProxyTestUiState.Idle)
-  val singleProxyTestState: StateFlow<ProxyTestUiState> =
-    _singleProxyTestState.asStateFlow()
-
-  private var singleProxyTestJob: Job? = null
+  // Adult traffic (Worker): switch-in-progress flag for Settings.
+  private val _isSwitchingWorker = MutableStateFlow(false)
+  val isSwitchingWorker: StateFlow<Boolean> = _isSwitchingWorker.asStateFlow()
 
   // M-P11: one slot of buffer so an event emitted before the screen starts
   // collecting (e.g. right after a rotation) is not lost.
@@ -240,76 +195,37 @@ class SettingsViewModel(
     viewModelScope.launch { settingsRepository.updatePlaybackSource4Enabled(enabled) }
   }
 
-  // 1.0.41: adult proxy (Adults section only) — toggle + address.
-  fun setAdultProxyEnabled(enabled: Boolean) {
-    viewModelScope.launch { settingsRepository.updateAdultProxyEnabled(enabled) }
-  }
-
-  fun setAdultProxyAddress(address: String) {
-    viewModelScope.launch { settingsRepository.updateAdultProxyAddress(address) }
-  }
-
-  // 1.0.41: ZEUS backup proxies — country + pinned backup ("" = Auto).
-  // MainShell picks a new country/selection up into the holder (and
-  // the WebView override) automatically; the list itself is pushed
-  // to the holder by loadBackupList below.
-  fun setBackupCountry(country: String) {
+  /** Refreshes IP/VPN status + worker list for the Settings section. */
+  fun refreshAdultTrafficStatus() {
     viewModelScope.launch {
-      val code = country.trim().uppercase()
-      settingsRepository.updateBackupProxyCountry(code)
-      loadBackupList(code, refresh = true)
+      launch { VpnDetector.refreshIfStale(force = true) }
+      AdultWorkerManager.refreshList()
     }
   }
 
-  fun setBackupSelection(selection: String) {
-    viewModelScope.launch { settingsRepository.updateBackupProxySelection(selection.trim()) }
-  }
-
-  // 1.0.43: automatic VPN detection — MainShell picks the flip up
-  // into the holder (and clears the bypass when it turns OFF).
-  fun setAutoDetectVpn(enabled: Boolean) {
-    viewModelScope.launch { settingsRepository.updateAutoDetectVpn(enabled) }
-  }
-
-  /**
-   * 1.0.41: loads the picked country's backup list — the cached file
-   * first (instant, offline), then a network refresh when asked or
-   * when there is no cache. A failed refresh keeps the cached list
-   * (if any) and flags the error; the user can retry. Never throws.
-   */
-  fun loadBackupList(country: String, refresh: Boolean) {
+  /** Picks a different healthy worker (never shows which one). */
+  fun switchWorker() {
+    if (_isSwitchingWorker.value) return
+    _isSwitchingWorker.value = true
     viewModelScope.launch {
-      if (_isLoadingBackupList.value) return@launch
-      _isLoadingBackupList.value = true
-      _backupListError.value = false
       try {
-        val cached = withContext(Dispatchers.IO) { ZeusProxyList.loadCached(appContext, country) }
-        if (cached != null) {
-          _backupProxies.value = cached
-          NetworkModule.updateBackupProxies(cached)
-        }
-        if (refresh || cached == null) {
-          val fresh =
-            ZeusProxyList.fetchCountry(
-              appContext,
-              country,
-              NetworkModule.provideStreamingOkHttpClient(),
-            )
-          _backupProxies.value = fresh
-          NetworkModule.updateBackupProxies(fresh)
-        }
+        val switched = AdultWorkerManager.switchWorker()
+        _events.emit(
+          appContext.getString(
+            if (switched) R.string.settings_adult_traffic_switched
+            else R.string.settings_adult_traffic_switch_failed,
+          ),
+        )
       } catch (e: CancellationException) {
         throw e
       } catch (_: Exception) {
-        _backupListError.value = true
+        _events.emit(
+          appContext.getString(R.string.settings_adult_traffic_switch_failed),
+        )
       } finally {
-        _isLoadingBackupList.value = false
+        _isSwitchingWorker.value = false
       }
     }
-  }
-
-  fun refreshBackupList() {
-    loadBackupList(settings.value.backupProxyCountry, refresh = true)
   }
 
   @OptIn(ExperimentalCoilApi::class)
@@ -379,204 +295,6 @@ class SettingsViewModel(
         _isTestingConnectivity.value = false
       }
     }
-  }
-
-  /**
-   * 1.0.41: best-proxy test. Tests the primary + the picked
-   * country's list concurrently (a real request through each proxy,
-   * 4 s each). The primary wins ties. When nothing works, the
-   * previous active proxy stays and the failure is reported honestly.
-   * A second tap while testing is ignored; leaving the screen cancels
-   * the job (onCleared).
-   * 1.0.62: the test NO LONGER applies anything itself. It fills
-   * [bestProxies] with the 3 fastest healthy backups except the
-   * currently active proxy ([ProxyTester.pickTop3]) and the user taps
-   * a row to apply it ([applyBestProxy]). The "primary is fastest"
-   * message stays, but the selection is left untouched.
-   */
-  fun runBestProxyTest() {
-    if (_proxyTestState.value == ProxyTestUiState.Testing) return
-    proxyTestJob?.cancel()
-    proxyTestJob =
-      viewModelScope.launch {
-        _proxyTestState.value = ProxyTestUiState.Testing
-        _bestProxies.value = emptyList()
-        try {
-          val s = settings.value
-          val primary = ProxyEndpoint.parse(s.adultProxyAddress)
-          var list = _backupProxies.value
-          if (list.isEmpty()) {
-            list =
-              runCatching {
-                ZeusProxyList.fetchCountry(
-                  appContext,
-                  s.backupProxyCountry,
-                  NetworkModule.provideStreamingOkHttpClient(),
-                )
-              }.getOrNull()
-                ?: withContext(Dispatchers.IO) {
-                  ZeusProxyList.loadCached(appContext, s.backupProxyCountry)
-                }
-                ?: emptyList()
-            if (list.isNotEmpty()) {
-              _backupProxies.value = list
-              NetworkModule.updateBackupProxies(list)
-            }
-          }
-          val candidates = listOfNotNull(primary) + list
-          if (candidates.isEmpty()) {
-            _proxyTestState.value =
-              ProxyTestUiState.Done(
-                appContext.getString(R.string.settings_backup_test_none),
-                false,
-              )
-            return@launch
-          }
-          val outcomes = ProxyTester.testProxies(candidates)
-          val best = ProxyTester.pickBest(primary, outcomes)
-          if (best == null) {
-            _proxyTestState.value =
-              ProxyTestUiState.Done(
-                appContext.getString(R.string.settings_backup_test_none),
-                false,
-              )
-            return@launch
-          }
-          // 1.0.62: the test only MEASURES — the active proxy is left
-          // untouched until the user taps a row (see applyBestProxy).
-          val active = ProxyEndpoint.parse(s.backupProxySelection) ?: primary
-          _bestProxies.value = ProxyTester.pickTop3(active, outcomes)
-          val latency = outcomes.firstOrNull { it.endpoint == best }?.latencyMs ?: 0L
-          if (best == primary) {
-            _proxyTestState.value =
-              ProxyTestUiState.Done(
-                appContext.getString(R.string.settings_backup_test_primary, latency),
-                true,
-              )
-          } else {
-            _proxyTestState.value =
-              ProxyTestUiState.Done(
-                appContext.getString(
-                  R.string.settings_backup_test_top,
-                  ZeusProxyList.countryName(s.backupProxyCountry),
-                  latency,
-                ),
-                true,
-              )
-          }
-        } catch (e: CancellationException) {
-          _proxyTestState.value = ProxyTestUiState.Idle
-          throw e
-        } catch (_: Exception) {
-          _proxyTestState.value =
-            ProxyTestUiState.Done(
-              appContext.getString(R.string.settings_backup_test_none),
-              false,
-            )
-        }
-      }
-  }
-
-  /**
-   * 1.0.62: applies one of the top-3 rows the user tapped. A backup
-   * endpoint is pinned first in the chain; tapping the primary
-   * switches back to Auto (primary first). The tapped row leaves the
-   * list, and the result line confirms the apply. This is the ONLY
-   * place a best-proxy test result changes the active proxy — the
-   * test itself never applies anything anymore.
-   */
-  fun applyBestProxy(outcome: ProxyTestOutcome) {
-    val primary = ProxyEndpoint.parse(settings.value.adultProxyAddress)
-    if (outcome.endpoint == primary) {
-      setBackupSelection("")
-    } else {
-      setBackupSelection(outcome.endpoint.toUrl())
-    }
-    _bestProxies.value = _bestProxies.value.filter { it.endpoint != outcome.endpoint }
-    _proxyTestState.value =
-      ProxyTestUiState.Done(
-        appContext.getString(
-          R.string.settings_backup_applied,
-          outcome.endpoint.masked(),
-          outcome.latencyMs ?: 0L,
-        ),
-        true,
-      )
-  }
-
-  /**
-   * 1.0.45: tests the proxy address AS TYPED in the field — what
-   * the user sees is what gets tested, even before it is saved.
-   * An unparsable draft reports the invalid-address message and
-   * never runs a test. This never changes the saved address or
-   * the active proxy; it only reports working + ms, or failed.
-   * A second tap while testing is ignored; leaving the screen
-   * cancels the job (onCleared).
-   */
-  fun runSingleProxyTest(draftAddress: String) {
-    if (_singleProxyTestState.value == ProxyTestUiState.Testing) return
-    val endpoint = ProxyEndpoint.parse(draftAddress.trim())
-    if (endpoint == null) {
-      _singleProxyTestState.value =
-        ProxyTestUiState.Done(
-          appContext.getString(R.string.settings_adult_proxy_address_invalid),
-          false,
-        )
-      return
-    }
-    singleProxyTestJob?.cancel()
-    singleProxyTestJob =
-      viewModelScope.launch {
-        _singleProxyTestState.value = ProxyTestUiState.Testing
-        try {
-          // 1.0.64: the probe MUST run on Dispatchers.IO — testOne
-          // does a BLOCKING OkHttp execute(); on viewModelScope's
-          // Main it threw NetworkOnMainThreadException on EVERY tap
-          // (a RuntimeException, so testOne's generic catch reported
-          // it as "unreachable"). The best test never hit this:
-          // testProxies runs each probe in async(Dispatchers.IO).
-          val outcome = withContext(Dispatchers.IO) { ProxyTester.testSingle(endpoint) }
-          _singleProxyTestState.value =
-            if (outcome.latencyMs != null) {
-              ProxyTestUiState.Done(
-                appContext.getString(
-                  R.string.settings_proxy_test_single_ok,
-                  endpoint.masked(),
-                  outcome.latencyMs,
-                ),
-                true,
-              )
-            } else {
-              ProxyTestUiState.Done(
-                appContext.getString(
-                  R.string.settings_proxy_test_single_failed,
-                  endpoint.masked(),
-                  outcome.error ?: "unreachable",
-                ),
-                false,
-              )
-            }
-        } catch (e: CancellationException) {
-          _singleProxyTestState.value = ProxyTestUiState.Idle
-          throw e
-        } catch (_: Exception) {
-          _singleProxyTestState.value =
-            ProxyTestUiState.Done(
-              appContext.getString(
-                R.string.settings_proxy_test_single_failed,
-                endpoint.masked(),
-                "unreachable",
-              ),
-              false,
-            )
-        }
-      }
-  }
-
-  override fun onCleared() {
-    proxyTestJob?.cancel()
-    singleProxyTestJob?.cancel()
-    super.onCleared()
   }
 
   @OptIn(ExperimentalCoilApi::class)
