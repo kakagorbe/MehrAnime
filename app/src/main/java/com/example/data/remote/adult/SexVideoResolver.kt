@@ -384,7 +384,9 @@ class SexVideoResolver(
   /** fix203: live channel/model suggestions by typed name. */
   suspend fun channelSuggestions(
     query: String,
-  ): List<AdultChannelOption> = apiClient.suggestChannels(query)
+    onPart: ((List<AdultChannelOption>) -> Unit)? = null,
+  ): List<AdultChannelOption> =
+    apiClient.suggestChannels(query, onPart)
 
   suspend fun fetchFeeds(
     forceRefresh: Boolean = false,
