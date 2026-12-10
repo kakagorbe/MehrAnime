@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import com.example.R
 import com.squareup.moshi.JsonDataException
 import com.squareup.moshi.JsonEncodingException
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -17,6 +18,7 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okio.Buffer
 import retrofit2.HttpException
 
 sealed interface NetworkResult<out T> {
@@ -192,6 +194,52 @@ suspend fun OkHttpClient.fetchTextCancellable(request: Request): String =
       if (!it.isSuccessful) throw HttpStatusException(it.code)
       val body = it.body?.string().orEmpty()
       if (body.isBlank()) throw IllegalStateException("Empty response body (HTTP ${it.code})")
+      body
+    }
+  }
+
+/**
+ * fix207: like [fetchTextCancellable], but a connection that
+ * dies mid-body returns the bytes already read instead of
+ * throwing them away. Large profile pages (Pornhub model
+ * pages are ~730 KB) are truncated often enough on real
+ * paths (worker relay, VPN exit) that OkHttp's body.string()
+ * ProtocolException discarded attempt after attempt even
+ * though the partial page already carried the canonical,
+ * the h1 and every video link (live-probed 2026-12-10:
+ * partial 620 KB of the NTR Anime model page held all 63
+ * viewkeys). Only a blank partial rethrows. The cap keeps
+ * a runaway body from buffering without bound.
+ */
+suspend fun OkHttpClient.fetchTextPartialCancellable(
+  request: Request,
+): String =
+  enqueueCancellable(request) { response ->
+    response.use {
+      if (!it.isSuccessful) throw HttpStatusException(it.code)
+      val source = it.body?.source()
+        ?: throw IllegalStateException(
+          "Empty response body (HTTP ${it.code})",
+        )
+      val out = ByteArrayOutputStream()
+      val buffer = Buffer()
+      try {
+        while (out.size() < 4_000_000) {
+          // read() returns -1 at end; readByteArray(n) would
+          // throw EOF on the final short chunk and lose it.
+          val read = source.read(buffer, 65_536L)
+          if (read == -1L) break
+          out.write(buffer.readByteArray())
+        }
+      } catch (e: IOException) {
+        if (out.size() == 0) throw e
+      }
+      val body = out.toString("UTF-8")
+      if (body.isBlank()) {
+        throw IllegalStateException(
+          "Empty response body (HTTP ${it.code})",
+        )
+      }
       body
     }
   }
