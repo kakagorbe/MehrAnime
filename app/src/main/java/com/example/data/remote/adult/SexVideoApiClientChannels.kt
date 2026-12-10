@@ -274,7 +274,13 @@ suspend fun SexVideoApiClient.fetchChannelPage(
     SexVideoSource.EPORNER ->
       parseEpornerAnimationCards(
         fetchText(
-          if (safePage <= 1) {
+          if (option.kind == "pornstar") {
+            if (safePage <= 1) {
+              "https://www.eporner.com/pornstar/$slug/"
+            } else {
+              "https://www.eporner.com/pornstar/$slug/$safePage/"
+            }
+          } else if (safePage <= 1) {
             "https://www.eporner.com/channel/$slug/"
           } else {
             "https://www.eporner.com/channel/$slug/$safePage/"
@@ -295,15 +301,34 @@ suspend fun SexVideoApiClient.fetchChannelPage(
     SexVideoSource.XHAMSTER ->
       parseXHamsterObjects(
         fetchText(
-          "https://xhamster.com/channels/$slug?page=$safePage",
+          when (option.kind) {
+            "pornstar" ->
+              "https://xhamster.com/pornstars/$slug" +
+                if (safePage > 1) "/$safePage" else ""
+            "creator" ->
+              "https://xhamster.com/creators/$slug" +
+                if (safePage > 1) "/$safePage" else ""
+            else ->
+              "https://xhamster.com/channels/$slug" +
+                if (safePage > 1) "/$safePage" else ""
+          },
         ),
       )
     SexVideoSource.PORNTREX ->
-      // Verified live 2026-12-10: /channels/<slug>/2/ 404s and
-      // ?page=2 returns page 1 unchanged — the channel listing
-      // is one big page (~78 cards). Page 2+ is honestly empty
-      // so paging ends instead of repeating page 1 forever.
-      if (safePage > 1) {
+      // Verified live 2026-12-10: channel listing is one big
+      // page (no paging); model listing pages at
+      // /models/<slug>/<n>/ with fresh cards.
+      if (option.kind == "model") {
+        parsePornTrexCards(
+          fetchText(
+            if (safePage <= 1) {
+              "https://www.porntrex.com/models/$slug/"
+            } else {
+              "https://www.porntrex.com/models/$slug/$safePage/"
+            },
+          ),
+        )
+      } else if (safePage > 1) {
         emptyList()
       } else {
         parsePornTrexCards(
@@ -333,6 +358,24 @@ suspend fun SexVideoApiClient.fetchChannelPage(
           "https://www.tnaflix.com/channel/$slug?page=$safePage",
         ),
       )
+    SexVideoSource.XVIDEOS ->
+      // Live-probed: pornstar/model pages carry the latest 8
+      // server cards, no server paging — page 2+ honestly
+      // empty. Channel/uploader listings are JS-loaded.
+      if (safePage > 1) {
+        emptyList()
+      } else {
+        parseXVideosCards(
+          fetchText(
+            if (option.kind == "model") {
+              "https://www.xvideos.com/models/$slug"
+            } else {
+              "https://www.xvideos.com/pornstars/$slug"
+            },
+          ),
+          SexVideoSource.XVIDEOS,
+        )
+      }
     else -> emptyList()
   }
 }
