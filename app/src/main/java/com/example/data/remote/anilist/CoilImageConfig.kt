@@ -121,7 +121,7 @@ object CoilImageConfig {
                   finalResult = chain.proceed(lastAttempt)
                 }
                 // 1.0.43: one retry of the last URL on a network
-                // failure — a slow proxy drops image requests
+                // failure — a slow worker drops image requests
                 // transiently, and a second attempt often lands.
                 // Bounded to one retry: the interceptor chain is
                 // linear, so re-proceeding never re-enters this
