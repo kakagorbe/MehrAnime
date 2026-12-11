@@ -1,9 +1,15 @@
 package com.example.data.remote.adult
 
 import com.example.data.remote.common.AdultContentBlacklist
+import com.example.data.remote.common.DiagLogger
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -44,21 +50,37 @@ import org.jsoup.Jsoup
 //
 // Details-page only: one bounded fetch when the card is
 // incomplete, session-cached (positive and negative, gate
-// answers excluded). Lists never wait on this.
+// answers excluded). fix215 also reuses it, short-capped
+// and budgeted, for multi-genre proof (bottom of file).
 // ------------------------------------------------------------------
 private val detailsCacheLock = Any()
 private val detailsCache = LinkedHashMap<String, SexVideoItem?>()
 
-suspend fun SexVideoApiClient.fetchVideoDetails(item: SexVideoItem): SexVideoItem? {
+suspend fun SexVideoApiClient.fetchVideoDetails(
+  item: SexVideoItem,
+  // fix215: the multi-genre verification passes a short
+  // per-fetch cap; the details screen keeps the default.
+  timeoutMs: Long = SexVideoApiClient.DETAILS_FETCH_TIMEOUT_MS,
+): SexVideoItem? {
   if (item.isDetailsComplete()) return item
   val key = titleCacheKey(item) ?: return null
   synchronized(detailsCacheLock) {
-    if (key in detailsCache) return detailsCache[key]
+    if (key in detailsCache) {
+      val cached = detailsCache[key]
+      // fix215: a cached null / tagless card is "unknown"
+      // for verification — a short-cap call refetches
+      // instead of dropping the card on a stale failure.
+      if (timeoutMs >= SexVideoApiClient.DETAILS_FETCH_TIMEOUT_MS ||
+        (cached != null && cached.tags.isNotEmpty())
+      ) {
+        return cached
+      }
+    }
   }
   var botResponse = false
   val enriched =
     try {
-      withTimeoutOrNull(SexVideoApiClient.DETAILS_FETCH_TIMEOUT_MS) {
+      withTimeoutOrNull(timeoutMs) {
         var html = fetchDetailsPage(item)
         if (isBotPage(html)) {
           // Gate/lite answers are unstable (fix208): one
@@ -74,7 +96,15 @@ suspend fun SexVideoApiClient.fetchVideoDetails(item: SexVideoItem): SexVideoIte
     } catch (_: Exception) {
       null
     }
-  if (!botResponse) {
+  // fix215: a short-cap verification call that timed out /
+  // came back tagless is "unknown", never a negative verdict
+  // — do not session-cache it, or every later page would
+  // drop the card without a fresh chance. The default
+  // details call keeps its positive+negative caching.
+  val unknownFromShortCap =
+    timeoutMs < SexVideoApiClient.DETAILS_FETCH_TIMEOUT_MS &&
+      (enriched == null || enriched.tags.isEmpty())
+  if (!botResponse && !unknownFromShortCap) {
     synchronized(detailsCacheLock) {
       detailsCache[key] = enriched
       while (detailsCache.size > SexVideoApiClient.MAX_CACHED_TITLES) {
@@ -86,10 +116,14 @@ suspend fun SexVideoApiClient.fetchVideoDetails(item: SexVideoItem): SexVideoIte
 }
 
 private suspend fun SexVideoApiClient.fetchDetailsPage(item: SexVideoItem): String =
-  if (item.source == SexVideoSource.FREEPORNVIDEOS) {
-    fetchFpvText(item.pageUrl)
-  } else {
-    fetchTextWithReferer(item.pageUrl, item.source.baseUrl + "/")
+  when (item.source) {
+    SexVideoSource.FREEPORNVIDEOS -> fetchFpvText(item.pageUrl)
+    // fix215: PornTrex pages are session-bound like its
+    // search (see fetchPornTrexText) — the plain referer
+    // fetch reads a gate page without the session cookies.
+    SexVideoSource.PORNTREX -> fetchPornTrexText(item.pageUrl)
+    else ->
+      fetchTextWithReferer(item.pageUrl, item.source.baseUrl + "/")
   }
 
 private fun isBotPage(html: String): Boolean =
@@ -258,3 +292,216 @@ private fun parseUploadDate(raw: String?): Long? {
   return null
 }
 
+
+// ------------------------------------------------------------------
+// fix215: multi-genre AND verification for the ten tagless
+// scrape sources. With 2+ genres picked, keyword search alone
+// does not prove a card carries every genre (the three API
+// sources prove it from card tags in filterSearchResults).
+// Order of proof, cheapest first:
+// 1. title / URL-slug whole words (SexVideoGenres) — free;
+// 2. a session-cached definitive verdict for this exact
+//    genre set (proven enriched card, or proven missing);
+// 3. a budgeted details-page fetch: tags carrying every
+//    genre keep the card (replaced by the tagged enriched
+//    card, so the AND re-check stays in one place), a
+//    non-empty tag list missing a genre drops it for good,
+//    and null / timeout / empty tags drop it from THIS page
+//    only — unknown is never cached as a negative.
+// Budgets: round-robin across sources so no source starves
+// the others, at most 20 fetches per source and 60 overall,
+// 6 at a time on their own semaphore, 4 s per fetch inside
+// an 8 s overall budget. Candidates left over, or any
+// unknown, mark the page incomplete (complete=false), so
+// the page cache keeps it only briefly and a re-open can
+// finish the proof. Staged snapshots never run this — they
+// show the cheap proof only; this runs once, on the final
+// raw per-source lists, before the final merge. hasMore is
+// still judged by the caller on the untouched raw pages.
+// ------------------------------------------------------------------
+internal val SEX_VIDEO_SOURCES_WITHOUT_CARD_TAGS: Set<SexVideoSource> =
+  setOf(
+    SexVideoSource.HQPORNER,
+    SexVideoSource.FREEPORNVIDEOS,
+    SexVideoSource.XVIDEOS,
+    SexVideoSource.XNXX,
+    SexVideoSource.XHAMSTER,
+    SexVideoSource.PORNTREX,
+    SexVideoSource.YOUJIZZ,
+    SexVideoSource.TUBE8,
+    SexVideoSource.THUMBZILLA,
+    SexVideoSource.TNAFLIX,
+  )
+
+private const val GENRE_VERIFY_PER_SOURCE_CAP = 20
+private const val GENRE_VERIFY_TOTAL_CAP = 60
+private const val GENRE_VERIFY_CONCURRENCY = 6
+private const val GENRE_VERIFY_BUDGET_MS = 8_000L
+private const val GENRE_VERIFY_FETCH_TIMEOUT_MS = 4_000L
+
+// Definitive verdicts only: proven enriched card, or null
+// for proven-missing. Unknown never lands here.
+private val genreVerdictLock = Any()
+private val genreVerdictCache = LinkedHashMap<String, SexVideoItem?>()
+
+internal suspend fun SexVideoApiClient.verifyMultiGenreRaw(
+  rawPerSource: List<List<SexVideoItem>>,
+  activeSources: List<SexVideoSource>,
+  genres: List<SexVideoGenre>,
+): Pair<List<List<SexVideoItem>>, Boolean> {
+  val startedAtMs = System.currentTimeMillis()
+  val genreSetKey = genres.map { it.key }.sorted().joinToString(",")
+  var complete = true
+  var cheapKept = 0
+  var cacheKept = 0
+  var cacheDropped = 0
+  // Kept card per raw slot (null = dropped), order preserved.
+  val kept: List<Array<SexVideoItem?>> =
+    rawPerSource.map { arrayOfNulls(it.size) }
+  // Unknown candidates per source: (source index, raw index, item).
+  val candidatesPerSource: List<MutableList<Triple<Int, Int, SexVideoItem>>> =
+    rawPerSource.map { mutableListOf() }
+  rawPerSource.forEachIndexed { sourceIndex, raw ->
+    val source = activeSources[sourceIndex]
+    if (source !in SEX_VIDEO_SOURCES_WITHOUT_CARD_TAGS) {
+      raw.forEachIndexed { index, item -> kept[sourceIndex][index] = item }
+      return@forEachIndexed
+    }
+    raw.forEachIndexed { index, item ->
+      when {
+        SexVideoGenres.titleOrSlugCarriesAllGenres(
+          item.title,
+          item.pageUrl,
+          genres,
+        ) || SexVideoGenres.tagsCarryAllGenres(item.tags, genres) -> {
+          kept[sourceIndex][index] = item
+          cheapKept++
+        }
+        item.pageUrl.isBlank() -> complete = false
+        else -> {
+          val key = source.name + "|" + item.pageUrl + "|" + genreSetKey
+          val cached =
+            synchronized(genreVerdictLock) {
+              if (key in genreVerdictCache) {
+                true to genreVerdictCache[key]
+              } else {
+                false to null
+              }
+            }
+          if (cached.first) {
+            kept[sourceIndex][index] = cached.second
+            if (cached.second != null) cacheKept++ else cacheDropped++
+          } else {
+            candidatesPerSource[sourceIndex]
+              .add(Triple(sourceIndex, index, item))
+          }
+        }
+      }
+    }
+  }
+  // Round-robin selection under the per-source / total caps.
+  val selected = mutableListOf<Triple<Int, Int, SexVideoItem>>()
+  var round = 0
+  while (selected.size < GENRE_VERIFY_TOTAL_CAP &&
+    round < GENRE_VERIFY_PER_SOURCE_CAP
+  ) {
+    var progressed = false
+    for (queue in candidatesPerSource) {
+      if (selected.size >= GENRE_VERIFY_TOTAL_CAP) break
+      queue.getOrNull(round)?.let {
+        selected.add(it)
+        progressed = true
+      }
+    }
+    if (!progressed) break
+    round++
+  }
+  val totalCandidates = candidatesPerSource.sumOf { it.size }
+  if (selected.size < totalCandidates) complete = false
+  var proven = 0
+  var missing = 0
+  var unknown = totalCandidates - selected.size
+  if (selected.isNotEmpty()) {
+    val resultsLock = Any()
+    val results = HashMap<String, SexVideoItem?>()
+    val semaphore = Semaphore(GENRE_VERIFY_CONCURRENCY)
+    val finished =
+      withTimeoutOrNull(GENRE_VERIFY_BUDGET_MS) {
+        coroutineScope {
+          selected.map { (sourceIndex, index, item) ->
+            async {
+              semaphore.withPermit {
+                val enriched =
+                  try {
+                    fetchVideoDetails(
+                      item,
+                      GENRE_VERIFY_FETCH_TIMEOUT_MS,
+                    )
+                  } catch (e: CancellationException) {
+                    throw e
+                  } catch (_: Exception) {
+                    null
+                  }
+                synchronized(resultsLock) {
+                  results["$sourceIndex:$index"] = enriched
+                }
+              }
+            }
+          }.awaitAll()
+        }
+        true
+      }
+    if (finished == null) complete = false
+    for ((sourceIndex, index, item) in selected) {
+      val id = "$sourceIndex:$index"
+      val landed =
+        synchronized(resultsLock) {
+          if (id in results) true to results[id] else false to null
+        }
+      val enrichedItem = landed.second
+      val definitive =
+        landed.first &&
+          enrichedItem != null &&
+          enrichedItem.tags.isNotEmpty()
+      val verdict: SexVideoItem? =
+        if (enrichedItem != null &&
+          enrichedItem.tags.isNotEmpty() &&
+          SexVideoGenres.tagsCarryAllGenres(
+            enrichedItem.tags,
+            genres,
+          )
+        ) {
+          enrichedItem
+        } else {
+          null
+        }
+      if (definitive) {
+        kept[sourceIndex][index] = verdict
+        if (verdict != null) proven++ else missing++
+        val key =
+          item.source.name + "|" + item.pageUrl + "|" + genreSetKey
+        synchronized(genreVerdictLock) {
+          genreVerdictCache[key] = verdict
+          while (genreVerdictCache.size >
+            SexVideoApiClient.MAX_CACHED_TITLES
+          ) {
+            genreVerdictCache.remove(genreVerdictCache.keys.first())
+          }
+        }
+      } else {
+        unknown++
+        complete = false
+      }
+    }
+  }
+  DiagLogger.log(
+    "SEARCH",
+    "genreVerify genres=${genres.size} cheap=$cheapKept " +
+      "cacheKeep=$cacheKept cacheDrop=$cacheDropped " +
+      "candidates=$totalCandidates fetched=${selected.size} " +
+      "proven=$proven missing=$missing unknown=$unknown " +
+      "complete=$complete " +
+      "ms=${System.currentTimeMillis() - startedAtMs}",
+  )
+  return kept.map { slots -> slots.filterNotNull() } to complete
+}
