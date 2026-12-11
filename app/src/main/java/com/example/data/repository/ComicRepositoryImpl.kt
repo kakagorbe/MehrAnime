@@ -16,10 +16,15 @@ import com.example.domain.model.ComicDetails
 import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicListPage
+import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
+import com.example.domain.model.ComicTagRef
 import com.example.domain.repository.ComicRepository
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +35,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,6 +76,12 @@ class ComicRepositoryImpl(
   private val prefetchScope =
     CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val prefetching = HashSet<String>()
+  // fix215: definitive multi-genre proof verdicts (proven /
+  // rejected), LRU-capped; key = comic id + picked genre keys +
+  // expected refs, so a verdict never leaks across genre sets.
+  private val proofCacheLock = Any()
+  private val proofCache =
+    LinkedHashMap<String, Boolean>(16, 0.75f, true)
   private var genreOptionsCache: List<ComicGenreOption>? = null
   private var genreOptionsCacheAtMs: Long = 0L
   private var vocabularyRefreshing = false
@@ -205,7 +218,28 @@ class ComicRepositoryImpl(
       }
       return NetworkResult.Success(cached)
     }
-    val active = clients.filter { it.supports(filters) }
+    val multiGenre = filters.genres.size > 1
+    val supported = clients.filter { it.supports(filters) }
+    // fix215: on a multi-genre search a native source stays
+    // native only when its AND is proven another way (manhwa18's
+    // internal check) or it can state the evidence refs a match
+    // must carry (expectedTagRefs) for the verification below.
+    // A native source that can do neither is demoted to the
+    // archive intersection — which proves AND by construction —
+    // or, with a typed query (where intersection would fake the
+    // genre filter), left out honestly. Single-genre and plain
+    // browsing are untouched.
+    val active =
+      if (!multiGenre) {
+        supported
+      } else {
+        supported.filter { client ->
+          client.kind == ComicSourceKind.MANHWA18 ||
+            client.expectedTagRefs(filters.genres)
+              ?.let { normalizeTagRefs(it) }
+              ?.isNotEmpty() == true
+        }
+      }
     // 1.0.81: multi-genre coverage. Only four sources AND genres
     // natively; the other eleven serve one genre archive at a
     // time and used to drop out entirely, so most genre pairs
@@ -252,15 +286,46 @@ class ComicRepositoryImpl(
           }
         awaitComicJobs(nativeJobs + archiveJobs)
       }
-    val successes = results.filterIsInstance<NetworkResult.Success<ComicListPage>>()
-    if (successes.isEmpty()) {
+    // fix215: keep each page's provenance (client + archive or
+    // native) so multi-genre verification knows which items are
+    // already proven and which client can prove the rest.
+    val jobClients =
+      active.map { it to false } + archiveClients.map { it to true }
+    val successPages =
+      jobClients.zip(results).mapNotNull { (clientAndArchive, result) ->
+        (result as? NetworkResult.Success<ComicListPage>)?.let {
+          Triple(clientAndArchive.first, clientAndArchive.second, it.data)
+        }
+      }
+    if (successPages.isEmpty()) {
       val failure =
         results.filterIsInstance<NetworkResult.Error>().firstOrNull()?.failure
           ?: NetworkFailure.Unknown()
       return NetworkResult.Error(failure)
     }
-    val merged = interleave(successes.map { it.data.items })
-      .distinctBy { it.id }
+    val candidates =
+      interleave(
+        successPages.map { (client, archive, pageData) ->
+          pageData.items.map { item ->
+            ComicCandidate(
+              item = item,
+              client = client,
+              provenByConstruction =
+                archive || client.kind == ComicSourceKind.MANHWA18,
+            )
+          }
+        }
+      ).distinctBy { it.item.id }
+    // fix215: verify the multi-genre AND before title dedupe, so
+    // a same-title group keeps its first PROVEN copy instead of
+    // whichever copy happened to merge first.
+    val verification =
+      if (multiGenre) {
+        verifyMultiGenre(candidates, filters)
+      } else {
+        ComicVerification(candidates.map { it.item }, incomplete = false)
+      }
+    val merged = verification.items
       // 1.0.73: the nhentai-catalogue mirrors (and the other
       // doujin archives) carry the same galleries under different
       // ids, so id-dedupe alone shows the same work several times
@@ -274,13 +339,230 @@ class ComicRepositoryImpl(
     val resultPage =
       ComicListPage(
         items = merged,
-        hasMore = successes.any { it.data.hasMore },
+        hasMore = successPages.any { it.third.hasMore },
+        incomplete = verification.incomplete,
       )
-    storePage(cacheKey, resultPage, successes.size == results.size)
+    // fix215: a page whose verification dropped unchecked
+    // candidates caches only briefly (the incomplete TTL), so
+    // the next load retries them instead of serving the short
+    // page for the full complete-page TTL.
+    storePage(
+      cacheKey,
+      resultPage,
+      successPages.size == results.size && !verification.incomplete,
+    )
     if (prefetchNext && resultPage.hasMore) {
       prefetchNextPage(filters, page)
     }
     return NetworkResult.Success(resultPage)
+  }
+
+  /** fix215: one merged candidate with its proof provenance. */
+  private data class ComicCandidate(
+    val item: ComicSummary,
+    val client: ComicSourceClient,
+    /** Archive-intersection / manhwa18: AND already proven. */
+    val provenByConstruction: Boolean,
+  )
+
+  private data class ComicVerification(
+    val items: List<ComicSummary>,
+    val incomplete: Boolean,
+  )
+
+  /**
+   * fix215: prove the multi-genre AND for native candidates
+   * whose source cannot be trusted to AND every dimension
+   * server-side. Candidates group by the title-dedupe key; a
+   * group keeps its first proven copy (proven by construction,
+   * by complete/partial card evidence carrying every expected
+   * ref, or by a cached verdict). Otherwise the details page
+   * of up to two copies per title decides: every expected ref
+   * present proves, a complete tag set missing one rejects,
+   * anything else (error, timeout, partial evidence) is
+   * unknown. Rejected and unknown groups drop — never faked
+   * into the page — and unknown/cap-dropped groups mark the
+   * page incomplete so it caches only briefly while hasMore
+   * stays. Details checks run at most
+   * [MULTI_GENRE_DETAILS_PARALLELISM] at once, each capped at
+   * [MULTI_GENRE_DETAILS_TIMEOUT_MS], at most
+   * [MULTI_GENRE_MAX_CHECKS_PER_PAGE] per page; definitive
+   * verdicts cache in an LRU of [PROOF_CACHE_MAX_ENTRIES].
+   * Comparison is on normalized (dimension, key) pairs only,
+   * so a parody never matches a same-named tag and e-hentai
+   * female/male namespaces never mix.
+   */
+  private suspend fun verifyMultiGenre(
+    candidates: List<ComicCandidate>,
+    filters: ComicFilters,
+  ): ComicVerification {
+    // Precomputed before the parallel group checks: the map is
+    // only read inside them, never written concurrently.
+    val expectedByKind =
+      clients.associate { client ->
+        client.kind to
+          client.expectedTagRefs(filters.genres)
+            ?.let { normalizeTagRefs(it) }
+            ?.takeIf { it.isNotEmpty() }
+      }
+    fun expectedFor(client: ComicSourceClient): Set<ComicTagRef>? =
+      expectedByKind[client.kind]
+    val groups = LinkedHashMap<String, MutableList<ComicCandidate>>()
+    for (candidate in candidates) {
+      val key = titleDedupeKey(candidate.item.title)
+      val groupKey =
+        if (key.isBlank()) candidate.item.id else "title:$key"
+      groups.getOrPut(groupKey) { ArrayList() }.add(candidate)
+    }
+    val checksStarted = AtomicInteger(0)
+    val incomplete = AtomicBoolean(false)
+    val semaphore = Semaphore(MULTI_GENRE_DETAILS_PARALLELISM)
+    val chosen =
+      coroutineScope {
+        groups.values.map { group ->
+          async {
+            chooseVerifiedCandidate(
+              group = group,
+              filters = filters,
+              expectedFor = ::expectedFor,
+              semaphore = semaphore,
+              checksStarted = checksStarted,
+              incomplete = incomplete,
+            )
+          }
+        }.map { it.await() }
+      }
+    return ComicVerification(
+      items = chosen.filterNotNull(),
+      incomplete = incomplete.get(),
+    )
+  }
+
+  private suspend fun chooseVerifiedCandidate(
+    group: List<ComicCandidate>,
+    filters: ComicFilters,
+    expectedFor: (ComicSourceClient) -> Set<ComicTagRef>?,
+    semaphore: Semaphore,
+    checksStarted: AtomicInteger,
+    incomplete: AtomicBoolean,
+  ): ComicSummary? {
+    // First proven copy wins: by construction, by card evidence
+    // carrying every expected ref, or by a cached verdict.
+    for (candidate in group) {
+      if (candidate.provenByConstruction) return candidate.item
+      val expected = expectedFor(candidate.client) ?: continue
+      val cardRefs = candidate.item.tagRefs?.let { normalizeTagRefs(it) }
+      if (cardRefs != null && cardRefs.containsAll(expected)) {
+        return candidate.item
+      }
+      if (cachedProof(candidate, filters, expected) == true) {
+        return candidate.item
+      }
+    }
+    var attempts = 0
+    for (candidate in group) {
+      if (attempts >= MULTI_GENRE_MAX_ATTEMPTS_PER_TITLE) break
+      if (candidate.provenByConstruction) continue
+      val expected = expectedFor(candidate.client) ?: continue
+      val cardRefs = candidate.item.tagRefs?.let { normalizeTagRefs(it) }
+      // A complete card tag set missing an expected ref is a
+      // definitive rejection — no details call needed.
+      if (candidate.item.tagRefsComplete &&
+        cardRefs != null &&
+        !cardRefs.containsAll(expected)
+      ) {
+        continue
+      }
+      if (cachedProof(candidate, filters, expected) == false) continue
+      if (checksStarted.incrementAndGet() >
+        MULTI_GENRE_MAX_CHECKS_PER_PAGE
+      ) {
+        // Unchecked because of the cap: drop the title, keep
+        // hasMore, mark the page incomplete (short cache TTL).
+        incomplete.set(true)
+        return null
+      }
+      attempts += 1
+      val details =
+        try {
+          semaphore.withPermit {
+            withTimeoutOrNull(MULTI_GENRE_DETAILS_TIMEOUT_MS) {
+              candidate.client.details(candidate.item.sourceKey)
+            }
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        }
+      val summary =
+        (details as? NetworkResult.Success<ComicDetails>)
+          ?.data?.summary
+      if (summary == null || summary.id != candidate.item.id) {
+        incomplete.set(true)
+        continue
+      }
+      val detailRefs = summary.tagRefs?.let { normalizeTagRefs(it) }
+      when {
+        detailRefs != null && detailRefs.containsAll(expected) -> {
+          storeProof(candidate, filters, expected, proven = true)
+          return candidate.item
+        }
+        summary.tagRefsComplete && detailRefs != null -> {
+          storeProof(candidate, filters, expected, proven = false)
+        }
+        else -> incomplete.set(true)
+      }
+    }
+    return null
+  }
+
+  private fun normalizeTagRefs(
+    refs: List<ComicTagRef>,
+  ): Set<ComicTagRef> =
+    refs
+      .map {
+        ComicTagRef(
+          it.dimension.trim().lowercase(),
+          it.key.trim().lowercase(),
+        )
+      }
+      .filter { it.dimension.isNotBlank() && it.key.isNotBlank() }
+      .toSet()
+
+  private fun proofCacheKey(
+    candidate: ComicCandidate,
+    filters: ComicFilters,
+    expected: Set<ComicTagRef>,
+  ): String =
+    candidate.item.id + "|" +
+      filters.genres.map { it.key }.sorted().joinToString(",") + "|" +
+      expected
+        .map { it.dimension + ":" + it.key }
+        .sorted()
+        .joinToString(",")
+
+  private fun cachedProof(
+    candidate: ComicCandidate,
+    filters: ComicFilters,
+    expected: Set<ComicTagRef>,
+  ): Boolean? =
+    synchronized(proofCacheLock) {
+      proofCache[proofCacheKey(candidate, filters, expected)]
+    }
+
+  private fun storeProof(
+    candidate: ComicCandidate,
+    filters: ComicFilters,
+    expected: Set<ComicTagRef>,
+    proven: Boolean,
+  ) {
+    synchronized(proofCacheLock) {
+      proofCache[proofCacheKey(candidate, filters, expected)] = proven
+      while (proofCache.size > PROOF_CACHE_MAX_ENTRIES) {
+        proofCache.remove(proofCache.keys.first())
+      }
+    }
   }
 
   /**
@@ -754,11 +1036,19 @@ class ComicRepositoryImpl(
     const val VOCABULARY_CACHE_FILE = "comic_vocabulary.json"
     const val VOCABULARY_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
     const val MIN_USEFUL_VOCABULARY = 200
+    // fix215: multi-genre verification budget (see
+    // verifyMultiGenre): parallel details checks, per-check
+    // timeout, checks per page, attempts per title, proof LRU.
+    const val MULTI_GENRE_DETAILS_PARALLELISM = 8
+    const val MULTI_GENRE_DETAILS_TIMEOUT_MS = 6_000L
+    const val MULTI_GENRE_MAX_CHECKS_PER_PAGE = 60
+    const val MULTI_GENRE_MAX_ATTEMPTS_PER_TITLE = 2
+    const val PROOF_CACHE_MAX_ENTRIES = 500
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
-  private fun interleave(lists: List<List<ComicSummary>>): List<ComicSummary> {
-    val out = ArrayList<ComicSummary>(lists.sumOf { it.size })
+  private fun <T> interleave(lists: List<List<T>>): List<T> {
+    val out = ArrayList<T>(lists.sumOf { it.size })
     var index = 0
     while (lists.any { index < it.size }) {
       for (list in lists) {
