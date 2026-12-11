@@ -287,10 +287,23 @@ class DetailsViewModel(
           }
         val similar: List<RelatedAnime> =
           try {
-            when (val similarResult =
-              animeRepository.getSimilarAnime(anime.id)) {
-              is NetworkResult.Success -> similarResult.data
-              is NetworkResult.Error -> emptyList()
+            val loaded =
+              when (val similarResult =
+                animeRepository.getSimilarAnime(anime.id)) {
+                is NetworkResult.Success -> similarResult.data
+                is NetworkResult.Error -> emptyList()
+              }
+            loaded.map { similarAnime ->
+              RelatedAnime(
+                id = similarAnime.id,
+                relationType = "SIMILAR",
+                relationLabelRes = R.string.details_similar_title,
+                title = similarAnime.cleanTitle,
+                coverImageUrl = similarAnime.coverImageUrl,
+                format = similarAnime.format,
+                episodesCount = similarAnime.episodesCount,
+                seasonYear = similarAnime.seasonYear,
+              )
             }
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
