@@ -155,6 +155,19 @@ data class ComicFilters(
         if (sort != ComicSort.NEWEST) 1 else 0
 }
 
+/**
+ * fix215: one typed tag-evidence reference on a comic, in the
+ * serving source's own vocabulary: [dimension] separates kinds
+ * that share a name (tag vs parody vs character, e-hentai
+ * female vs male), [key] is the source-native key inside that
+ * dimension (slug or slugified name, lowercased). Evidence only
+ * — the shown genre labels stay in [ComicSummary.genres].
+ */
+data class ComicTagRef(
+  val dimension: String,
+  val key: String,
+)
+
 /** One comic card (home row / search grid / see-all list). */
 data class ComicSummary(
   /** "source:sourceKey" (see comicIdOf) — never an Anime id. */
@@ -173,6 +186,20 @@ data class ComicSummary(
   val views: Long? = null,
   val favorites: Long? = null,
   val updatedAtEpochSec: Long? = null,
+  /**
+   * fix215: typed tag evidence for multi-genre AND proof, in
+   * this source's own vocabulary. Null = the card carries no
+   * usable evidence; a list (possibly partial) is what the card
+   * or details page really named.
+   */
+  val tagRefs: List<ComicTagRef>? = null,
+  /**
+   * fix215: true when [tagRefs] is the comic's complete tag
+   * set, so a missing expected ref proves non-membership.
+   * False = partial evidence: presence proves, absence is
+   * unknown and the details page decides.
+   */
+  val tagRefsComplete: Boolean = false,
 )
 
 data class ComicChapter(
@@ -218,6 +245,14 @@ data class ComicChapterContent(
 data class ComicListPage(
   val items: List<ComicSummary>,
   val hasMore: Boolean,
+  /**
+   * fix215: true when multi-genre verification could not check
+   * every candidate (check cap, details error/timeout or partial
+   * evidence) and dropped the unchecked ones — the page is
+   * honest but possibly short, so the repository caches it only
+   * briefly. [hasMore] is unaffected.
+   */
+  val incomplete: Boolean = false,
 )
 
 /**
