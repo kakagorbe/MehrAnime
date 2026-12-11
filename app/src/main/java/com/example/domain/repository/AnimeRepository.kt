@@ -330,14 +330,16 @@ interface AnimeRepository {
    * [com.example.data.remote.streaming.SourceIds]) — no AniList resolve.
    * Persian queries go straight to the sources (they carry Persian titles
    * natively). Page > 1 repeats the same merge (dedupe within the page
-   * only). [genre]/[format]/[status]/[seasonYear]/[sort] are applied
-   * client-side only where the hit carries the field (year on Animex
-   * hits); the rest are ignored — search hits carry no genres and no
-   * airing status, so those two filters cannot apply here.
+   * only). fix215: [genres] (merged with the single [genre]) is a hard
+   * AND — genre-less hits are enriched from Animex details first and a
+   * hit whose genres stay unknown is dropped. [seasonYear] applies to
+   * Animex hits; [format]/[status]/[sort] have no source field and are
+   * ignored.
    */
   suspend fun searchAnime(
     query: String,
     genre: String? = null,
+    genres: List<String>? = null,
     format: String? = null,
     status: String? = null,
     seasonYear: Int? = null,
