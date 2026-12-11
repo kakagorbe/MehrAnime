@@ -405,7 +405,15 @@ interface AnimeRepository {
    * details; playback resolve already races every source.
    * Default keeps other implementations compiling.
    */
-  suspend fun enrichNormalEpisodes(anime: Anime): Anime? = null
+  suspend fun enrichNormalEpisodes(
+    anime: Anime,
+    // fix213: progressive union — invoked with a growing
+    // snapshot as each source answers (AniVault can take far
+    // longer than the others and must not hold their rows
+    // hostage). The return value is the final snapshot, or
+    // null when nothing was added at all.
+    onPartial: ((Anime) -> Unit)? = null,
+  ): Anime? = null
 
   /**
    * 1.0.49 (Fix 1): current thumbs for the given sex-video domain
