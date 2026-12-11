@@ -797,13 +797,26 @@ class SexVideoApiClient(
               },
           )
         }
+      // fix215: 2+ genres — prove the tagless sources' cards
+      // once on the final raw lists (snapshots above showed
+      // the cheap title/slug proof only). 0/1 genre and the
+      // three tagged sources are exactly as before.
+      val (verifiedRaw, verifyComplete) =
+        if (genreList.size >= 2) {
+          verifyMultiGenreRaw(rawPerSource, activeSources, genreList)
+        } else {
+          rawPerSource to true
+        }
       val mergedPage =
         mergeSearchPage(
-          rawPerSource,
+          verifiedRaw,
           activeSources,
           genreList,
           countries,
           trimmedQuery,
+          // hasMore stays on the untouched raw pages: proof
+          // dropping a whole page must not end the paging.
+          hasMoreOverride = rawPerSource.any { it.isNotEmpty() },
         )
       // fix209 workA: every picked source failed and nothing
       // landed — that is an outage, not "no results".
@@ -818,7 +831,9 @@ class SexVideoApiClient(
       NetworkResult.Success(
         mergedPage.copy(
           items = strengthenTitles(mergedPage.items, onTitlesUpdated),
-          complete = sourcesComplete && failedSources.get() == 0,
+          complete =
+            sourcesComplete && failedSources.get() == 0 &&
+              verifyComplete,
         ),
       )
     } catch (e: CancellationException) {
@@ -841,8 +856,9 @@ class SexVideoApiClient(
     genreList: List<SexVideoGenre>,
     countries: Set<String>,
     trimmedQuery: String,
+    hasMoreOverride: Boolean? = null,
   ): SexVideoPage {
-    val hasMore = rawPerSource.any { it.isNotEmpty() }
+    val hasMore = hasMoreOverride ?: rawPerSource.any { it.isNotEmpty() }
     val perSource =
       rawPerSource.mapIndexed { index, raw ->
         filterSearchResults(activeSources[index], raw, genreList, countries)
@@ -1325,9 +1341,9 @@ class SexVideoApiClient(
    * Client-side re-check where the source returns tags: every
    * selected genre must be carried (AND); a country mention is
    * ANY-of (1.0.81 — several countries mean any of them, matching
-   * the per-country fan-out). Scrape sources return no tags, so
-   * the keyword search IS their filter and there is nothing to
-   * re-check.
+   * the per-country fan-out). Scrape sources return no tags:
+   * with 0/1 genre the keyword search IS their filter; with
+   * 2+ genres fix215 demands title/slug or details-tag proof.
    */
   private fun filterSearchResults(
     source: SexVideoSource,
@@ -1338,8 +1354,21 @@ class SexVideoApiClient(
     if (genres.isEmpty() && countries.isEmpty()) return raw
     return raw.filter { item ->
       val tags = item.tags
+      // fix215: 2+ genres on a tagless source need proof —
+      // cheap title/slug words, or real tags (the verified
+      // enriched card swapped into the raw list). Unproven
+      // cards stay out of snapshots and out of the final
+      // page unless verifyMultiGenreRaw proves them.
       val genresOk =
-        genres.all { genre ->
+        if (genres.size >= 2 &&
+          source in SEX_VIDEO_SOURCES_WITHOUT_CARD_TAGS
+        ) {
+          SexVideoGenres.titleOrSlugCarriesAllGenres(
+            item.title,
+            item.pageUrl,
+            genres,
+          ) || SexVideoGenres.tagsCarryAllGenres(tags, genres)
+        } else genres.all { genre ->
           when (source) {
             SexVideoSource.HQPORNER, SexVideoSource.FREEPORNVIDEOS, SexVideoSource.XVIDEOS, SexVideoSource.XNXX, SexVideoSource.XHAMSTER, SexVideoSource.PORNTREX, SexVideoSource.YOUJIZZ, SexVideoSource.TUBE8, SexVideoSource.THUMBZILLA, SexVideoSource.TNAFLIX ->
               true // no tags in the list — keyword search already applied
