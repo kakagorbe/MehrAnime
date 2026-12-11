@@ -16,6 +16,7 @@ import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
+import com.example.domain.model.ComicTagRef
 import com.example.domain.model.ComicType
 import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
@@ -81,6 +82,27 @@ class ThreeHentaiComicClient(
       return false
     }
     return true
+  }
+
+  // fix215: expectation = the picked option's group namespace +
+  // its raw slug. Details evidence records the href slug raw AND
+  // without a trailing -female/-male archive variant, so both
+  // the real variant slug and the plain completed slug prove.
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val slug =
+        genre.threeHentaiSlug?.takeIf { it.isNotBlank() } ?: return null
+      refs.add(
+        ComicTagRef(
+          ComicVocabulary.namespaceOf(genre.group),
+          slug.trim().lowercase(),
+        )
+      )
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -348,6 +370,11 @@ class ThreeHentaiComicClient(
 
     var category = ""
     val genres = ArrayList<String>()
+    // fix215: every labelled block becomes evidence, dimension
+    // read from each link's href (tags/characters/parodies/…)
+    // — before, only the Tags block was read, so a picked
+    // character/parody/artist could never be proven here.
+    val tagRefs = ArrayList<ComicTagRef>()
     var language: String? = null
     for (block in TAG_BLOCK_REGEX.findAll(html)) {
       val label = block.groupValues[1].trim().removeSuffix(":")
@@ -358,6 +385,9 @@ class ThreeHentaiComicClient(
               comicDecodeEntities(it.groupValues[2]).trim()
           }
           .toList()
+      for ((href, _) in links) {
+        tagRefs.addAll(tagRefsOfHref(href))
+      }
       when {
         label.equals("Categories", ignoreCase = true) ->
           category = links.firstOrNull()?.second.orEmpty()
@@ -391,6 +421,8 @@ class ThreeHentaiComicClient(
         country = ComicCountry.JAPAN,
         status = ComicStatus.COMPLETED,
         genres = genres.distinct(),
+        tagRefs = tagRefs.distinct(),
+        tagRefsComplete = true,
         chapterCount = 1,
         pageCount = pageCount ?: thumbnails.size.takeIf { it > 0 },
         updatedAtEpochSec = uploaded,
@@ -414,6 +446,46 @@ class ThreeHentaiComicClient(
       )
     return ParsedDetails(details = details, thumbnailUrls = thumbnails)
   }
+
+  /**
+   * fix215: evidence refs from one details link href
+   * ("/tags/big-breasts-female", "/characters/…"): dimension
+   * from the path segment, key = the slug raw plus the same
+   * slug without a trailing -female/-male archive variant.
+   * Unknown segments yield no ref rather than a guessed one.
+   */
+  private fun tagRefsOfHref(href: String): List<ComicTagRef> {
+    val segments =
+      href.substringBefore('?').split('/').filter { it.isNotBlank() }
+    val dimensionIndex =
+      segments.indexOfFirst { hrefDimensionOf(it) != null }
+    if (dimensionIndex < 0 || dimensionIndex + 1 >= segments.size) {
+      return emptyList()
+    }
+    val dimension = hrefDimensionOf(segments[dimensionIndex]) ?: return emptyList()
+    val slug = segments[dimensionIndex + 1].trim().lowercase()
+    if (slug.isBlank()) return emptyList()
+    val refs = ArrayList<ComicTagRef>()
+    refs.add(ComicTagRef(dimension, slug))
+    val plain =
+      slug.removeSuffix("-female").removeSuffix("-male")
+    if (plain.isNotBlank() && plain != slug) {
+      refs.add(ComicTagRef(dimension, plain))
+    }
+    return refs
+  }
+
+  private fun hrefDimensionOf(segment: String): String? =
+    when (segment.trim().lowercase()) {
+      "tag", "tags" -> "tag"
+      "parody", "parodies" -> "parody"
+      "character", "characters" -> "character"
+      "artist", "artists" -> "artist"
+      "group", "groups" -> "group"
+      "category", "categories" -> "category"
+      "language", "languages" -> "language"
+      else -> null
+    }
 
   /** "<N>t.jpg" thumbnail -> "<N>.jpg" full page (reader-verified). */
   private fun fullPageUrl(thumbnailUrl: String): String =
