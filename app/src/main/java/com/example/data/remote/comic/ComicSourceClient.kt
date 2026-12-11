@@ -7,6 +7,7 @@ import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicListPage
 import com.example.domain.model.ComicSourceKind
+import com.example.domain.model.ComicTagRef
 
 /**
  * 1.0.71: one comics source. Adding a later source (the other 13
@@ -38,6 +39,25 @@ interface ComicSourceClient {
    * its results are never faked into the filter.
    */
   fun supports(filters: ComicFilters): Boolean
+
+  /**
+   * fix215: the typed evidence refs a comic from this source
+   * must carry to prove it matches EVERY picked genre, in this
+   * source's own vocabulary (dimension + native key). The
+   * repository checks card/details [ComicTagRef] evidence
+   * against these on multi-genre searches, because several
+   * native multi-genre routes cannot be trusted to AND every
+   * dimension server-side. Null (the default) = this source
+   * cannot state its expectation, so on a multi-genre search
+   * the repository demotes it to the archive intersection
+   * (which proves AND by construction) or leaves it out —
+   * its unchecked results never enter a multi-genre page.
+   * Sources whose AND is already proven another way (archive
+   * intersection, manhwa18's internal check) keep the default.
+   */
+  fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? = null
 
   /** One page (1-based) of this source's results for [filters]. */
   suspend fun search(filters: ComicFilters, page: Int): NetworkResult<ComicListPage>
