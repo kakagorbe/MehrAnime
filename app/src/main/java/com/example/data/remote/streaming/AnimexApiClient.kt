@@ -1029,10 +1029,15 @@ class AnimexApiClient(
    */
   suspend fun fetchItemAllEpisodes(
     itemId: Int,
+    // fix213: existence mode for episode LISTS (details page +
+    // cross-source union): locked / paid / dubbed / link-less
+    // entries are kept because they prove the episode exists;
+    // playback resolve never uses this mode.
+    includeUnplayable: Boolean = false,
   ): NetworkResult<List<AnimexEpisodeEntry>> =
     withContext(Dispatchers.IO) {
       safeNetworkCall {
-        fetchItemGroups(itemId)
+        fetchItemGroups(itemId, includeUnplayable)
           .flatMap { it.second }
           .sortedWith(
             compareBy<AnimexEpisodeEntry> { it.seasonNumber }
@@ -1195,6 +1200,7 @@ class AnimexApiClient(
    */
   private suspend fun fetchItemGroups(
     itemId: Int,
+    includeUnplayable: Boolean = false,
   ): List<Pair<Int, List<AnimexEpisodeEntry>>> {
     val body = fetchText("$ANIMEX_BASE/wp-json/app/v1/items/$itemId")
     val root = JSONObject(body)
@@ -1207,7 +1213,8 @@ class AnimexApiClient(
         val groupTitle = group.optString("title")
         val season = seasonNumberFromGroupTitle(groupTitle, g + 1)
         val groupNote = group.optString("note")
-        val entries = parseGroupSources(group, season, groupNote)
+        val entries =
+          parseGroupSources(group, season, groupNote, includeUnplayable)
         if (entries.isNotEmpty()) add(season to entries)
       }
     }
@@ -1218,6 +1225,7 @@ class AnimexApiClient(
     group: JSONObject,
     season: Int,
     groupNote: String,
+    includeUnplayable: Boolean = false,
   ): List<AnimexEpisodeEntry> {
     val sources = group.optJSONArray("sources") ?: JSONArray()
     return buildList {
@@ -1227,8 +1235,14 @@ class AnimexApiClient(
         // 1.0.10: the access check only applies when the field is present
         // — a source without an `access` field used to be dropped here
         // even though it was perfectly usable.
-        if (source.has("access") && source.optString("access") != "free") continue
-        if (source.optBoolean("locked", false)) continue
+        if (!includeUnplayable &&
+          source.has("access") && source.optString("access") != "free"
+        ) {
+          continue
+        }
+        if (!includeUnplayable && source.optBoolean("locked", false)) {
+          continue
+        }
         // 1.0.16: the resolution (or label) as reported, canonicalised;
         // "" when the source says nothing usable — never a guessed label.
         val quality =
@@ -1238,7 +1252,7 @@ class AnimexApiClient(
         for (j in 0 until episodes.length()) {
           val ep = episodes.optJSONObject(j) ?: continue
           val url = ep.optString("url").trim()
-          if (url.isBlank()) continue
+          if (!includeUnplayable && url.isBlank()) continue
           val fileName = ep.optString("file_name")
           val subType = ep.optString("sub_type").takeIf { it.isNotBlank() }
           // 1.0.2: dub removed — a dubbed file is dropped here, at parse
@@ -1250,7 +1264,7 @@ class AnimexApiClient(
             subType.equals("dub", ignoreCase = true) ||
               fileName.contains("[Dub]", ignoreCase = true) ||
               groupNote.contains("دوبله")
-          if (isDubbed) continue
+          if (!includeUnplayable && isDubbed) continue
           add(
             AnimexEpisodeEntry(
               id = ep.optLong("id"),
