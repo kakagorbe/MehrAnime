@@ -74,6 +74,8 @@ class DetailsViewModel(
   private var borrowPosterJob: Job? = null
   private var enrichDetailsJob: Job? = null
   private var enrichEpisodesJob: Job? = null
+  // fix213: related/similar load in the background now.
+  private var relatedSimilarJob: Job? = null
   private var libraryObserverJob: Job? = null
   private var resolveStreamJob: Job? = null
 
@@ -94,6 +96,7 @@ class DetailsViewModel(
     detailsJob?.cancel()
     borrowPosterJob?.cancel()
     enrichEpisodesJob?.cancel()
+    relatedSimilarJob?.cancel()
     detailsJob =
       viewModelScope.launch {
         _uiState.value = DetailsUiState.Loading
@@ -126,77 +129,15 @@ class DetailsViewModel(
             // (DetailsScreen builds episodeNumbers/episodeTitles from
             // AIRED episodes only), so auto-play-next can still never
             // land on an unaired one.
-            // 1.0.29: related titles — best-effort, never fatal: a
-            // related-load failure yields an empty list and the
-            // details load still succeeds (the "مرتبط‌ها" section
-            // simply stays hidden). Adults get an empty list from
-            // the repository itself (Hanime ids), so no special
-            // casing is needed here.
-            // 1.0.30: a THROW here (a source client, a parse, a
-            // weird title — cleanTitle is a TitleCleaner getter) used
-            // to kill this coroutine and crash the app; the Error
-            // result above only covers failures the repository
-            // returns. Any throw now yields an empty related list,
-            // exactly like a returned Error.
-            val relations: List<RelatedAnime> =
-              try {
-                val loaded =
-                  when (val relatedResult = animeRepository.getRelatedAnime(animeId)) {
-                    is NetworkResult.Success -> relatedResult.data
-                    is NetworkResult.Error -> emptyList()
-                  }
-                loaded.map { relatedAnime ->
-                  RelatedAnime(
-                    id = relatedAnime.id,
-                    relationType = "RELATED",
-                    relationLabelRes = R.string.related_titles,
-                    title = relatedAnime.cleanTitle,
-                    coverImageUrl = relatedAnime.coverImageUrl,
-                    format = relatedAnime.format,
-                    episodesCount = relatedAnime.episodesCount,
-                    seasonYear = relatedAnime.seasonYear,
-                  )
-                }
-              } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                emptyList()
-              }
-            // 1.0.34: Similar suggestions — same best-effort guard as
-            // Related: a throw yields an empty list, never a crash, and
-            // the details load still succeeds.
-            val similar: List<RelatedAnime> =
-              try {
-                val loaded =
-                  when (val similarResult = animeRepository.getSimilarAnime(animeId)) {
-                    is NetworkResult.Success -> similarResult.data
-                    is NetworkResult.Error -> emptyList()
-                  }
-                loaded.map { similarAnime ->
-                  RelatedAnime(
-                    id = similarAnime.id,
-                    relationType = "SIMILAR",
-                    relationLabelRes = R.string.details_similar_title,
-                    title = similarAnime.cleanTitle,
-                    coverImageUrl = similarAnime.coverImageUrl,
-                    format = similarAnime.format,
-                    episodesCount = similarAnime.episodesCount,
-                    seasonYear = similarAnime.seasonYear,
-                  )
-                }
-              } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                emptyList()
-              }
-            val anime = result.data.copy(relations = relations)
-            // M-P1: season tabs are derived from this anime's relations, so they
-            // must be rebuilt for every anime, not reused from a previous one.
+            // fix213: emit the details NOW. Related/similar used
+            // to be awaited before this emission, so a slow
+            // franchise search delayed both the page itself and
+            // the background episode union (maybeEnrichEpisodes)
+            // — the newest-episode row arrived late or, if the
+            // user left meanwhile, never. They load in the
+            // background below and update the page in place.
+            val anime = result.data
             cachedSeasonTabs = buildSeasonTabs(anime)
-            // 1.0.29: in-page season selector — the seasons this anime's
-            // own episodes carry (Filmjoo server field, Bolbol S/E
-            // markers, animex group titles). Default = the first
-            // (smallest) season; null = all episodes, when no episode
-            // carries season info (season-blind titles stay one flat
-            // list, exactly as before).
             val availableSeasons =
               anime.episodes.mapNotNull { it.seasonNumber }.distinct().sorted()
             _uiState.value =
@@ -207,12 +148,13 @@ class DetailsViewModel(
                 currentSeasonNumber = currentSeasonNumber(),
                 selectedSeasonNumber = availableSeasons.firstOrNull(),
                 availableSeasons = availableSeasons,
-                similarAnime = similar,
+                similarAnime = emptyList(),
               )
             observeLibraryForAnime(anime.id)
             maybeBorrowPoster(anime)
             maybeEnrichDetails(anime)
             maybeEnrichEpisodes(anime)
+            maybeLoadRelatedSimilar(anime)
           }
         }
       }
@@ -311,6 +253,125 @@ class DetailsViewModel(
       }
   }
 
+  // fix213: related + similar, loaded after the details page is
+  // already on screen (see loadAnimeDetails). Best-effort exactly
+  // as before: a failure or throw yields an empty section, never
+  // an error page; a stale result is dropped by the id guard.
+  private fun maybeLoadRelatedSimilar(anime: Anime) {
+    relatedSimilarJob?.cancel()
+    relatedSimilarJob =
+      viewModelScope.launch {
+        val relations: List<RelatedAnime> =
+          try {
+            val loaded =
+              when (val relatedResult =
+                animeRepository.getRelatedAnime(anime.id)) {
+                is NetworkResult.Success -> relatedResult.data
+                is NetworkResult.Error -> emptyList()
+              }
+            loaded.map { relatedAnime ->
+              RelatedAnime(
+                id = relatedAnime.id,
+                relationType = "RELATED",
+                relationLabelRes = R.string.related_titles,
+                title = relatedAnime.cleanTitle,
+                coverImageUrl = relatedAnime.coverImageUrl,
+                format = relatedAnime.format,
+                episodesCount = relatedAnime.episodesCount,
+                seasonYear = relatedAnime.seasonYear,
+              )
+            }
+          } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            emptyList()
+          }
+        val similar: List<RelatedAnime> =
+          try {
+            when (val similarResult =
+              animeRepository.getSimilarAnime(anime.id)) {
+              is NetworkResult.Success -> similarResult.data
+              is NetworkResult.Error -> emptyList()
+            }
+          } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            emptyList()
+          }
+        if (relations.isEmpty() && similar.isEmpty()) return@launch
+        _uiState.update { current ->
+          if (current is DetailsUiState.Success &&
+            current.anime.id == anime.id
+          ) {
+            val withRelations =
+              current.anime.copy(relations = relations)
+            cachedSeasonTabs = buildSeasonTabs(withRelations)
+            current.copy(
+              anime = withRelations,
+              seasonTabs = cachedSeasonTabs,
+              similarAnime = similar,
+            )
+          } else {
+            current
+          }
+        }
+      }
+  }
+
+  // fix213: merge one progressive union snapshot into the page.
+  // Union with the CURRENT list (never replace): rows another
+  // partial already added stay, current metadata wins, order is
+  // (season, episode) as everywhere else.
+  private fun applyEnrichedEpisodes(animeId: Int, enriched: Anime) {
+    _uiState.update { current ->
+      if (current is DetailsUiState.Success &&
+        current.anime.id == animeId
+      ) {
+        val merged =
+          LinkedHashMap<Pair<Int, Int>, Episode>()
+        current.anime.episodes.forEach { episode ->
+          merged.putIfAbsent(
+            (episode.seasonNumber ?: 1) to episode.episodeNumber,
+            episode,
+          )
+        }
+        enriched.episodes.forEach { episode ->
+          if (episode.episodeNumber > 0) {
+            merged.putIfAbsent(
+              (episode.seasonNumber ?: 1) to episode.episodeNumber,
+              episode,
+            )
+          }
+        }
+        val episodes =
+          merged.values.sortedWith(
+            compareBy<Episode> { it.seasonNumber ?: 1 }
+              .thenBy { it.episodeNumber },
+          )
+        val seasons =
+          episodes.mapNotNull { it.seasonNumber }
+            .distinct().sorted()
+        current.copy(
+          anime =
+            current.anime.copy(
+              episodes = episodes,
+              episodesCount =
+                maxOf(
+                  current.anime.episodesCount ?: 0,
+                  enriched.episodesCount ?: 0,
+                  episodes.size,
+                ).takeIf { it > 0 },
+            ),
+          availableSeasons = seasons,
+          selectedSeasonNumber =
+            current.selectedSeasonNumber
+              ?.takeIf { it in seasons }
+              ?: seasons.firstOrNull(),
+        )
+      } else {
+        current
+      }
+    }
+  }
+
   // fix212: background episode union for normal anime — the
   // details above already emitted from their own source; this
   // asks the other normal sources for the same title and, when
@@ -329,37 +390,19 @@ class DetailsViewModel(
     }
     enrichEpisodesJob =
       viewModelScope.launch {
+        // fix213: progressive snapshots — each source's rows
+        // appear as soon as that source answers; AniVault's
+        // slow proven-episode probe never delays the others.
         val enriched =
           try {
-            animeRepository.enrichNormalEpisodes(anime)
+            animeRepository.enrichNormalEpisodes(anime) { partial ->
+              applyEnrichedEpisodes(anime.id, partial)
+            }
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
             null
           } ?: return@launch
-        _uiState.update { current ->
-          if (current is DetailsUiState.Success &&
-            current.anime.id == anime.id
-          ) {
-            val seasons =
-              enriched.episodes.mapNotNull { it.seasonNumber }
-                .distinct().sorted()
-            current.copy(
-              anime =
-                current.anime.copy(
-                  episodes = enriched.episodes,
-                  episodesCount = enriched.episodesCount
-                    ?: current.anime.episodesCount,
-                ),
-              availableSeasons = seasons,
-              selectedSeasonNumber =
-                current.selectedSeasonNumber
-                  ?.takeIf { it in seasons }
-                  ?: seasons.firstOrNull(),
-            )
-          } else {
-            current
-          }
-        }
+        applyEnrichedEpisodes(anime.id, enriched)
       }
   }
 
