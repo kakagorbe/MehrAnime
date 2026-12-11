@@ -128,11 +128,12 @@ class AnimeRepositoryImpl(
   // section page or re-typing a query answers instantly
   // instead of re-running the source requests. Only non-empty
   // successes are stored; a manual forceRefresh bypasses.
-  private val browsePageCacheLock = Any()
+  internal val browsePageCacheLock = Any()
   private val browsePageCache =
     LinkedHashMap<String, Pair<Long, PagedAnimeResult>>()
   private val searchResultCache =
     LinkedHashMap<String, Pair<Long, List<Anime>>>()
+  internal val searchGenreCache = LinkedHashMap<Int, List<String>>()
 
   private fun <T> freshCached(
     cache: LinkedHashMap<String, Pair<Long, T>>,
@@ -692,6 +693,7 @@ class AnimeRepositoryImpl(
   override suspend fun searchAnime(
     query: String,
     genre: String?,
+    genres: List<String>?,
     format: String?,
     status: String?,
     seasonYear: Int?,
@@ -721,8 +723,12 @@ class AnimeRepositoryImpl(
     // 1.0.88: brief merged-result cache — backspacing to a
     // query already searched in this session answers instantly
     // instead of re-running the three sources.
+    val includedGenres =
+      (genres.orEmpty() + listOfNotNull(genre?.takeIf { it.isNotBlank() }))
+        .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     val searchCacheKey =
-      trimmedQuery.lowercase() + "|" + (seasonYear?.toString() ?: "")
+      trimmedQuery.lowercase() + "|" + (seasonYear?.toString() ?: "") +
+        "|" + includedGenres.map(::normalizeGenreName).sorted().joinToString(",")
     if (!forceRefresh) {
       freshCached(searchResultCache, searchCacheKey)?.let { cached ->
         return NetworkResult.Success(
@@ -802,20 +808,22 @@ class AnimeRepositoryImpl(
         }
           ?: 0.0
       }
-    // Client-side filters, applied only where the hit carries the field:
-    // search hits carry no genres and no airing status (the search models
-    // have neither field), so `genre` and `status` cannot apply here and
-    // are ignored; `format` and `sort` have no source equivalent and are
-    // ignored too. Only `seasonYear` applies — to Animex hits, which
-    // carry a year; Filmjoo/Bolbol hits carry none and pass through.
+    // fix215: genres = hard AND after ranking; unknown dropped.
+    val yearFiltered =
+      if (seasonYear == null) ranked
+      else ranked.filter { anime ->
+        SourceIds.kindOf(anime.id) != SourceIds.SourceKind.ANIMEX ||
+          anime.seasonYear == seasonYear
+      }
     val filtered =
-      if (seasonYear == null) {
-        ranked
-      } else {
-        ranked.filter { anime ->
-          val kind = SourceIds.kindOf(anime.id)
-          kind != SourceIds.SourceKind.ANIMEX || anime.seasonYear == seasonYear
-        }
+      if (includedGenres.isEmpty()) yearFiltered
+      else {
+        val selectedNorms = includedGenres.map(::normalizeGenreName).toSet()
+        enrichSearchGenres(yearFiltered, animexHits.orEmpty())
+          .filter { anime ->
+            val norms = anime.genres.map(::normalizeGenreName).toSet()
+            selectedNorms.all { it in norms }
+          }
       }
     if (filtered.isNotEmpty()) {
       storeCached(searchResultCache, searchCacheKey, filtered)
@@ -862,7 +870,12 @@ class AnimeRepositoryImpl(
             .distinct()
             .filter { it.isNotBlank() }
             .filter { it != kept.romajiTitle && it != kept.englishTitle && it != kept.displayTitle }
-        canonical[existingIndex] = kept.copy(synonyms = mergedSynonyms)
+        canonical[existingIndex] =
+          kept.copy(
+            synonyms = mergedSynonyms,
+            genres = (kept.genres + hit.genres)
+              .map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+          )
       } else {
         canonical.add(hit)
       }
@@ -974,9 +987,8 @@ class AnimeRepositoryImpl(
         synonyms =
           listOf(entry.faTitle, entry.normalizedTitle)
             .filter { it.isNotBlank() && it != entry.title && it != display },
-        // The index entry carries no poster and no year (the JSON has
-        // them, but BolbolIndexEntry does not parse them) — both stay
-        // null rather than guessed.
+        // fix215: carry index genres.
+        genres = entry.genres,
       )
     }
   }
@@ -2183,7 +2195,10 @@ class AnimeRepositoryImpl(
    * the item details. Nothing matched, or any failure, is an empty
    * list — never a guessed genre.
    */
-  private suspend fun resolveAnimexGenres(base: Anime): List<String> {
+  internal suspend fun resolveAnimexGenres(
+    base: Anime,
+    keepGeneric: Boolean = false,
+  ): List<String> {
     val client = animexApiClient ?: return emptyList()
     val queries =
       listOf(base.displayTitle, base.romajiTitle, base.englishTitle)
@@ -2217,7 +2232,10 @@ class AnimeRepositoryImpl(
         val genres =
           details.data.genres
             .map { it.trim() }
-            .filter { it.isNotBlank() && normalizeGenreName(it) !in GENERIC_GENRE_NAMES }
+            .filter {
+              it.isNotBlank() &&
+                (keepGeneric || normalizeGenreName(it) !in GENERIC_GENRE_NAMES)
+            }
             .distinct()
         if (genres.isNotEmpty()) return genres
       }
@@ -2232,7 +2250,7 @@ class AnimeRepositoryImpl(
    * the half-space are stripped. The ORIGINAL spelling is what goes
    * to the server query, never this form.
    */
-  private fun normalizeGenreName(genre: String): String =
+  internal fun normalizeGenreName(genre: String): String =
     genre
       .trim()
       .replace("ـ", "")
@@ -3081,7 +3099,6 @@ class AnimeRepositoryImpl(
     // 1.0.34: genre names that carry no signal (Bolbol files every
     // title under "انیمه"/"انیمیشن") — never used for matching or for
     // the server query. Compared after [normalizeGenreName].
-    val GENERIC_GENRE_NAMES = setOf("انیمه", "انیمیشن")
     // 1.0.10: Filmjoo details — season probe cap (1..N until a season
     // returns zero episodes), title-candidate cap and hit-verification
     // cap for the mapping recovery, and the in-memory hit-cache cap.
