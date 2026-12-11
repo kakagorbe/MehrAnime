@@ -19,6 +19,7 @@ import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
+import com.example.domain.model.ComicTagRef
 import com.example.domain.model.ComicType
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -82,6 +83,26 @@ class NhentaiComicClient(
     // its own namespace (tag/parody/character/artist/group).
     if (filters.genres.any { it.nhentaiTagName.isNullOrBlank() }) return false
     return true
+  }
+
+  // fix215: expectation = the picked option's group namespace +
+  // slugified nhentai name, exactly how parseDetails records the
+  // gallery's own typed tags (tag/parody/character/artist/group/
+  // category stay separate dimensions).
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val name =
+        genre.nhentaiTagName?.takeIf { it.isNotBlank() } ?: return null
+      val key = ComicVocabulary.slugify(name)
+      if (key.isBlank()) return null
+      refs.add(
+        ComicTagRef(ComicVocabulary.namespaceOf(genre.group), key)
+      )
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -400,11 +421,20 @@ class NhentaiComicClient(
     val genres = ArrayList<String>()
     val authors = ArrayList<String>()
     val parodies = ArrayList<String>()
+    // fix215: every typed tag becomes evidence — character and
+    // category included (they used to be dropped, so a picked
+    // character/category could never be proven on this source).
+    val tagRefs = ArrayList<ComicTagRef>()
     var language: String? = null
     for (i in 0 until tagsJson.length()) {
       val tag = tagsJson.optJSONObject(i) ?: continue
       val name = tag.optString("name").trim()
       if (name.isBlank()) continue
+      val type = tag.optString("type").trim().lowercase()
+      val refKey = ComicVocabulary.slugify(name)
+      if (type.isNotBlank() && refKey.isNotBlank()) {
+        tagRefs.add(ComicTagRef(type, refKey))
+      }
       when (tag.optString("type")) {
         "tag" -> genres.add(name)
         "artist", "group" -> authors.add(name)
@@ -430,6 +460,8 @@ class NhentaiComicClient(
         pageCount = pageCount,
         favorites = root.optLong("num_favorites").takeIf { it > 0 },
         updatedAtEpochSec = root.optLong("upload_date").takeIf { it > 0 },
+        tagRefs = tagRefs.distinct(),
+        tagRefsComplete = true,
       )
     return ComicDetails(
       summary = summary,
