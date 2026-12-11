@@ -15,6 +15,7 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagRef
 import com.example.domain.model.ComicType
 import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
@@ -87,6 +88,21 @@ class MangaDistrictComicClient(
       return false
     }
     return true
+  }
+
+  // fix215: this source has one genre dimension only, so the
+  // expectation is that dimension + the raw slug the advanced
+  // search itself sends; details chips carry the same slug.
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val slug =
+        genre.mangaDistrictSlug?.takeIf { it.isNotBlank() } ?: return null
+      refs.add(ComicTagRef("tag", slug.trim().lowercase()))
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -284,12 +300,26 @@ class MangaDistrictComicClient(
         "on-hold" -> ComicStatus.HIATUS
         else -> ComicStatus.UNKNOWN
       }
-    val genres =
+    // fix215: keep each chip's slug as evidence (it used to be
+    // thrown away, leaving only the shown label).
+    val genreChips =
       GENRE_CHIP_REGEX.findAll(html)
-        .map { comicDecodeEntities(it.groupValues[2]).trim() }
+        .map {
+          it.groupValues[1].trim().lowercase() to
+            comicDecodeEntities(it.groupValues[2]).trim()
+        }
+        .toList()
+    val genres =
+      genreChips
+        .map { it.second }
         .filter { it.isNotBlank() }
         .distinct()
-        .toList()
+    val tagRefs =
+      genreChips
+        .map { it.first }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .map { ComicTagRef("tag", it) }
     val authors = creditNames(html, "Authors")
     val artists = creditNames(html, "Artist")
     val alternateTitle =
@@ -328,6 +358,8 @@ class MangaDistrictComicClient(
         country = ComicCountry.KOREA,
         status = status,
         genres = genres,
+        tagRefs = tagRefs,
+        tagRefsComplete = true,
         chapterCount = chapters.size.takeIf { it > 0 },
         rating = rating,
         updatedAtEpochSec = chapters.lastOrNull()?.publishedAtEpochSec,
