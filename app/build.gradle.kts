@@ -21,36 +21,38 @@ listOf("logo_header", "logo_splash").forEach { name ->
   }
 }
 
-// 1.0.27: the launcher icon is Amin's catgirl picture
-// (ic_launcher_catgirl.webp.b64, 192px WebP — the whole picture on a dark
-// purple background, with margins so the launcher's circle/squircle mask
-// never cuts the face or the ears) because the push route cannot store raw
-// binary. It is installed as a LEGACY mipmap icon
-// (mipmap-xxxhdpi/ic_launcher.png + ic_launcher_round.png) so the whole
-// picture fills the launcher shape instead of being shrunk into a small
-// circle by the adaptive-icon layers.
-// The adaptive-icon XMLs (mipmap-anydpi-v26) and the old template legacy
-// webp files are deleted at configuration time so the resource merger sees
-// exactly one ic_launcher / ic_launcher_round.
-val catgirlIconEncoded = file("ic_launcher_catgirl.webp.b64")
-if (catgirlIconEncoded.exists()) {
-  val iconBytes = Base64.getDecoder().decode(catgirlIconEncoded.readText().trim())
-  val xxxhdpi = file("src/main/res/mipmap-xxxhdpi")
-  xxxhdpi.mkdirs()
-  File(xxxhdpi, "ic_launcher.png").writeBytes(iconBytes)
-  File(xxxhdpi, "ic_launcher_round.png").writeBytes(iconBytes)
-  // Remove the adaptive-icon XMLs: with them present the launcher renders
-  // the foreground shrunk inside the background.
-  file("src/main/res/mipmap-anydpi-v26/ic_launcher.xml").delete()
-  file("src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml").delete()
-  // Remove the old template legacy webp files so no density keeps the
-  // placeholder icon (the xxxhdpi PNG scales down for lower densities).
-  listOf("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi").forEach { d ->
+// fix217: the launcher icon is Amin's chosen Mehr Anime logo (emerald
+// crescent moon + gold play button + Persian name on a dark background),
+// stored as base64 WebP text because the push route cannot store raw
+// binary. Legacy icons are decoded per density (mdpi 48px .. xxxhdpi
+// 192px, logo inset on the matching dark background so the launcher
+// circle/squircle mask never cuts the frame or the name) and installed
+// as ic_launcher + ic_launcher_round in every mipmap density. The
+// adaptive icon (mipmap-anydpi-v26) keeps its XMLs: the 432px foreground
+// has the logo inside the safe zone over the dark
+// @drawable/ic_launcher_background.
+listOf("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi").forEach { d ->
+  val encoded = file("ic_launcher_$d.webp.b64")
+  if (encoded.exists()) {
+    val iconBytes = Base64.getDecoder().decode(encoded.readText().trim())
+    val dir = file("src/main/res/mipmap-$d")
+    dir.mkdirs()
+    File(dir, "ic_launcher.png").writeBytes(iconBytes)
+    File(dir, "ic_launcher_round.png").writeBytes(iconBytes)
+    // Remove the old template legacy webp files so the resource merger
+    // sees exactly one ic_launcher / ic_launcher_round per density.
     file("src/main/res/mipmap-$d/ic_launcher.webp").delete()
     file("src/main/res/mipmap-$d/ic_launcher_round.webp").delete()
   }
-  // The adaptive foreground drawables are no longer used.
-  file("src/main/res/drawable/ic_launcher_foreground.png").delete()
+}
+val launcherForegroundEncoded = file("ic_launcher_foreground.webp.b64")
+if (launcherForegroundEncoded.exists()) {
+  val foregroundBytes =
+    Base64.getDecoder().decode(launcherForegroundEncoded.readText().trim())
+  val drawable = file("src/main/res/drawable")
+  drawable.mkdirs()
+  File(drawable, "ic_launcher_foreground.png").writeBytes(foregroundBytes)
+  // A template vector foreground would duplicate the resource name.
   file("src/main/res/drawable/ic_launcher_foreground.xml").delete()
 }
 
