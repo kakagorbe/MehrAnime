@@ -155,7 +155,10 @@ object ComicVocabulary {
     if (slug.isBlank()) return option
     val namespace = namespaceOf(option.group)
     return option.copy(
-      nhentaiTagName = option.nhentaiTagName ?: option.label,
+      // fix215: the completed nhentai name is the cleaned label
+      // (namespace prefix / (female) suffix stripped, lowercased),
+      // not the raw label — nhentai names never carry either.
+      nhentaiTagName = option.nhentaiTagName ?: cleanLabel(option.label),
       ehentaiTag =
         option.ehentaiTag
           ?: when (option.group) {
