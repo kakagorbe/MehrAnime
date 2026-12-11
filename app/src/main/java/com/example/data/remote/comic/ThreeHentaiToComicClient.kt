@@ -16,6 +16,7 @@ import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
+import com.example.domain.model.ComicTagRef
 import com.example.domain.model.ComicType
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -107,6 +108,28 @@ class ThreeHentaiToComicClient(
       return false
     }
     return true
+  }
+
+  // fix215: expectation = the picked option's group namespace +
+  // its raw slug (multi-pick here is tag-only; other dimensions
+  // ride the archive intersection). Details evidence records
+  // each field slug raw AND without a trailing -female/-male
+  // archive variant, like 3hentai.
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val slug =
+        genre.threeHentaiToSlug?.takeIf { it.isNotBlank() } ?: return null
+      refs.add(
+        ComicTagRef(
+          ComicVocabulary.namespaceOf(genre.group),
+          slug.trim().lowercase(),
+        )
+      )
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -369,6 +392,20 @@ class ThreeHentaiToComicClient(
           )
         }
         .toList()
+    // fix215: every labelled field becomes evidence with its
+    // dimension intact — parody/character included (before,
+    // only tag/artist/group/language/category were read).
+    val tagRefs = ArrayList<ComicTagRef>()
+    for ((dimension, slug, _) in fields) {
+      val cleanSlug = slug.trim().lowercase()
+      if (cleanSlug.isBlank()) continue
+      tagRefs.add(ComicTagRef(dimension, cleanSlug))
+      val plain =
+        cleanSlug.removeSuffix("-female").removeSuffix("-male")
+      if (plain.isNotBlank() && plain != cleanSlug) {
+        tagRefs.add(ComicTagRef(dimension, plain))
+      }
+    }
     val tagSlugs =
       fields.filter { it.first == "tag" }.map { it.second }.distinct()
     val tagLabels =
@@ -406,6 +443,8 @@ class ThreeHentaiToComicClient(
           if (western) ComicCountry.WESTERN else ComicCountry.JAPAN,
         status = ComicStatus.UNKNOWN,
         genres = tagLabels,
+        tagRefs = tagRefs.distinct(),
+        tagRefsComplete = true,
         chapterCount = 1,
         pageCount = pageCount ?: pages.size.takeIf { it > 0 },
         favorites = favorites,
