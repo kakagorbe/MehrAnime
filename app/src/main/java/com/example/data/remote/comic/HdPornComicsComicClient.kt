@@ -15,6 +15,7 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagRef
 import com.example.domain.model.ComicType
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
@@ -107,6 +108,20 @@ class HdPornComicsComicClient(
     ).count { it }
     if (routes > 1) return false
     return true
+  }
+
+  // fix215: one tag dimension only — expectation is that
+  // dimension + the raw slug the tag archive itself joins.
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val slug =
+        genre.hdPornComicsSlug?.takeIf { it.isNotBlank() } ?: return null
+      refs.add(ComicTagRef("tag", slug.trim().lowercase()))
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -297,6 +312,13 @@ class HdPornComicsComicClient(
             if ("ongoing" in tagSlugs) ComicStatus.ONGOING
             else ComicStatus.UNKNOWN,
           genres = genreLabels(chunk),
+          // fix215: the card's tag classes are its complete tag
+          // set, so multi-genre proof is free on the card. A
+          // card with no tag classes at all stays partial —
+          // absence there proves nothing, details decides.
+          tagRefs =
+            tagSlugs.map { ComicTagRef("tag", it.lowercase()) },
+          tagRefsComplete = tagSlugs.isNotEmpty(),
           pageCount = pageCount,
           views = views,
         )
@@ -351,6 +373,9 @@ class HdPornComicsComicClient(
           tagLinks.map { cleanGenreLabel(it.second) }
             .filter { it.isNotBlank() }
             .distinct(),
+        tagRefs =
+          allTagSlugs.map { ComicTagRef("tag", it.lowercase()) },
+        tagRefsComplete = allTagSlugs.isNotEmpty(),
         chapterCount = 1,
         pageCount = pageUrls.size.takeIf { it > 0 } ?: declaredImages,
       )
