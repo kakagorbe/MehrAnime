@@ -24,6 +24,7 @@ import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.ReportSender
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.streaming.AniVaultApiClient
 import com.example.data.remote.streaming.AnimexApiClient
 import com.example.data.remote.streaming.AnimexHome
 import com.example.data.remote.streaming.AnimexHomeItem
@@ -73,6 +74,11 @@ class AnimeRepositoryImpl(
   // search merges them; without them search is source-less.
   private val animexApiClient: AnimexApiClient? = null,
   private val bolbolJanClient: BolbolJanClient? = null,
+  // fix213: AniVault joins the details-page episode union as a
+  // proven-episode probe (see enrichNormalEpisodes). Same
+  // nullable-optional pattern; MainShell wires it with a long
+  // call timeout, other callers may omit it.
+  private val aniVaultApiClient: AniVaultApiClient? = null,
   // 1.0.10: legacy (positive-id) details look up the title from the
   // watchlist / history row (see [legacyDetails]). Null when the caller
   // does not provide one; legacy details then fall back to title
@@ -1488,24 +1494,29 @@ class AnimeRepositoryImpl(
   }
 
   /**
-   * fix212: episode union across the normal sources. Details
-   * are single-source by id (home/browse ids are Animex), so a
-   * newest episode only Filmjoo has never got a row — playback
-   * resolve already races every source, the row was the whole
-   * bottleneck. This runs AFTER details emitted: the other two
-   * sources are searched in parallel, best-effort, each capped
-   * at [ENRICH_EPISODES_TIMEOUT_MS]; identity must pass
-   * [TitleMatcher] (0.80 + token/season agreement) and the year
-   * when both sides know it — an uncertain match adds nothing,
-   * a wrong episode is worse than a late one. Filmjoo is asked
-   * only for seasons the main list already has (no 2..10
-   * probe); Bolbol only when its index is already loaded and
-   * fresh (never a 28 MB download for a details page). AniVault
-   * stays playback-only (cold search+watch is far too slow for
-   * a list). Union by (season, episode), main metadata wins,
-   * nothing is ever removed; null when nothing was added.
+   * fix212/fix213: episode union across the normal sources.
+   * Details are single-source by id (home/browse ids are
+   * Animex), so a newest episode only another source has
+   * never got a row — resolve already races every source.
+   * Runs AFTER details emitted, never delays them: sources
+   * in parallel, best-effort, [onPartial] fires with a
+   * growing snapshot as each answers. Identity must pass
+   * [TitleMatcher] (0.80 + token/season) and the year when
+   * both sides know it. Union by (season, episode), main
+   * metadata wins, nothing removed; null if nothing added.
+   * fix213: AniVault joins as a proven-episode probe (watch
+   * success only, strict identity + year, capped,
+   * single-season lists only); Filmjoo searched raw, only
+   * the matched hit's mediaId fetched, queries ordered per
+   * source script; existence entries count, aired count
+   * fills a small gap; empty fetches fall through to the
+   * next hit/query; next season asked too; nothing-added
+   * cached only briefly.
    */
-  override suspend fun enrichNormalEpisodes(anime: Anime): Anime? {
+  override suspend fun enrichNormalEpisodes(
+    anime: Anime,
+    onPartial: ((Anime) -> Unit)?,
+  ): Anime? {
     val kind = SourceIds.kindOf(anime.id)
     if (kind != SourceIds.SourceKind.FILMJOO &&
       kind != SourceIds.SourceKind.ANIMEX &&
@@ -1526,55 +1537,21 @@ class AnimeRepositoryImpl(
         ?.takeIf { System.currentTimeMillis() < it.first }
         ?.let { return it.second }
     }
-    val candidates = titleCandidatesFor(anime)
-    val queries =
-      (candidates + anime.displayTitle)
+    val candidates =
+      (titleCandidatesFor(anime) + anime.displayTitle)
         .filter { it.isNotBlank() }
         .distinct()
-        .take(MAX_ENRICH_QUERIES)
-    if (queries.isEmpty()) return null
-    val seasons =
-      anime.episodes.mapNotNull { it.seasonNumber }
-        .distinct().sorted().ifEmpty { listOf(1) }
-    val others = coroutineScope {
-      listOf(
-        async {
-          if (kind == SourceIds.SourceKind.FILMJOO) {
-            emptyList()
-          } else {
-            enrichEpisodesFrom(
-              queries, candidates, anime,
-              search = { query -> searchFilmjoo(query) },
-              episodes = { hit -> filmjooUnionEpisodes(hit, anime.id, seasons) },
-            )
-          }
-        },
-        async {
-          if (kind == SourceIds.SourceKind.ANIMEX) {
-            emptyList()
-          } else {
-            enrichEpisodesFrom(
-              queries, candidates, anime,
-              search = { query -> searchAnimex(query) },
-              episodes = { hit -> animexUnionEpisodes(hit, anime.id) },
-            )
-          }
-        },
-        async {
-          if (kind == SourceIds.SourceKind.BOLBOL_JAN ||
-            bolbolJanClient?.isIndexReady() != true
-          ) {
-            emptyList()
-          } else {
-            enrichEpisodesFrom(
-              queries, candidates, anime,
-              search = { query -> searchBolbol(query) },
-              episodes = { hit -> bolbolUnionEpisodes(hit, anime.id) },
-            )
-          }
-        },
-      ).awaitAll()
-    }
+    if (candidates.isEmpty()) return null
+    val mainSeasons =
+      anime.episodes.map { it.seasonNumber ?: 1 }
+        .distinct().sorted()
+    // Filmjoo seasons: the list's own plus the next one
+    // (new-season episode 1); clamped answers are filtered
+    // by season number in filmjooUnionEpisodes.
+    val filmjooSeasons =
+      (mainSeasons.ifEmpty { listOf(1) } +
+        listOf((mainSeasons.maxOrNull() ?: 1) + 1))
+        .distinct().filter { it in 1..MAX_FILMJO0_SEASONS }
     val merged = LinkedHashMap<Pair<Int, Int>, Episode>()
     anime.episodes.forEach { episode ->
       merged.putIfAbsent(
@@ -1583,98 +1560,306 @@ class AnimeRepositoryImpl(
       )
     }
     val mainCount = merged.size
-    others.flatten().forEach { episode ->
-      if (episode.episodeNumber > 0) {
-        merged.putIfAbsent(
-          (episode.seasonNumber ?: 1) to episode.episodeNumber,
-          episode,
+    val mergedLock = Any()
+
+    fun snapshotLocked(): Anime {
+      val episodes =
+        merged.values.sortedWith(
+          compareBy<Episode> { it.seasonNumber ?: 1 }
+            .thenBy { it.episodeNumber },
         )
+      return anime.copy(
+        episodes = episodes,
+        episodesCount =
+          maxOf(anime.episodesCount ?: 0, episodes.size)
+            .takeIf { it > 0 },
+      )
+    }
+
+    // Merge one source's episodes; emit only on growth.
+    fun mergeAndEmit(episodes: List<Episode>) {
+      if (episodes.isEmpty()) return
+      val snapshot =
+        synchronized(mergedLock) {
+          val before = merged.size
+          episodes.forEach { episode ->
+            if (episode.episodeNumber > 0) {
+              merged.putIfAbsent(
+                (episode.seasonNumber ?: 1) to episode.episodeNumber,
+                episode,
+              )
+            }
+          }
+          if (merged.size == before) null else snapshotLocked()
+        }
+      if (snapshot != null) onPartial?.invoke(snapshot)
+    }
+
+    // Highest gap-free episode of [season] from [start]:
+    // AniVault probes after this (fast sources' rows are
+    // skipped, a gap is still probed).
+    fun contiguousAfter(season: Int, start: Int): Int =
+      synchronized(mergedLock) {
+        var current = start
+        while (merged.containsKey(season to (current + 1))) {
+          current++
+        }
+        current
       }
+
+    coroutineScope {
+      val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+      val filmjoo = filmjooApiClient
+      if (kind != SourceIds.SourceKind.FILMJOO && filmjoo != null) {
+        jobs += async {
+          mergeAndEmit(
+            enrichFrom(
+              queries = enrichQueries(candidates, persianFirst = true),
+              candidates = candidates,
+              anime = anime,
+              timeoutMs = FILMJOO_ENRICH_TIMEOUT_MS,
+              search = { query ->
+                filmjoo.search(query)
+                  .take(MAX_SEARCH_HITS_PER_SOURCE)
+              },
+              titles = { hit -> listOf(hit.titleEn, hit.titleFa) },
+              year = { null },
+              episodes = { hit ->
+                filmjooUnionEpisodes(hit, anime.id, filmjooSeasons)
+              },
+            )
+          )
+        }
+      }
+      if (kind != SourceIds.SourceKind.ANIMEX &&
+        animexApiClient != null
+      ) {
+        jobs += async {
+          mergeAndEmit(
+            enrichFrom(
+              queries = enrichQueries(candidates, persianFirst = false),
+              candidates = candidates,
+              anime = anime,
+              timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
+              search = { query -> searchAnimex(query).orEmpty() },
+              titles = { hit -> hit.titleCandidates + hit.displayTitle },
+              year = { hit -> hit.seasonYear },
+              episodes = { hit -> animexUnionEpisodes(hit, anime.id) },
+            )
+          )
+        }
+      }
+      if (kind != SourceIds.SourceKind.BOLBOL_JAN &&
+        bolbolJanClient?.isIndexReady() == true
+      ) {
+        jobs += async {
+          mergeAndEmit(
+            enrichFrom(
+              queries = enrichQueries(candidates, persianFirst = true),
+              candidates = candidates,
+              anime = anime,
+              timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
+              search = { query -> searchBolbol(query).orEmpty() },
+              titles = { hit -> hit.titleCandidates + hit.displayTitle },
+              year = { hit -> hit.seasonYear },
+              episodes = { hit -> bolbolUnionEpisodes(hit, anime.id) },
+            )
+          )
+        }
+      }
+      // AniVault probe: single-season lists only.
+      val aniVault = aniVaultApiClient
+      val singleSeason = mainSeasons.singleOrNull()
+      val lastEpisode =
+        anime.episodes
+          .filter { (it.seasonNumber ?: 1) == singleSeason }
+          .maxOfOrNull { it.episodeNumber }
+      if (aniVault != null && singleSeason != null &&
+        lastEpisode != null && lastEpisode > 0
+      ) {
+        jobs += async {
+          withTimeoutOrNull(ANIVAULT_ENRICH_TIMEOUT_MS) {
+            try {
+              aniVault.probeEpisodesAfter(
+                titleCandidates = candidates,
+                seasonYear = anime.seasonYear,
+                searchQueries =
+                  enrichQueries(candidates, persianFirst = false),
+                afterEpisode = {
+                  contiguousAfter(singleSeason, lastEpisode)
+                },
+                maxProbe = ANIVAULT_MAX_PROBE,
+                onProven = { episodeNumber ->
+                  mergeAndEmit(
+                    listOf(
+                      Episode(
+                        animeId = anime.id,
+                        episodeNumber = episodeNumber,
+                        title = "",
+                        seasonNumber = singleSeason,
+                      )
+                    )
+                  )
+                },
+              )
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              // Best-effort: AniVault failing adds nothing.
+            }
+          }
+          Unit
+        }
+      }
+      jobs.awaitAll()
     }
     val result =
-      if (merged.size == mainCount) {
-        null
-      } else {
-        val episodes =
-          merged.values.sortedWith(
-            compareBy<Episode> { it.seasonNumber ?: 1 }
-              .thenBy { it.episodeNumber },
-          )
-        anime.copy(
-          episodes = episodes,
-          episodesCount =
-            maxOf(anime.episodesCount ?: 0, episodes.size)
-              .takeIf { it > 0 },
-        )
+      synchronized(mergedLock) {
+        if (merged.size == mainCount) null else snapshotLocked()
       }
     synchronized(enrichEpisodesCache) {
       if (enrichEpisodesCache.size >= MAX_CACHED_PAGES) {
         enrichEpisodesCache.clear()
       }
+      // fix213: positive union cached 5 min; nothing-added
+      // (maybe just a timeout) only briefly, so reopening
+      // retries instead of replaying the failure.
+      val ttl =
+        if (result != null) {
+          HOME_FEEDS_CACHE_TTL_MS
+        } else {
+          ENRICH_NEGATIVE_CACHE_TTL_MS
+        }
       enrichEpisodesCache[cacheKey] =
-        System.currentTimeMillis() + HOME_FEEDS_CACHE_TTL_MS to result
+        System.currentTimeMillis() + ttl to result
     }
     return result
   }
 
   /**
-   * fix212: one other source's episodes for [anime], or empty.
-   * Queries run in order until a strict identity match is found;
-   * the whole source is capped and failure-isolated.
+   * fix213: search strings for one union source, best first:
+   * its filing script first (Persian Filmjoo/Bolbol, Latin
+   * Animex/AniVault), plus short colon-prefix variants.
+   * Identity is proven against the full candidates only.
    */
-  private suspend fun enrichEpisodesFrom(
+  private fun enrichQueries(
+    candidates: List<String>,
+    persianFirst: Boolean,
+  ): List<String> {
+    fun isPersianScript(title: String): Boolean =
+      title.any { it.code in 0x0600..0x06FF }
+    val ordered =
+      candidates.sortedByDescending {
+        isPersianScript(it) == persianFirst
+      }
+    return buildList {
+      ordered.forEach { title ->
+        add(title)
+        val prefix = title.substringBefore(':').trim()
+        if (prefix.length >= 3 && prefix != title) add(prefix)
+      }
+    }.distinct().take(MAX_ENRICH_QUERIES)
+  }
+
+  /**
+   * fix212/fix213: one other source's episodes, or empty.
+   * Strict-matched hits tried best-first; an empty episode
+   * fetch falls through to the next hit/query. Capped and
+   * failure-isolated.
+   */
+  private suspend fun <T> enrichFrom(
     queries: List<String>,
     candidates: List<String>,
     anime: Anime,
-    search: suspend (String) -> List<Anime>?,
-    episodes: suspend (Anime) -> List<Episode>,
+    timeoutMs: Long,
+    search: suspend (String) -> List<T>,
+    titles: (T) -> List<String>,
+    year: (T) -> Int?,
+    episodes: suspend (T) -> List<Episode>,
   ): List<Episode> =
-    withTimeoutOrNull(ENRICH_EPISODES_TIMEOUT_MS) {
-      try {
-        var matched: Anime? = null
-        for (query in queries) {
-          val hits = search(query).orEmpty()
-          matched =
-            hits
-              .mapNotNull { hit ->
-                if (anime.seasonYear != null &&
-                  hit.seasonYear != null &&
-                  anime.seasonYear != hit.seasonYear
-                ) {
-                  return@mapNotNull null
-                }
-                val score =
-                  TitleMatcher.findBestMatch(
-                    candidates,
-                    hit.titleCandidates + hit.displayTitle,
-                  )?.score ?: return@mapNotNull null
-                hit to score
+    withTimeoutOrNull(timeoutMs) {
+      for (query in queries) {
+        val hits =
+          try {
+            search(query)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            continue
+          }
+        val matched =
+          hits
+            .mapNotNull { hit ->
+              val hitYear = year(hit)
+              if (anime.seasonYear != null && hitYear != null &&
+                anime.seasonYear != hitYear
+              ) {
+                return@mapNotNull null
               }
-              .maxByOrNull { it.second }
-              ?.first
-          if (matched != null) break
+              val score =
+                TitleMatcher.findBestMatch(candidates, titles(hit))
+                  ?.score ?: return@mapNotNull null
+              hit to score
+            }
+            .sortedByDescending { it.second }
+            .take(MAX_ENRICH_HITS_TO_TRY)
+        for ((hit, _) in matched) {
+          val found =
+            try {
+              episodes(hit)
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
+          if (found.isNotEmpty()) return@withTimeoutOrNull found
         }
-        matched?.let { episodes(it) } ?: emptyList()
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-        emptyList()
       }
+      emptyList()
     } ?: emptyList()
 
-  /** fix212: Filmjoo episodes for the seasons already shown. */
+  /**
+   * fix212/fix213: Filmjoo episodes for the seasons asked;
+   * only the matched hit's mediaId is fetched (one retry,
+   * longer cap); existence entries count.
+   */
   private suspend fun filmjooUnionEpisodes(
-    hit: Anime,
+    hit: FilmjooSearchResult,
     domainId: Int,
     seasons: List<Int>,
   ): List<Episode> {
     val client = filmjooApiClient ?: return emptyList()
-    val mediaId = SourceIds.filmjooMediaId(hit.id) ?: return emptyList()
+    var mediaId: Int? = null
+    repeat(2) {
+      if (mediaId == null) {
+        mediaId =
+          withTimeoutOrNull(FILMJO0_MEDIA_ID_TIMEOUT_MS * 3) {
+            try {
+              client.fetchMediaId(hit.slug)
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              null
+            }
+          }
+      }
+    }
+    val resolvedMediaId = mediaId ?: return emptyList()
+    // Remember the hit like the search path does.
+    synchronized(filmjooHitCache) {
+      if (filmjooHitCache.size >= MAX_FILMJO0_CACHED_HITS) {
+        filmjooHitCache.clear()
+      }
+      filmjooHitCache[resolvedMediaId] = hit
+    }
+    saveFilmjooSlug(hit, resolvedMediaId)
     return coroutineScope {
       seasons.map { season ->
         async {
           when (val result = bestEffort {
-            client.fetchEpisodes(mediaId, season)
+            client.fetchEpisodes(
+              resolvedMediaId, season, includeUnplayable = true,
+            )
           }) {
             is NetworkResult.Success ->
               result.data
@@ -1697,30 +1882,55 @@ class AnimeRepositoryImpl(
     }
   }
 
-  /** fix212: Animex episodes from the download groups. */
+  /**
+   * fix212/fix213: Animex group episodes (existence entries
+   * included) plus a small aired-count gap fill.
+   */
   private suspend fun animexUnionEpisodes(
     hit: Anime,
     domainId: Int,
   ): List<Episode> {
     val client = animexApiClient ?: return emptyList()
     val animexId = SourceIds.animexId(hit.id) ?: return emptyList()
-    return when (val result = bestEffort {
-      client.fetchItemAllEpisodes(animexId)
-    }) {
-      is NetworkResult.Success ->
-        result.data
-          .filter { it.episodeNumber > 0 }
-          .map { entry ->
+    val entries =
+      when (val result = bestEffort {
+        client.fetchItemAllEpisodes(animexId, includeUnplayable = true)
+      }) {
+        is NetworkResult.Success -> result.data
+        else -> return emptyList()
+      }
+    val episodes =
+      entries
+        .filter { it.episodeNumber > 0 }
+        .map { entry ->
+          Episode(
+            animeId = domainId,
+            episodeNumber = entry.episodeNumber,
+            title = "",
+            seasonNumber = entry.seasonNumber,
+            fileSizeBytes = entry.fileSize,
+          )
+        }
+        .toMutableList()
+    val aired = hit.episodesCount
+    val seasons = episodes.map { it.seasonNumber ?: 1 }.distinct()
+    if (aired != null && seasons.size <= 1) {
+      val season = seasons.singleOrNull() ?: 1
+      val maxEpisode = episodes.maxOfOrNull { it.episodeNumber } ?: 0
+      if (aired > maxEpisode && aired - maxEpisode <= MAX_AIRED_GAP_FILL) {
+        for (number in (maxEpisode + 1)..aired) {
+          episodes.add(
             Episode(
               animeId = domainId,
-              episodeNumber = entry.episodeNumber,
+              episodeNumber = number,
               title = "",
-              seasonNumber = entry.seasonNumber,
-              fileSizeBytes = entry.fileSize,
+              seasonNumber = season,
             )
-          }
-      else -> emptyList()
+          )
+        }
+      }
     }
+    return episodes
   }
 
   /** fix212: Bolbol episodes from the post page links. */
@@ -2413,7 +2623,12 @@ class AnimeRepositoryImpl(
     // (empty / clamped / failed season ends the probe), so the result
     // is identical to the old loop — only the waiting is gone.
     val first =
-      when (val result = bestEffort { client.fetchEpisodes(mediaId, 1) }) {
+      when (val result = bestEffort {
+        // fix213: existence entries count for the list (a
+        // dubbed / link-less newest episode still gets its
+        // row; resolve never plays a dub).
+        client.fetchEpisodes(mediaId, 1, includeUnplayable = true)
+      }) {
         is NetworkResult.Success -> result.data
         else -> return emptyList()
       }
@@ -2421,7 +2636,11 @@ class AnimeRepositoryImpl(
     val rest = coroutineScope {
       (2..MAX_FILMJO0_SEASONS).map { season ->
         async {
-          when (val result = bestEffort { client.fetchEpisodes(mediaId, season) }) {
+          when (val result = bestEffort {
+            client.fetchEpisodes(
+              mediaId, season, includeUnplayable = true,
+            )
+          }) {
             is NetworkResult.Success -> result.data
             else -> emptyList()
           }
@@ -2455,7 +2674,14 @@ class AnimeRepositoryImpl(
     // is required, episodes/extras stay best-effort.
     val (detailsResult, episodesResult, extrasResult) = coroutineScope {
       val details = async { client.fetchItemDetails(animexId) }
-      val episodes = async { bestEffort { client.fetchItemAllEpisodes(animexId) } }
+      val episodes = async {
+        bestEffort {
+          // fix213: existence entries count for the list
+          // (locked / dubbed / link-less rows still appear;
+          // resolve never plays a dub).
+          client.fetchItemAllEpisodes(animexId, includeUnplayable = true)
+        }
+      }
       val extras = async { bestEffort { client.fetchItemExtras(animexId) } }
       Triple(details.await(), episodes.await(), extras.await())
     }
@@ -2487,11 +2713,41 @@ class AnimeRepositoryImpl(
         is NetworkResult.Success -> extrasResult.data
         else -> null
       }
+    // fix213: aired count ahead of the download groups fills
+    // a small gap above the single season; a large gap or a
+    // multi-season item is not trusted.
+    val aired = (detailsResult as? NetworkResult.Success)
+      ?.data?.episodesAired
+    val groupSeasons =
+      realEpisodes.map { it.seasonNumber ?: 1 }.distinct()
+    val filledEpisodes =
+      if (aired != null && realEpisodes.isNotEmpty() &&
+        groupSeasons.size == 1
+      ) {
+        val season = groupSeasons.single()
+        val maxEpisode = realEpisodes.maxOf { it.episodeNumber }
+        if (aired > maxEpisode &&
+          aired - maxEpisode <= MAX_AIRED_GAP_FILL
+        ) {
+          realEpisodes + ((maxEpisode + 1)..aired).map { number ->
+            Episode(
+              animeId = base.id,
+              episodeNumber = number,
+              title = "",
+              seasonNumber = season,
+            )
+          }
+        } else {
+          realEpisodes
+        }
+      } else {
+        realEpisodes
+      }
     return NetworkResult.Success(
       base.copy(
-        episodes = realEpisodes.ifEmpty { base.episodes },
+        episodes = filledEpisodes.ifEmpty { base.episodes },
         episodesCount =
-          base.episodesCount ?: realEpisodes.maxOfOrNull { it.episodeNumber },
+          base.episodesCount ?: filledEpisodes.maxOfOrNull { it.episodeNumber },
         characters = extras?.characters.orEmpty().ifEmpty { base.characters },
       )
     )
@@ -2789,10 +3045,17 @@ class AnimeRepositoryImpl(
     const val HOME_FEEDS_CACHE_TTL_MS = 5 * 60 * 1000L
     const val HOME_SECTION_TIMEOUT_MS = 15_000L
     const val MAX_CACHED_PAGES = 24
-    // fix212: per-source cap + query cap for the background
-    // episode union (enrichNormalEpisodes).
-    const val ENRICH_EPISODES_TIMEOUT_MS = 12_000L
-    const val MAX_ENRICH_QUERIES = 4
+    // fix212/fix213: union caps. The old single 12 s cap
+    // killed slow Filmjoo searches; background work can be
+    // generous without delaying the page.
+    const val FILMJOO_ENRICH_TIMEOUT_MS = 45_000L
+    const val ENRICH_SOURCE_TIMEOUT_MS = 30_000L
+    const val ANIVAULT_ENRICH_TIMEOUT_MS = 180_000L
+    const val ANIVAULT_MAX_PROBE = 6
+    const val MAX_ENRICH_QUERIES = 6
+    const val MAX_ENRICH_HITS_TO_TRY = 3
+    const val ENRICH_NEGATIVE_CACHE_TTL_MS = 60_000L
+    const val MAX_AIRED_GAP_FILL = 12
     // 1.0.6: per-source caps for the multi-source search merge (see
     // searchAnime). A timeout is "that source contributed nothing",
     // never a search failure.
