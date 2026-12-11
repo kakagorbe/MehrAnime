@@ -1127,11 +1127,14 @@ class AnimationApiClient(
         // served let every model video through the filter.
         channelSlug != null -> emptySet()
         selected.isEmpty() -> emptySet()
+        // Only a real /tags/ or /categories/ listing (single
+        // option, no query) proves that option server-side.
+        // KVS search merely generates candidates: a slug in
+        // the search terms proves nothing about a card, so
+        // every other selected option is proven per item
+        // from its detail tags in verifyCandidates.
         query.isBlank() && selected.size == 1 && allHaveSlugs ->
           setOf(selected.first().key)
-        allHaveSlugs ->
-          selected.filter { !it.rule34VideoIsCategory }
-            .map { it.key }.toSet()
         else -> emptySet()
       }
     val url =
@@ -1372,15 +1375,12 @@ class AnimationApiClient(
               "&from_videos=$page&from_albums=$page"
           ajax = true
         }
-        // Space search is the server AND form; category items
-        // still prove themselves from detail tags.
-        served =
-          if (allHaveSlugs) {
-            selected.filter { !it.rule34TubeIsCategory }
-              .map { it.key }.toSet()
-          } else {
-            emptySet()
-          }
+        // Search only generates candidates: a slug in the
+        // search terms proves nothing about a card (cards
+        // carry no tags), so no option is served here —
+        // every selected option is proven per item from
+        // its detail tags in verifyCandidates.
+        served = emptySet()
       }
     }
     val html =
