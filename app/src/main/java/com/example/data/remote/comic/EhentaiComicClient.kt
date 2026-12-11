@@ -13,6 +13,7 @@ import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
+import com.example.domain.model.ComicTagRef
 import com.example.data.remote.common.NetworkResult
 import com.example.domain.model.ComicType
 import kotlinx.coroutines.CancellationException
@@ -113,6 +114,24 @@ class EhentaiComicClient(
       return false
     }
     return true
+  }
+
+  // fix215: expectation = the ehentaiTag namespace + exact name
+  // (slugified on both sides), so female:X and male:X stay
+  // different refs and a parody never matches a same-named tag.
+  override fun expectedTagRefs(
+    genres: Collection<ComicGenreOption>,
+  ): List<ComicTagRef>? {
+    val refs = ArrayList<ComicTagRef>(genres.size)
+    for (genre in genres) {
+      val tag =
+        genre.ehentaiTag?.takeIf { it.isNotBlank() } ?: return null
+      val namespace = tag.substringBefore(':', "female").trim().lowercase()
+      val key = ComicVocabulary.slugify(tag.substringAfter(':', tag))
+      if (namespace.isBlank() || key.isBlank()) return null
+      refs.add(ComicTagRef(namespace, key))
+    }
+    return refs
   }
 
   override suspend fun search(
@@ -401,12 +420,39 @@ class EhentaiComicClient(
             match.groupValues[1].ifBlank { match.groupValues[2] }
           ).trim()
         }?.takeIf { it.isNotBlank() }
-      val genres =
+      // fix215: card chips carry the full namespaced tag in
+      // their title ("female:big breasts"); the shown genres
+      // keep dropping the namespace as before, but the evidence
+      // refs keep it. Chips are partial evidence (complete =
+      // false): presence of every expected ref proves the AND,
+      // absence is unknown and the details page decides.
+      val chipTags =
         TAG_CHIP_REGEX.findAll(row)
-          .map { comicDecodeEntities(it.groupValues[1]).substringAfter(':') }
+          .map { comicDecodeEntities(it.groupValues[1]).trim() }
           .filter { it.isNotBlank() }
           .distinct()
           .toList()
+      val genres =
+        chipTags
+          .map { it.substringAfter(':') }
+          .filter { it.isNotBlank() }
+          .distinct()
+      val tagRefs =
+        chipTags.mapNotNull { chip ->
+          if (':' !in chip) {
+            null
+          } else {
+            val namespace =
+              chip.substringBefore(':').trim().lowercase()
+            val key =
+              ComicVocabulary.slugify(chip.substringAfter(':'))
+            if (namespace.isBlank() || key.isBlank()) {
+              null
+            } else {
+              ComicTagRef(namespace, key)
+            }
+          }
+        }
       items.add(
         ComicSummary(
           id = comicIdOf(kind, "$gid-$token"),
@@ -418,6 +464,8 @@ class EhentaiComicClient(
           country = if (western) ComicCountry.WESTERN else ComicCountry.JAPAN,
           status = ComicStatus.COMPLETED,
           genres = genres,
+          tagRefs = tagRefs,
+          tagRefsComplete = false,
           pageCount =
             PAGES_REGEX.find(row)?.groupValues?.getOrNull(1)?.toIntOrNull(),
           updatedAtEpochSec =
@@ -448,6 +496,10 @@ class EhentaiComicClient(
     val genres = ArrayList<String>()
     val authors = ArrayList<String>()
     val parodies = ArrayList<String>()
+    // fix215: every namespace row becomes evidence with its
+    // namespace intact — character included (it used to be
+    // dropped, so a picked character could never be proven).
+    val tagRefs = ArrayList<ComicTagRef>()
     var language: String? = null
     for (row in TAG_ROW_REGEX.findAll(html)) {
       val namespace = row.groupValues[1].trim().removeSuffix(":")
@@ -456,6 +508,15 @@ class EhentaiComicClient(
           .map { comicDecodeEntities(it.groupValues[1]).trim() }
           .filter { it.isNotBlank() }
           .toList()
+      val dimension = namespace.trim().lowercase()
+      if (dimension.isNotBlank()) {
+        for (name in names) {
+          val key = ComicVocabulary.slugify(name)
+          if (key.isNotBlank()) {
+            tagRefs.add(ComicTagRef(dimension, key))
+          }
+        }
+      }
       when (namespace) {
         "artist", "group" -> authors.addAll(names)
         "parody" -> parodies.addAll(names)
@@ -479,6 +540,8 @@ class EhentaiComicClient(
         country = if (western) ComicCountry.WESTERN else ComicCountry.JAPAN,
         status = ComicStatus.COMPLETED,
         genres = genres.distinct(),
+        tagRefs = tagRefs.distinct(),
+        tagRefsComplete = true,
         chapterCount = 1,
         pageCount = pageCount,
         rating = rating,
