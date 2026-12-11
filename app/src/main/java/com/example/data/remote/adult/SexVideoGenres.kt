@@ -382,6 +382,74 @@ object SexVideoGenres {
   fun tagsCarryGenre(tags: List<String>, genreKey: String): Boolean =
     tags.any { normalize(it) == genreKey }
 
+  // fix215: multi-genre AND proof for the tagless scrape
+  // sources. Cheap proof first (no network): every selected
+  // genre appears as whole words in the title or in the
+  // page-URL slug (last path segment only, percent-decoded,
+  // separators to spaces). A genre matches by key, label,
+  // Pornhub category or RedTube tag form. Anything not
+  // proven here is NOT rejected by this helper alone — the
+  // caller sends it to the budgeted details check.
+  private val NON_WORD_RUN = Regex("[^a-z0-9]+")
+
+  private fun wordForm(value: String): String =
+    " " + value.lowercase().replace(NON_WORD_RUN, " ").trim() + " "
+
+  private fun genreNeedles(genre: SexVideoGenre): List<String> =
+    listOfNotNull(
+      genre.key,
+      genre.label,
+      genre.pornhubCategory,
+      genre.redTubeTag,
+    ).map { wordForm(it).trim() }
+      .filter { it.isNotBlank() }
+      .distinct()
+
+  private fun urlSlug(pageUrl: String): String {
+    val last =
+      pageUrl.substringBefore("?").substringBefore("#")
+        .trimEnd('/').substringAfterLast('/')
+    return runCatching {
+      java.net.URLDecoder.decode(last, "UTF-8")
+    }.getOrDefault(last)
+  }
+
+  /** True when title/slug carry EVERY genre as whole words. */
+  fun titleOrSlugCarriesAllGenres(
+    title: String,
+    pageUrl: String,
+    genres: List<SexVideoGenre>,
+  ): Boolean {
+    if (genres.isEmpty()) return true
+    val haystacks = listOf(wordForm(title), wordForm(urlSlug(pageUrl)))
+    return genres.all { genre ->
+      genreNeedles(genre).any { needle ->
+        haystacks.any { it.contains(" $needle ") }
+      }
+    }
+  }
+
+  /**
+   * True when [tags] carry EVERY genre: a whole tag
+   * ([tagsCarryGenre]) or the genre as whole words inside a
+   * longer tag ("anal lesbian" carries both). Used on
+   * details-page tags, which are phrases, not only slugs.
+   */
+  fun tagsCarryAllGenres(
+    tags: List<String>,
+    genres: List<SexVideoGenre>,
+  ): Boolean {
+    if (genres.isEmpty()) return true
+    if (tags.isEmpty()) return false
+    val tagForms = tags.map(::wordForm)
+    return genres.all { genre ->
+      tagsCarryGenre(tags, genre.key) ||
+        genreNeedles(genre).any { needle ->
+          tagForms.any { it.contains(" $needle ") }
+        }
+    }
+  }
+
   /**
    * True when [tags] or [title] mention [countryTerm] (normalized
    * substring: "iranian sex" and "iranian teen" both match
