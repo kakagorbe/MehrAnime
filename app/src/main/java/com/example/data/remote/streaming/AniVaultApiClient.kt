@@ -69,6 +69,13 @@ private const val ANIVAULT_BASE =
 private data class AniVaultSearchResult(
   val anilistId: Int,
   val title: String,
+  // fix213: release year when the search payload carries one
+  // (null = unknown, never a mismatch on its own).
+  val year: Int? = null,
+  // fix213: every title form the payload carries (romaji /
+  // English / native / synonyms when present), for identity
+  // matching; [title] stays the display/matched title.
+  val titles: List<String> = listOf(title),
 )
 
 /** What the watch call resolved to: the playlist URL and the English subtitle URL (if any). */
@@ -147,6 +154,81 @@ class AniVaultApiClient(
     }
   }
 
+  /**
+   * fix213: prove which episodes AFTER the caller's current list
+   * really exist here, for the details-page episode union. The
+   * identity gate is stricter than playback's: the search result
+   * must pass [TitleNormalizer.isDuplicate] AND [TitleMatcher]
+   * (0.80 + shared-token + season agreement) against the title
+   * candidates, and the release year must agree when both sides
+   * know it — an uncertain match proves nothing. Episodes are
+   * then probed one by one from `afterEpisode() + 1` upward; a
+   * watch success (id + episode verified by [fetchWatch], real
+   * playlist URL) is the only proof, the first failure stops the
+   * probe, and at most [maxProbe] watch calls are made.
+   * [afterEpisode] is re-read before every probe so episodes a
+   * faster source just added are skipped instead of re-proven.
+   * [onProven] fires per proven episode, in order, so the caller
+   * can show each row as soon as it is proven (the cold watch
+   * call can take ~44 s). Returns the proven episode numbers.
+   * Never throws except cancellation.
+   */
+  suspend fun probeEpisodesAfter(
+    titleCandidates: List<String>,
+    seasonYear: Int?,
+    // fix213: search strings may be shortened forms of the
+    // candidates; identity is always proven against the FULL
+    // titleCandidates, never against a shortened query.
+    searchQueries: List<String> = titleCandidates,
+    afterEpisode: () -> Int,
+    maxProbe: Int,
+    onProven: (Int) -> Unit,
+  ): List<Int> {
+    return try {
+      val candidates =
+        titleCandidates.map { it.trim() }.filter { it.isNotBlank() }
+          .distinct()
+      val queries =
+        searchQueries.map { it.trim() }.filter { it.isNotBlank() }
+          .distinct().take(MAX_SEARCH_ATTEMPTS)
+      if (candidates.isEmpty() || queries.isEmpty() || maxProbe <= 0) {
+        return emptyList()
+      }
+      var pick: AniVaultPick? = null
+      for (query in queries) {
+        val result = searchByTitle(query)
+        if (result is NetworkResult.Success) {
+          pick =
+            bestPassingResult(
+              candidates, result.data, seasonYear,
+              strictIdentity = true,
+            )
+          if (pick != null) break
+        }
+      }
+      val chosen = pick ?: return emptyList()
+      val proven = mutableListOf<Int>()
+      var attempts = 0
+      var next = afterEpisode() + 1
+      while (attempts < maxProbe && next > 0) {
+        attempts++
+        when (fetchWatch(chosen.result.anilistId, next)) {
+          is NetworkResult.Success -> {
+            proven.add(next)
+            onProven(next)
+          }
+          is NetworkResult.Error -> break
+        }
+        next = maxOf(next + 1, afterEpisode() + 1)
+      }
+      proven
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
   /** `GET /api/search?q=<query>` — 10 results, `{id, malId, title, ...}`. */
   private suspend fun searchByTitle(
     query: String,
@@ -161,7 +243,44 @@ class AniVaultApiClient(
         val id = item.optInt("id", -1)
         val title = item.optString("title").trim()
         if (id <= 0 || title.isBlank()) continue
-        parsed.add(AniVaultSearchResult(anilistId = id, title = title))
+        val year =
+          item.optInt("year", 0).takeIf { it > 0 }
+            ?: item.optInt("seasonYear", 0).takeIf { it > 0 }
+        // fix213: collect every title form present, so identity
+        // can match romaji-vs-romaji or English-vs-English even
+        // when the headline title is the other form. Absent
+        // fields simply contribute nothing.
+        val titles = mutableListOf(title)
+        listOf(
+          "romaji", "english", "native",
+          "titleRomaji", "titleEnglish", "titleNative",
+        ).forEach { key ->
+          item.optString(key).trim().takeIf { it.isNotBlank() }
+            ?.let { titles.add(it) }
+        }
+        item.optJSONObject("title")?.let { nested ->
+          listOf("romaji", "english", "native", "userPreferred")
+            .forEach { key ->
+              nested.optString(key).trim()
+                .takeIf { it.isNotBlank() }
+                ?.let { titles.add(it) }
+            }
+        }
+        item.optJSONArray("synonyms")?.let { synonyms ->
+          for (k in 0 until synonyms.length()) {
+            synonyms.optString(k).trim()
+              .takeIf { it.isNotBlank() }
+              ?.let { titles.add(it) }
+          }
+        }
+        parsed.add(
+          AniVaultSearchResult(
+            anilistId = id,
+            title = title,
+            year = year,
+            titles = titles.distinct(),
+          )
+        )
       }
       NetworkResult.Success(parsed)
     } catch (e: CancellationException) {
@@ -306,9 +425,20 @@ class AniVaultApiClient(
   private fun bestPassingResult(
     candidates: List<String>,
     results: List<AniVaultSearchResult>,
+    // fix213: when non-null (episode-union probe), a result whose
+    // own year is known and different is rejected outright.
+    seasonYear: Int? = null,
+    // fix213: episode-union probe also requires TitleMatcher's
+    // token/season gate, even when the year is unknown.
+    strictIdentity: Boolean = false,
   ): AniVaultPick? {
     var best: AniVaultPick? = null
     for (result in results) {
+      if (seasonYear != null && result.year != null &&
+        result.year != seasonYear
+      ) {
+        continue
+      }
       var bestScore = 0.0
       var bestCandidate: String? = null
       for (candidate in candidates) {
@@ -324,6 +454,14 @@ class AniVaultApiClient(
       }
       val candidate = bestCandidate ?: continue
       if (!TitleNormalizer.isDuplicate(candidate, result.title)) continue
+      // fix213: the union probe must also pass TitleMatcher's
+      // token/season gate — playback keeps its existing gate
+      // unchanged.
+      if (strictIdentity &&
+        TitleMatcher.findBestMatch(candidates, result.titles) == null
+      ) {
+        continue
+      }
       if (best == null || bestScore > best.score) {
         best = AniVaultPick(result = result, score = bestScore)
       }
