@@ -843,13 +843,14 @@ class SearchViewModel(
       query.isNotBlank() ->
         // 1.0.10: source search (Filmjoo + Animex + Bolbol, merged by
         // the repo). Format is not passed: no source can filter on it.
-        // 1.0.23: genre/country are NOT passed here — query hits carry
-        // no genres and no country, so they are client-side only
-        // (applyFilter's pass-through rule). Status/year still go to
-        // the server, as before.
+        // fix215: every selected genre goes with the query — the
+        // repo enriches genre-less hits and applies the AND, so
+        // genre+keyword is a real intersection (country stays
+        // client-side only, applyFilter's pass-through rule).
         animeRepository.searchAnime(
           query = query,
           genre = genreFilter,
+          genres = genreNames,
           status = effectiveStatus,
           seasonYear = effectiveYear,
           page = page,
