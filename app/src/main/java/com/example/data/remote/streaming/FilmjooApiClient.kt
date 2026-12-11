@@ -343,6 +343,12 @@ class FilmjooApiClient(
   suspend fun fetchEpisodes(
     mediaId: Int,
     season: Int,
+    // fix213: existence mode for episode LISTS (details page +
+    // cross-source union): dubbed / link-less entries are kept
+    // because they prove the episode exists; playback resolve
+    // never uses this mode, so a dubbed entry still can never be
+    // played or mistaken for sub.
+    includeUnplayable: Boolean = false,
   ): NetworkResult<List<FilmjooEpisodeEntry>> =
     withContext(Dispatchers.IO) {
       safeNetworkCall {
@@ -369,7 +375,8 @@ class FilmjooApiClient(
           if (responseSeason != -1 && responseSeason != season) break
           val episodes = root.optJSONArray("episodes") ?: JSONArray()
           if (episodes.length() == 0) break
-          val entries = parseEpisodeEntries(episodes, season)
+          val entries =
+            parseEpisodeEntries(episodes, season, includeUnplayable)
           val thisSeason = entries.filter { it.seasonNumber == season }
           if (thisSeason.isEmpty()) break
           thisSeason.forEach { entry ->
@@ -470,16 +477,19 @@ class FilmjooApiClient(
   private fun parseEpisodeEntries(
     episodes: JSONArray,
     season: Int,
+    includeUnplayable: Boolean = false,
   ): List<FilmjooEpisodeEntry> {
     return buildList {
       for (i in 0 until episodes.length()) {
         val obj = episodes.optJSONObject(i) ?: continue
         // 1.0.2: dub removed — dubbed entries are dropped here, at parse
         // time, so they can never be returned as (or mistaken for) sub.
-        if (obj.optBoolean("is_dubbed", false)) continue
+        if (!includeUnplayable && obj.optBoolean("is_dubbed", false)) continue
         val streamUrl = obj.optString("stream_video_url").takeIf { it.isNotBlank() }
         val directUrl = obj.optString("direct_download_url").takeIf { it.isNotBlank() }
-        if (streamUrl == null && directUrl == null) continue
+        if (!includeUnplayable && streamUrl == null && directUrl == null) {
+          continue
+        }
         add(
           FilmjooEpisodeEntry(
             id = obj.optLong("id"),
