@@ -72,7 +72,7 @@ class AnimeRepositoryImpl(
   // 1.0.5 (group F): multi-source search. Same nullable-optional pattern
   // as filmjooApiClient above: MainShell passes the real clients and
   // search merges them; without them search is source-less.
-  private val animexApiClient: AnimexApiClient? = null,
+  internal val animexApiClient: AnimexApiClient? = null,
   private val bolbolJanClient: BolbolJanClient? = null,
   // fix213: AniVault joins the details-page episode union as a
   // proven-episode probe (see enrichNormalEpisodes). Same
