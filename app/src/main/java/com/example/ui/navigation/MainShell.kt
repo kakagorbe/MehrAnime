@@ -73,6 +73,7 @@ import com.example.data.remote.adult.OppaiStreamApiClient
 import com.example.data.remote.adult.SexVideoApiClient
 import com.example.data.remote.adult.WatchHentaiApiClient
 import com.example.data.remote.common.SourceHostRegistry
+import com.example.data.remote.streaming.AniVaultApiClient
 import com.example.data.remote.streaming.AnimexApiClient
 import com.example.data.remote.streaming.BolbolJanClient
 import com.example.data.remote.streaming.FilmjooApiClient
@@ -296,6 +297,16 @@ fun MainShell(
         // downloaded twice) — it is the SAME instance now (see above).
         animexApiClient = AnimexApiClient(streamingOkHttp),
         bolbolJanClient = bolbolJanClient,
+        // fix213: AniVault joins the details-page episode union
+        // (proven-episode probe). Its cold watch call can take
+        // ~44 s, so it gets its own long call timeout, exactly
+        // like the playback provider's client.
+        aniVaultApiClient =
+          AniVaultApiClient(
+            streamingOkHttp.newBuilder()
+              .callTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
+              .build()
+          ),
         hanimeApiClient = hanimeApiClient,
         watchHentaiApiClient = watchHentaiApiClient,
         hanimeSigner = hanimeSigner,
