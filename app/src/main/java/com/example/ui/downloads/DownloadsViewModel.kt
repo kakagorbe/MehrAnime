@@ -3,9 +3,12 @@ package com.example.ui.downloads
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.DownloadExportResult
 import com.example.domain.model.DownloadItem
 import com.example.domain.model.DownloadStatus
+import com.example.domain.repository.ComicDownloadRepository
+import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.DownloadRepository
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +19,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -33,11 +38,14 @@ data class DownloadsUiState(
   val completed: List<DownloadItem> = emptyList(),
   val totalStorageBytes: Long = 0L,
   val isLoading: Boolean = false,
+  // fix220: comic chapter downloads, shown in their own section
+  // under the video downloads (own queue, own bulk actions).
+  val comicDownloads: List<ComicDownloadItem> = emptyList(),
 ) {
   val isEmpty: Boolean
     get() =
       downloading.isEmpty() && queued.isEmpty() && paused.isEmpty() && failed.isEmpty() &&
-        completed.isEmpty()
+        completed.isEmpty() && comicDownloads.isEmpty()
 }
 
 /** 1.0.18: one "Save to phone" outcome for one download row. */
@@ -48,6 +56,11 @@ data class DownloadExportEvent(
 
 class DownloadsViewModel(
   private val downloadRepository: DownloadRepository,
+  // fix220: comic chapter downloads + reading position lookup
+  // for opening a downloaded chapter where the user left it.
+  // Nullable so other call sites keep compiling.
+  private val comicDownloadRepository: ComicDownloadRepository? = null,
+  private val comicRepository: ComicRepository? = null,
 ) : ViewModel() {
 
   // Throttle for the disk scan in getTotalDownloadedBytes(): at most one
@@ -67,22 +80,26 @@ class DownloadsViewModel(
   val exportEvents: SharedFlow<DownloadExportEvent> = _exportEvents.asSharedFlow()
 
   val uiState: StateFlow<DownloadsUiState> =
-    downloadRepository
-      .observeAllDownloads()
-      .map { items ->
+    combine(
+      downloadRepository.observeAllDownloads(),
+      comicDownloadRepository?.observeAll() ?: flowOf(emptyList()),
+    ) { items, comicItems ->
         val now = System.currentTimeMillis()
         val completedCount = items.count { it.status == DownloadStatus.COMPLETED }
         val diskBytes =
           if (
             now - lastStorageComputeMs >= STORAGE_RECOMPUTE_MIN_INTERVAL_MS ||
-              items.size != lastStorageItemCount ||
+              items.size + comicItems.size != lastStorageItemCount ||
               completedCount != lastStorageCompletedCount
           ) {
             lastStorageComputeMs = now
-            lastStorageItemCount = items.size
+            lastStorageItemCount = items.size + comicItems.size
             lastStorageCompletedCount = completedCount
             lastStorageBytes =
-              withContext(Dispatchers.IO) { downloadRepository.getTotalDownloadedBytes() }
+              withContext(Dispatchers.IO) {
+                downloadRepository.getTotalDownloadedBytes() +
+                  (comicDownloadRepository?.getTotalDownloadedBytes() ?: 0L)
+              }
             lastStorageBytes
           } else {
             lastStorageBytes
@@ -107,6 +124,7 @@ class DownloadsViewModel(
           // phantom bytes (e.g. stale DB counters for deleted files).
           totalStorageBytes = diskBytes,
           isLoading = false,
+          comicDownloads = comicItems,
         )
       }
       .stateIn(
@@ -143,7 +161,85 @@ class DownloadsViewModel(
               now - it.updatedAtEpochMs > STALE_DOWNLOADING_AGE_MS
           }
           .forEach { downloadRepository.pauseDownload(it.id) }
+        // fix220: same orphan rule for comic chapter downloads —
+        // a DOWNLOADING row untouched for over a minute has no
+        // live worker; pause it (stored pages kept) so the comic
+        // queue can move on instead of stalling behind a ghost.
+        val comicRepo = comicDownloadRepository
+        if (comicRepo != null) {
+          comicRepo.observeAll().first()
+            .filter {
+              it.status == DownloadStatus.DOWNLOADING &&
+                now - it.updatedAtEpochMs > STALE_DOWNLOADING_AGE_MS
+            }
+            .forEach { comicRepo.pauseDownload(it.id) }
+        }
       }
+    }
+  }
+
+  /**
+   * fix220: comic actions — the comic queue mirrors the video
+   * one (pause keeps stored pages, resume rejoins the tail,
+   * delete removes row + folder, move swaps queue order).
+   */
+  fun pauseComicDownload(downloadId: String) {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.pauseDownload(downloadId) }
+  }
+
+  fun resumeComicDownload(downloadId: String) {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.resumeDownload(downloadId) }
+  }
+
+  fun deleteComicDownload(downloadId: String) {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.deleteDownload(downloadId) }
+  }
+
+  fun moveComicDownload(downloadId: String, moveUp: Boolean) {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch {
+      repo.moveSelectedDownloads(setOf(downloadId), moveUp)
+    }
+  }
+
+  fun pauseAllComicDownloads() {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.pauseAllDownloads() }
+  }
+
+  fun resumeAllComicDownloads() {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.resumeAllDownloads() }
+  }
+
+  fun deleteCompletedComicDownloads() {
+    val repo = comicDownloadRepository ?: return
+    viewModelScope.launch { repo.deleteCompletedDownloads() }
+  }
+
+  /**
+   * fix220: open a downloaded chapter in the reader at the saved
+   * page when the continue-reading row points at this chapter,
+   * otherwise at its first page.
+   */
+  fun openComicDownload(
+    item: ComicDownloadItem,
+    onOpenReader: (comicId: String, chapterId: String, page: Int) -> Unit,
+  ) {
+    viewModelScope.launch {
+      val saved = runCatching {
+        comicRepository?.getContinueReading(item.comicId)
+      }.getOrNull()
+      val page =
+        if (saved != null && saved.chapterId == item.chapterId) {
+          saved.pageIndex
+        } else {
+          0
+        }
+      onOpenReader(item.comicId, item.chapterId, page)
     }
   }
 
@@ -255,11 +351,19 @@ class DownloadsViewModel(
     private val reconciliationDone = AtomicBoolean(false)
   }
 
-  class Factory(private val downloadRepository: DownloadRepository) : ViewModelProvider.Factory {
+  class Factory(
+    private val downloadRepository: DownloadRepository,
+    private val comicDownloadRepository: ComicDownloadRepository? = null,
+    private val comicRepository: ComicRepository? = null,
+  ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(DownloadsViewModel::class.java)) {
-        return DownloadsViewModel(downloadRepository) as T
+        return DownloadsViewModel(
+          downloadRepository,
+          comicDownloadRepository,
+          comicRepository,
+        ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
