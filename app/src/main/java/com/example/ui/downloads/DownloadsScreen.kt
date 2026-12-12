@@ -99,6 +99,10 @@ import kotlinx.coroutines.withContext
 fun DownloadsScreen(
   viewModel: DownloadsViewModel,
   onDiscoverAnimeClick: () -> Unit = {},
+  // fix220: open a downloaded comic chapter in the reader
+  // (offline, at its saved page).
+  onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit =
+    { _, _, _ -> },
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -590,6 +594,22 @@ fun DownloadsScreen(
             )
           }
         }
+
+        // fix220: comic chapter downloads — own section, own
+        // queue and bulk actions, under the video downloads.
+        comicDownloadItems(
+          items = uiState.comicDownloads,
+          onOpenReader = { item ->
+            viewModel.openComicDownload(item, onOpenComicReader)
+          },
+          onPause = viewModel::pauseComicDownload,
+          onResume = viewModel::resumeComicDownload,
+          onDelete = viewModel::deleteComicDownload,
+          onMove = viewModel::moveComicDownload,
+          onPauseAll = viewModel::pauseAllComicDownloads,
+          onResumeAll = viewModel::resumeAllComicDownloads,
+          onDeleteCompleted = viewModel::deleteCompletedComicDownloads,
+        )
       }
     }
 
