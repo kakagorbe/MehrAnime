@@ -53,6 +53,17 @@ class AdultPasswordStore {
   var unlockExpiresAtMs: Long? = null
     private set
 
+  /**
+   * fix220: assistant token issued by the subscription Worker at
+   * check time (same adult subscription — the assistant has no
+   * separate subscription). Memory-only, never persisted, cleared
+   * on lock; the entered key itself is still never kept. A
+   * fixed-password unlock has no token, so adult assistant search
+   * stays off until a subscription key is entered.
+   */
+  var assistantToken: String? = null
+    private set
+
   val isUnlockedThisSession: Boolean
     get() = unlocked && !isSubscriptionExpired()
 
@@ -69,6 +80,7 @@ class AdultPasswordStore {
   fun lock() {
     unlocked = false
     unlockExpiresAtMs = null
+    assistantToken = null
   }
 
   /**
@@ -109,6 +121,7 @@ class AdultPasswordStore {
         } else {
           unlocked = true
           unlockExpiresAtMs = expiresAt
+          assistantToken = result.assistantToken
           PasswordCheckOutcome.OK
         }
       }
@@ -131,6 +144,7 @@ class AdultPasswordStore {
       unlocked = true
       // Fixed password: no expiry, even over an old subscription.
       unlockExpiresAtMs = null
+      assistantToken = null
     }
     return ok
   }
