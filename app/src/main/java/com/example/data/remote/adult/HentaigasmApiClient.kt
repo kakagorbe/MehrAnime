@@ -60,6 +60,7 @@ data class HentaigasmEpisode(
   val title: String,
   val url: String,
   val episodeNumber: Int,
+  val thumbUrl: String? = null,
 )
 
 /** One direct MP4 (subtitles are burned in — no subtitle file). */
@@ -103,7 +104,12 @@ class HentaigasmApiClient(
             ?: titleFromSlug(link)
             ?: continue
         byUrl.getOrPut(link) {
-          HentaigasmEpisode(title = title, url = link, episodeNumber = number)
+          HentaigasmEpisode(
+              title = title,
+              url = link,
+              episodeNumber = number,
+              thumbUrl = adultCardThumbUrl(element),
+            )
         }
       }
       NetworkResult.Success(byUrl.values.toList())
