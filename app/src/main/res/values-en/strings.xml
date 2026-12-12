@@ -800,10 +800,10 @@
     <string name="assistant_send">Send</string>
     <string name="assistant_back">Back</string>
     <string name="assistant_clear">New chat</string>
-    <string name="assistant_welcome">Hi! I am the Mehr assistant. I know the whole app and can guide you, and I can find anything you describe across anime, hentai, 18+ video, animation and comics. Just say it in your own words.</string>
+    <string name="assistant_welcome">Hi! I am the Mehr assistant. I know the whole app and can guide you, and I can find anything you describe across anime and the adults section. Just say it in your own words.</string>
     <string name="assistant_suggestion_1">Find me a short, exciting action anime</string>
     <string name="assistant_suggestion_2">Where are downloads and how do I watch offline?</string>
-    <string name="assistant_suggestion_3">I want a new romance comic</string>
+    <string name="assistant_suggestion_3">I want something new and romantic in the adults section</string>
     <string name="assistant_thinking">Thinking…</string>
     <string name="assistant_searching">Searching the sources…</string>
     <string name="assistant_nearest">No exact match; here are the closest:</string>
