@@ -462,8 +462,9 @@ class SexVideoApiClient(
     items: List<SexVideoItem>,
     onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
   ): List<SexVideoItem> {
-    val cheap = cheapTitles(items)
+    val cheap = cheapPosters(cheapTitles(items))
     launchTitleFetches(cheap, onTitlesUpdated)
+    launchPosterFetches(cheap, onTitlesUpdated)
     return cheap
   }
 
@@ -478,15 +479,17 @@ class SexVideoApiClient(
     items: List<SexVideoItem>,
     onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
   ) {
-    val cheap = cheapTitles(items)
+    val cheap = cheapPosters(cheapTitles(items))
     val cheapChanged =
       cheap.filterIndexed { index, item ->
-        item.title != items[index].title
+        item.title != items[index].title ||
+          item.thumbUrl != items[index].thumbUrl
       }
     if (cheapChanged.isNotEmpty()) {
       runCatching { onTitlesUpdated?.invoke(cheapChanged) }
     }
     launchTitleFetches(cheap, onTitlesUpdated)
+    launchPosterFetches(cheap, onTitlesUpdated)
   }
 
   private fun launchTitleFetches(
@@ -554,6 +557,130 @@ class SexVideoApiClient(
         flush()
       }
     }
+  }
+
+  // fix218: RedTube poster enrichment. API thumb is the
+  // broken `videos//original` template (nulled at parse;
+  // genre pages 0/20 posters); details og:image is a
+  // healthy signed pix-cdn77.rdtcdn URL (live 2026-12-12).
+  // Like title strengthening: session cache, shared
+  // semaphore, display order, batched patches. Only
+  // posterless RedTube cards qualify.
+  private val posterCacheLock = Any()
+  private val posterCache = LinkedHashMap<String, String>()
+
+  private fun cachedPoster(item: SexVideoItem): String? =
+    titleCacheKey(item)?.let { key ->
+      synchronized(posterCacheLock) {
+        posterCache[key]?.takeIf { it.isNotBlank() }
+      }
+    }
+
+  /** Free fix: session-cached posters applied at once. */
+  private fun cheapPosters(items: List<SexVideoItem>) =
+    items.map { item ->
+      if (item.source == SexVideoSource.REDTUBE &&
+        item.thumbUrl.isNullOrBlank()
+      ) {
+        cachedPoster(item)?.let { item.copy(thumbUrl = it) } ?: item
+      } else {
+        item
+      }
+    }
+
+  private fun launchPosterFetches(
+    cheap: List<SexVideoItem>,
+    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)?,
+  ) {
+    val posterless = cheap.filter {
+      it.source == SexVideoSource.REDTUBE &&
+        it.thumbUrl.isNullOrBlank()
+    }.distinctBy { titleCacheKey(it) }.filter { item ->
+      val key = titleCacheKey(item)
+      key != null &&
+        synchronized(posterCacheLock) { key !in posterCache }
+    }
+    if (posterless.isEmpty()) return
+    titleScope.launch {
+      val pending = ArrayList<SexVideoItem>()
+      val pendingLock = Any()
+      fun flush() {
+        val batch = synchronized(pendingLock) {
+          pending.toList().also { pending.clear() }
+        }
+        if (batch.isNotEmpty()) {
+          runCatching { onTitlesUpdated?.invoke(batch) }
+        }
+      }
+      val flusher = launch {
+        while (isActive) {
+          delay(TITLE_FLUSH_MS)
+          flush()
+        }
+      }
+      try {
+        coroutineScope {
+          posterless.map { item ->
+            async {
+              val poster = titleSemaphore.withPermit {
+                fetchPagePoster(item)
+              }
+              if (poster != null) {
+                synchronized(pendingLock) {
+                  pending.add(item.copy(thumbUrl = poster))
+                }
+              }
+            }
+          }.awaitAll()
+        }
+      } catch (_: CancellationException) {
+        // Background pass only; cached results stay usable.
+      } finally {
+        flusher.cancel()
+        flush()
+      }
+    }
+  }
+
+  /** Details og:image, validated like a parse-time thumb. */
+  private suspend fun fetchPagePoster(item: SexVideoItem): String? {
+    val cacheKey = titleCacheKey(item)
+    if (cacheKey != null) {
+      synchronized(posterCacheLock) {
+        posterCache[cacheKey]?.let {
+          return it.takeIf { poster -> poster.isNotBlank() }
+        }
+      }
+    }
+    // Transient failure: no negative cache (fetched page
+    // with no valid og:image only).
+    var fetched = false
+    val poster =
+      try {
+        withTimeoutOrNull(TITLE_FETCH_TIMEOUT_MS) {
+          val html = fetchTextWithReferer(
+            item.pageUrl, item.source.baseUrl + "/",
+          )
+          fetched = true
+          val doc = Jsoup.parse(html, item.pageUrl)
+          validThumbUrl(
+            doc.selectFirst("meta[property=og:image]")?.attr("content"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
+    if (cacheKey != null && (poster != null || fetched)) {
+      synchronized(posterCacheLock) {
+        posterCache[cacheKey] = poster.orEmpty()
+        while (posterCache.size > MAX_CACHED_TITLES) {
+          posterCache.remove(posterCache.keys.first())
+        }
+      }
+    }
+    return poster
   }
 
   /** Own-page title (og:title, twitter:title, h1, title tag). */
@@ -1942,11 +2069,11 @@ class SexVideoApiClient(
           ?: card.selectFirst("img")?.attr("alt")?.trim()
             ?.takeIf { it.isNotBlank() }
           ?: continue
+      // fix218: lazy cards carry the poster in data-src
+      // (~59% black). First VALID attr wins.
+      val img = card.selectFirst("img")
       val thumb =
-        validThumbUrl(
-          card.selectFirst("img")?.attr("src")
-            ?.takeIf { it.isNotBlank() },
-        )
+        firstValidThumb(img?.attr("data-src"), img?.attr("src"))
       val duration =
         parseDuration(card.selectFirst("span.mbtim")?.text().orEmpty())
       val viewsText = card.selectFirst("span.mbvie")?.text().orEmpty()
@@ -2135,7 +2262,7 @@ class SexVideoApiClient(
       val href = link.attr("href").trim()
       if (href.isBlank()) continue
       val pageUrl = "https://hqporner.com$href"
-      val img = section.selectFirst("img[src]")
+      val img = section.selectFirst("img[data-src], img[src]")
       val slug = href.substringAfter("/hdporn/").substringBefore(".html").trim()
       val title =
         img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
@@ -2144,7 +2271,12 @@ class SexVideoApiClient(
       if (title.isBlank()) continue
       val rawId = Regex("/hdporn/(\\d+)-").find(pageUrl)?.groupValues?.getOrNull(1).orEmpty()
       if (rawId.isBlank()) continue
-      val thumb = img?.attr("src")?.trim()?.takeIf { it.isNotBlank() }?.let { makeAbsoluteUrl(it) }
+      // fix218: defensive data-src-first, first valid wins.
+      val thumb =
+        firstValidThumb(
+          img?.attr("data-src")?.let { makeAbsoluteUrl(it) },
+          img?.attr("src")?.let { makeAbsoluteUrl(it) },
+        )
       val durationText = section.selectFirst("span.fa-clock-o")?.text()?.trim().orEmpty()
       byUrl.getOrPut(pageUrl) {
         SexVideoItem(
@@ -2348,7 +2480,7 @@ class SexVideoApiClient(
 
   /**
    * `div.item` cards: `a.thumb_img[href^=/videos/]` (page URL +
-   * title attr), `img[src]` thumb, `span.duration` ("16:09" or
+   * title attr), `img[data-src]` thumb (fix218 lazy), `span.duration` ("16:09" or
    * "Full Video 47:29" — the "Full Video" prefix is the site's own
    * full-length marker and feeds [SexVideoItem.isFullVideo]),
    * `div.rating` ("100%"), `div.views` ("1.2K"). No tags on the
@@ -2378,8 +2510,11 @@ class SexVideoApiClient(
       val rawId =
         pageUrl.substringAfter("/videos/").substringBefore("/").trim()
       if (rawId.isBlank() || !rawId.all { it.isDigit() }) continue
+      // fix218: 18/24 cards: data: placeholder src, real
+      // poster in data-src (live 2026-12-12). Valid first.
+      val img = link.selectFirst("img") ?: block.selectFirst("img")
       val thumb =
-        block.selectFirst("img[src]")?.attr("src")?.trim()?.takeIf { it.isNotBlank() }
+        firstValidThumb(img?.attr("data-src"), img?.attr("src"))
       val durationText =
         block.selectFirst("span.duration")?.text().orEmpty()
       val durationSeconds =
@@ -2604,7 +2739,22 @@ class SexVideoApiClient(
     }
     val lower = path.lowercase()
     if (lower.endsWith(".mov") || lower.endsWith(".mp4")) return null
+    // fix218: raw THUMBNUM template (404; parser rewrites
+    // it to frame 1 first) and lightbox-blank never poster.
+    if ("THUMBNUM" in path || "lightbox-blank" in lower) return null
     return absolute
+  }
+
+  /**
+   * fix218: first VALID thumb among [candidates] — not
+   * first non-blank (lazy placeholders: data: URIs,
+   * lightbox-blank, unsigned /plain/). data-src first.
+   */
+  internal fun firstValidThumb(vararg candidates: String?): String? {
+    for (candidate in candidates) {
+      validThumbUrl(candidate)?.let { return it }
+    }
+    return null
   }
 
   internal fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
