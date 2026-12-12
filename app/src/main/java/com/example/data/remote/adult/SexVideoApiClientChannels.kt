@@ -451,22 +451,22 @@ private fun SexVideoApiClient.parsePornhubChannelCards(
         ?.takeIf { it.isNotBlank() }
     // fix211: poster from the thumb img, else the preview
     // link's data-poster (same signed transform URL).
+    // fix218: first VALID wins — an unsigned /plain/ src
+    // ahead of the signed data-poster used to ship black.
     val thumb =
-      card.selectFirst("img.videoThumb[src]")?.attr("src")
-        ?.takeIf { it.isNotBlank() }
-        ?: card.selectFirst("img[data-src]")?.attr("data-src")
-          ?.takeIf { it.isNotBlank() }
-        ?: card.selectFirst("a[data-poster]")
-          ?.attr("data-poster")?.takeIf { it.isNotBlank() }
-        ?: card.selectFirst("img[src]")?.attr("src")
-          ?.takeIf { it.isNotBlank() }
+      firstValidThumb(
+        card.selectFirst("img.videoThumb")?.attr("src"),
+        card.selectFirst("img[data-src]")?.attr("data-src"),
+        card.selectFirst("a[data-poster]")?.attr("data-poster"),
+        card.selectFirst("img[src]")?.attr("src"),
+      )
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
         source = SexVideoSource.PORNHUB,
         rawId = viewkey,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = validThumbUrl(thumb),
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = null,
