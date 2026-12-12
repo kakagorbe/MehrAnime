@@ -246,12 +246,14 @@ class AssistantSearchEngine(
     val attempts =
       listOf(
         Triple(plan.query, genreKeys, countryTerms) to channels,
-        Triple(plan.query, genreKeys, countryTerms) to emptySet(),
-        Triple(plan.query, genreKeys, emptySet()) to emptySet(),
+        Triple(plan.query, genreKeys, countryTerms) to
+          emptySet<AdultChannelOption>(),
+        Triple(plan.query, genreKeys, emptySet<String>()) to
+          emptySet<AdultChannelOption>(),
         Triple(plan.query, emptySet<String>(), emptySet<String>()) to
-          emptySet(),
+          emptySet<AdultChannelOption>(),
         Triple(shortenQuery(plan.query), emptySet<String>(),
-          emptySet<String>()) to emptySet(),
+          emptySet<String>()) to emptySet<AdultChannelOption>(),
       ).distinct()
     var relaxed = false
     for ((triple, attemptChannels) in attempts) {
@@ -289,9 +291,17 @@ class AssistantSearchEngine(
     val attempts =
       listOf(
         Triple(plan.query, options, channels),
-        Triple(plan.query, options, emptySet()),
-        Triple(plan.query, emptyList(), emptySet()),
-        Triple(shortenQuery(plan.query), emptyList(), emptySet()),
+        Triple(plan.query, options, emptySet<AdultChannelOption>()),
+        Triple(
+          plan.query,
+          emptyList<AnimationVocabularyOption>(),
+          emptySet<AdultChannelOption>(),
+        ),
+        Triple(
+          shortenQuery(plan.query),
+          emptyList<AnimationVocabularyOption>(),
+          emptySet<AdultChannelOption>(),
+        ),
       ).distinct()
     var relaxed = false
     for ((query, selected, attemptChannels) in attempts) {
