@@ -124,6 +124,21 @@ interface ComicDownloadDao {
     updatedAt: Long = System.currentTimeMillis(),
   )
 
+  /**
+   * fix225: worker heartbeat. Touches updatedAtEpochMs only while
+   * DOWNLOADING, so the stale-row reconciliation never pauses a
+   * live download whose resolve/page fetch takes over a minute,
+   * and never resurrects a paused row.
+   */
+  @Query(
+    "UPDATE comic_downloads SET updatedAtEpochMs = :updatedAt " +
+      "WHERE id = :id AND status = 'DOWNLOADING'"
+  )
+  suspend fun touchIfDownloading(
+    id: String,
+    updatedAt: Long = System.currentTimeMillis(),
+  )
+
   @Query("DELETE FROM comic_downloads WHERE id = :id")
   suspend fun deleteById(id: String)
 
