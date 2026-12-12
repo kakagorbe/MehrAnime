@@ -252,6 +252,8 @@ fun AssistantScreen(
           AssistantRole.ASSISTANT ->
             AssistantMessageBlock(
               message = message,
+              adultUnlocked = state.adultUnlocked,
+              isAdultUnlockedNow = { viewModel.adultUnlocked },
               onOpenAnimeDetails = onOpenAnimeDetails,
               onOpenComicDetails = onOpenComicDetails,
               onNavigate = onNavigate,
@@ -387,6 +389,8 @@ private fun AssistantBubble(text: String) {
 @Composable
 private fun AssistantMessageBlock(
   message: AssistantMessage,
+  adultUnlocked: Boolean,
+  isAdultUnlockedNow: () -> Boolean,
   onOpenAnimeDetails: (Int, String) -> Unit,
   onOpenComicDetails: (String) -> Unit,
   onNavigate: (AssistantDestination) -> Unit,
@@ -431,23 +435,32 @@ private fun AssistantMessageBlock(
     if (message.searchFailed) {
       AssistantBubble(stringResource(R.string.assistant_search_failed))
     }
-    message.cards.forEach { card ->
+    // fix225: adult cards render only while the gate is open.
+    message.cards
+      .filter { card -> !card.section.isAdult || adultUnlocked }
+      .forEach { card ->
       AssistantResultCard(
         card = card,
         onClick = {
-          when (card) {
+          // Live re-check: expiry between render and tap must not
+          // open adult details.
+          if (!card.section.isAdult || isAdultUnlockedNow()) {
+            when (card) {
             is AssistantCard.AnimeCard ->
               onOpenAnimeDetails(
                 card.anime.id,
                 "assistant_poster_${card.anime.id}",
               )
-            is AssistantCard.ComicCard -> onOpenComicDetails(card.comic.id)
+              is AssistantCard.ComicCard -> onOpenComicDetails(card.comic.id)
+            }
           }
         },
       )
     }
     if (message.navigateTo != AssistantDestination.NONE &&
-      !message.adultLocked
+      !message.adultLocked &&
+      (message.navigateTo != AssistantDestination.COMIC_LIST ||
+        adultUnlocked)
     ) {
       Text(
         text = stringResource(R.string.assistant_go),
