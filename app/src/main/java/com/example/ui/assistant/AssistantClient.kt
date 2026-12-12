@@ -74,13 +74,25 @@ class AssistantClient(
         .filter { it.startsWith("https://") || it.startsWith("http://") }
         .distinct()
     if (bases.isEmpty()) return Outcome.NotActivated
+    var sawNotActivated = false
     bases.forEachIndexed { index, base ->
       val attemptClient =
         if (index == 0 && bases.size > 1) firstClient else fallbackClient
       val outcome = chatOnce(base, body, attemptClient)
-      if (outcome != Outcome.Unreachable) return outcome
+      // fix225: a 404/501 on the panel domain must not kill the
+      // fallback — the original Worker may already serve the
+      // assistant route. NotActivated only when every base says so.
+      if (outcome == Outcome.NotActivated) {
+        sawNotActivated = true
+      } else if (outcome != Outcome.Unreachable) {
+        return outcome
+      }
     }
-    return Outcome.Unreachable
+    return if (sawNotActivated) {
+      Outcome.NotActivated
+    } else {
+      Outcome.Unreachable
+    }
   }
 
   private suspend fun chatOnce(
