@@ -197,8 +197,6 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.coil.compose)
-  // fix220: on-device comic colorization (model downloads once at runtime)
-  implementation(libs.onnxruntime.android)
   implementation(libs.converter.moshi)
   implementation(libs.jsoup)
   implementation(libs.lottie.compose)
