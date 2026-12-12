@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -352,7 +353,9 @@ class AnimexApiClient(
               id = id,
               title = obj.optString("title"),
               titleFa = obj.optString("title_fa"),
-              poster = obj.optString("poster").takeIf { it.isNotBlank() },
+              // fix218: normalize (relative/protocol-relative ->
+              // absolute; placeholder/data: rejected).
+              poster = normalizePosterUrl(obj.optString("poster"), ANIMEX_BASE),
               year = obj.optInt("year").takeIf { it != 0 },
               subStatus = obj.optString("sub_status").takeIf { it.isNotBlank() },
               episodesAired = obj.optInt("episodes_aired").takeIf { it != 0 },
@@ -912,11 +915,13 @@ class AnimexApiClient(
     perPage: Int,
   ): AnimexItemsPage {
     val array = JSONArray(fetchText(url))
-    val items = buildList {
+    val parsed = buildList {
       for (i in 0 until array.length()) {
         parseWpAnimePost(array.optJSONObject(i) ?: continue)?.let(::add)
       }
     }
+    // fix218: hydrate only the posterless posts (see below).
+    val items = hydratePosterlessWpItems(parsed)
     val hasNext = items.size >= perPage
     return AnimexItemsPage(
       items = items,
@@ -925,6 +930,58 @@ class AnimexApiClient(
       // only) — a lower bound, like the no-meta fallback.
       totalPages = if (hasNext) page + 1 else page,
     )
+  }
+
+  /**
+   * fix218: country-only WP pages — a post without featured media
+   * rendered black and carried no Persian title, while the app API
+   * has both. Hydrate ONLY posterless items through
+   * [fetchItemDetails] (the same hydration the country+filter path
+   * uses), in parallel with a per-item timeout and a capped count,
+   * merging the detail poster/titleFa over the WP row and keeping
+   * WP country/genres/year/status when the detail lacks them.
+   * Poster-ful items and failures keep the WP row unchanged, so
+   * load time only grows when a page actually has posterless posts.
+   */
+  private suspend fun hydratePosterlessWpItems(
+    items: List<AnimexHomeItem>,
+  ): List<AnimexHomeItem> {
+    val posterlessIds =
+      items
+        .filter { it.poster.isNullOrBlank() && it.backdrop.isNullOrBlank() }
+        .take(MAX_WP_POSTER_HYDRATIONS)
+        .map { it.id }
+        .toSet()
+    if (posterlessIds.isEmpty()) return items
+    return coroutineScope {
+      items.map { item ->
+        async {
+          if (item.id !in posterlessIds) {
+            item
+          } else {
+            val detail =
+              withTimeoutOrNull(WP_POSTER_HYDRATION_TIMEOUT_MS) {
+                (fetchItemDetails(item.id) as? NetworkResult.Success)?.data
+              }
+            if (detail == null) {
+              item
+            } else {
+              detail.copy(
+                poster = detail.poster ?: detail.backdrop ?: item.poster,
+                backdrop = detail.backdrop ?: detail.poster ?: item.backdrop,
+                titleFa = detail.titleFa.ifBlank { item.titleFa },
+                title = detail.title.ifBlank { item.title },
+                genres = detail.genres.ifEmpty { item.genres },
+                year = detail.year ?: item.year,
+                airingStatus =
+                  detail.airingStatus.ifBlank { item.airingStatus },
+                country = item.country ?: detail.country,
+              )
+            }
+          }
+        }
+      }.awaitAll()
+    }
   }
 
   /** 1.0.32: WP `anime` page URL — the `query` is `?country=…` or `?country_exclude=…`. */
@@ -952,12 +1009,11 @@ class AnimexApiClient(
     val title = Html.fromHtml(rawTitle, Html.FROM_HTML_MODE_LEGACY).toString().trim()
     if (title.isBlank()) return null
     val embedded = obj.optJSONObject("_embedded")
-    val poster =
-      embedded
-        ?.optJSONArray("wp:featuredmedia")
-        ?.optJSONObject(0)
-        ?.optString("source_url")
-        ?.takeIf { it.isNotBlank() }
+    // fix218: featured-media source_url is not the only poster the
+    // post carries — fall back through media sizes, Jetpack, Yoast
+    // og:image and the first content image before giving up (the
+    // caller then hydrates still-posterless posts via the app API).
+    val poster = wpPosterUrl(obj, embedded)
     val genres = ArrayList<String>()
     var year: Int? = null
     var airingStatus = ""
@@ -999,6 +1055,57 @@ class AnimexApiClient(
       latestEpisode = null,
       country = country,
     )
+  }
+
+  /**
+   * fix218: best poster URL a WP `anime` post carries, normalized:
+   * featured-media `source_url`, then its `media_details.sizes`,
+   * Jetpack's featured-media URL, Yoast `og:image`, and finally the
+   * first content/excerpt image. Null when the post truly has none.
+   */
+  private fun wpPosterUrl(obj: JSONObject, embedded: JSONObject?): String? {
+    val media =
+      embedded?.optJSONArray("wp:featuredmedia")?.optJSONObject(0)
+    normalizePosterUrl(media?.optString("source_url"), ANIMEX_BASE)
+      ?.let { return it }
+    val sizes =
+      media?.optJSONObject("media_details")?.optJSONObject("sizes")
+    if (sizes != null) {
+      for (name in listOf("large", "medium_large", "full", "medium", "thumbnail")) {
+        normalizePosterUrl(
+          sizes.optJSONObject(name)?.optString("source_url"),
+          ANIMEX_BASE,
+        )?.let { return it }
+      }
+      val keys = sizes.keys()
+      while (keys.hasNext()) {
+        normalizePosterUrl(
+          sizes.optJSONObject(keys.next())?.optString("source_url"),
+          ANIMEX_BASE,
+        )?.let { return it }
+      }
+    }
+    normalizePosterUrl(obj.optString("jetpack_featured_media_url"), ANIMEX_BASE)
+      ?.let { return it }
+    val ogImages = obj.optJSONObject("yoast_head_json")?.optJSONArray("og_image")
+    if (ogImages != null) {
+      for (i in 0 until ogImages.length()) {
+        normalizePosterUrl(
+          ogImages.optJSONObject(i)?.optString("url"),
+          ANIMEX_BASE,
+        )?.let { return it }
+        normalizePosterUrl(ogImages.optString(i), ANIMEX_BASE)
+          ?.let { return it }
+      }
+    }
+    for (field in listOf("content", "excerpt")) {
+      val html = obj.optJSONObject(field)?.optString("rendered").orEmpty()
+      if (html.isBlank()) continue
+      val match = WP_IMG_SRC_REGEX.find(html) ?: continue
+      normalizePosterUrl(match.groupValues[1], ANIMEX_BASE)
+        ?.let { return it }
+    }
+    return null
   }
 
   /**
@@ -1133,7 +1240,8 @@ class AnimexApiClient(
       slug = obj.optString("slug").takeIf { it.isNotBlank() },
       title = obj.optString("title"),
       titleFa = obj.optString("title_fa"),
-      poster = obj.optString("poster").takeIf { it.isNotBlank() },
+      // fix218: normalize poster/backdrop URLs (see search).
+      poster = normalizePosterUrl(obj.optString("poster"), ANIMEX_BASE),
       year = obj.optInt("year").takeIf { it != 0 },
       genres = genres,
       // 1.0.10: optDouble returns 0.0 when the key is absent — the same
@@ -1150,7 +1258,7 @@ class AnimexApiClient(
       seasons = obj.optInt("seasons").takeIf { it != 0 },
       airingStatus = obj.optString("airing_status"),
       subStatus = obj.optString("sub_status").takeIf { it.isNotBlank() },
-      backdrop = obj.optString("backdrop").takeIf { it.isNotBlank() },
+      backdrop = normalizePosterUrl(obj.optString("backdrop"), ANIMEX_BASE),
       synopsis = obj.optString("synopsis").takeIf { it.isNotBlank() },
       // 1.0.10: latest_episode is an int in list responses but an object
       // {season, number, at} in the schedule — read the number either way.
@@ -1347,6 +1455,11 @@ class AnimexApiClient(
     private const val MAX_CACHE_ENTRIES = 32
     // 1.0.10: catalogue page size for fetchItemsPage.
     private const val ITEMS_PER_PAGE = 20
+    // fix218: country-page poster hydration budget (posterless only).
+    private const val MAX_WP_POSTER_HYDRATIONS = 20
+    private const val WP_POSTER_HYDRATION_TIMEOUT_MS = 4_000L
+    private val WP_IMG_SRC_REGEX =
+      Regex("<img[^>]*?(?:data-src|src)\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
 
     private const val PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
 
@@ -1422,6 +1535,51 @@ private fun animexQualityRank(qualityLabel: String): Int =
   }
 
 /**
+ * fix218: light poster-URL normalization shared by the normal-anime
+ * parsers: trim, unescape `&amp;`, reject blank / `data:` / `blob:` /
+ * placeholder URLs, and absolutize protocol-relative and relative
+ * URLs against [base]. Absolute http(s) URLs pass through unchanged.
+ */
+internal fun normalizePosterUrl(raw: String?, base: String): String? {
+  val url =
+    raw?.trim()?.replace("&amp;", "&")?.replace(" ", "%20")
+      ?.takeIf { it.isNotEmpty() }
+      ?: return null
+  if (isRejectedPosterUrl(url)) return null
+  val lower = url.lowercase()
+  return when {
+    lower.startsWith("http://") || lower.startsWith("https://") -> url
+    url.startsWith("//") -> "https:$url"
+    url.startsWith("/") -> base.trimEnd('/') + url
+    else -> base.trimEnd('/') + "/" + url
+  }
+}
+
+/** fix218: [raw] if it is already a usable absolute poster URL, else null. */
+internal fun usablePosterUrl(raw: String?): String? {
+  val url = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+  val lower = url.lowercase()
+  if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+    return null
+  }
+  return if (isRejectedPosterUrl(url)) null else url
+}
+
+private fun isRejectedPosterUrl(url: String): Boolean {
+  val lower = url.lowercase()
+  return lower.startsWith("data:") ||
+    lower.startsWith("blob:") ||
+    lower == "null" ||
+    lower == "undefined" ||
+    lower.contains("placeholder") ||
+    lower.contains("no-image") ||
+    lower.contains("no_image") ||
+    lower.contains("noimage") ||
+    lower.contains("default-poster") ||
+    lower.contains("missing-poster")
+}
+
+/**
  * 1.0.9: maps a home-feed item to a domain [Anime] for the Home fallback.
  *
  * The id is NEGATED: Animex ids are positive WordPress ids that could
@@ -1462,8 +1620,15 @@ fun AnimexHomeItem.toDomainAnime(): Anime {
     averageScore = malRate?.let { (it * 10).toInt().coerceIn(0, 100) },
     genres = genres,
     countryOfOrigin = country,
-    coverImageUrl = poster,
-    bannerImageUrl = backdrop,
+    // fix218: an empty poster with a backdrop present rendered
+    // black on every browse/genre filter — fall back both ways,
+    // normalized.
+    coverImageUrl =
+      normalizePosterUrl(poster, AnimexApiClient.ANIMEX_BASE)
+        ?: normalizePosterUrl(backdrop, AnimexApiClient.ANIMEX_BASE),
+    bannerImageUrl =
+      normalizePosterUrl(backdrop, AnimexApiClient.ANIMEX_BASE)
+        ?: normalizePosterUrl(poster, AnimexApiClient.ANIMEX_BASE),
     episodes =
       (1..aired).map { number ->
         Episode(
