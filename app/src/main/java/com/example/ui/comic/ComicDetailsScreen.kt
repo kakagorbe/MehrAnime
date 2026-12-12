@@ -24,13 +24,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -52,6 +56,8 @@ import com.example.R
 import com.example.domain.model.ComicChapter
 import com.example.domain.model.ComicChapterProgress
 import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicDownloadItem
+import com.example.domain.model.DownloadStatus
 import com.example.ui.components.EpisodeSortButton
 import com.example.ui.components.GenreTrigger
 import com.example.ui.components.MehrLottieLoadingBadge
@@ -137,6 +143,10 @@ fun ComicDetailsScreen(
         val chapters =
           if (newestFirst) details.chapters.reversed() else details.chapters
         val continueReading = uiState.continueReading
+        // fix220: completed-download delete asks first (files go).
+        var pendingDeleteDownload by remember(details.summary.id) {
+          mutableStateOf<ComicDownloadItem?>(null)
+        }
         val readTargetChapter =
           continueReading?.chapterId
             ?: details.chapters.firstOrNull()?.id
@@ -179,6 +189,41 @@ fun ComicDetailsScreen(
                 style =
                   MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
               )
+            }
+          }
+          // fix220: download every chapter for offline reading.
+          // Chapters already downloaded or waiting are skipped by
+          // the repository; the button disables when none remain.
+          if (details.chapters.size > 1) {
+            item(key = "comic_details_download_all") {
+              val remaining = details.chapters.count { chapter ->
+                val status = uiState.downloadsByChapter[chapter.id]?.status
+                status != DownloadStatus.COMPLETED &&
+                  status != DownloadStatus.QUEUED &&
+                  status != DownloadStatus.DOWNLOADING
+              }
+              OutlinedButton(
+                onClick = viewModel::downloadAllChapters,
+                enabled = remaining > 0,
+                shape = RoundedCornerShape(100.dp),
+                modifier =
+                  Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                    .testTag("comic_download_all_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Download,
+                  contentDescription = null,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = stringResource(R.string.comic_download_all_chapters),
+                  style =
+                    MaterialTheme.typography.labelLarge.copy(
+                      fontWeight = FontWeight.Bold
+                    ),
+                )
+              }
             }
           }
           if (details.summary.genres.isNotEmpty()) {
@@ -235,10 +280,22 @@ fun ComicDetailsScreen(
             items = chapters,
             key = { chapter -> "comic_chapter_${chapter.id}" },
           ) { chapter ->
+            val downloadItem = uiState.downloadsByChapter[chapter.id]
             ComicChapterRow(
               chapter = chapter,
               progress = uiState.progressByChapter[chapter.id],
               isSingleChapter = details.chapters.size == 1,
+              downloadItem = downloadItem,
+              onDownloadClick = { viewModel.downloadChapter(chapter) },
+              onPauseDownload = {
+                downloadItem?.let(viewModel::pauseChapterDownload)
+              },
+              onResumeDownload = {
+                downloadItem?.let(viewModel::resumeChapterDownload)
+              },
+              onDeleteDownloadRequest = {
+                pendingDeleteDownload = downloadItem
+              },
               onClick = {
                 val page =
                   uiState.progressByChapter[chapter.id]?.pageIndex ?: 0
@@ -246,6 +303,45 @@ fun ComicDetailsScreen(
               },
             )
           }
+        }
+        pendingDeleteDownload?.let { item ->
+          AlertDialog(
+            onDismissRequest = { pendingDeleteDownload = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = {
+              Text(
+                text = stringResource(R.string.comic_download_delete_title),
+                style =
+                  MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.Bold
+                  ),
+              )
+            },
+            text = {
+              Text(
+                text = stringResource(R.string.comic_download_delete_msg),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            },
+            confirmButton = {
+              Button(
+                onClick = {
+                  pendingDeleteDownload = null
+                  viewModel.deleteChapterDownload(item)
+                },
+                shape = RoundedCornerShape(100.dp),
+                modifier = Modifier.testTag("comic_download_delete_confirm"),
+              ) {
+                Text(text = stringResource(R.string.comic_download_delete))
+              }
+            },
+            dismissButton = {
+              TextButton(onClick = { pendingDeleteDownload = null }) {
+                Text(text = stringResource(R.string.action_cancel))
+              }
+            },
+          )
         }
       }
     }
@@ -390,6 +486,12 @@ private fun ComicChapterRow(
   progress: ComicChapterProgress?,
   isSingleChapter: Boolean,
   onClick: () -> Unit,
+  // fix220: chapter download state + actions (details only).
+  downloadItem: ComicDownloadItem? = null,
+  onDownloadClick: () -> Unit = {},
+  onPauseDownload: () -> Unit = {},
+  onResumeDownload: () -> Unit = {},
+  onDeleteDownloadRequest: () -> Unit = {},
 ) {
   Surface(
     onClick = onClick,
@@ -451,6 +553,39 @@ private fun ComicChapterRow(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
+        }
+        // fix220: download / queued / progress / resume / retry /
+        // downloaded, one state-driven button per chapter.
+        ComicChapterDownloadButton(
+          item = downloadItem,
+          onDownload = onDownloadClick,
+          onPause = onPauseDownload,
+          onResume = onResumeDownload,
+          onDeleteRequest = onDeleteDownloadRequest,
+        )
+      }
+      if (
+        downloadItem != null &&
+          downloadItem.status != DownloadStatus.COMPLETED &&
+          downloadItem.status != DownloadStatus.QUEUED
+      ) {
+        Text(
+          text = comicDownloadStatusText(downloadItem),
+          style = MaterialTheme.typography.labelMedium,
+          color =
+            if (downloadItem.status == DownloadStatus.FAILED) {
+              MaterialTheme.colorScheme.error
+            } else {
+              MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        if (downloadItem.totalPages > 0) {
+          LinearProgressIndicator(
+            progress = { downloadItem.progressPercent / 100f },
+            modifier =
+              Modifier.fillMaxWidth().height(4.dp)
+                .clip(RoundedCornerShape(100.dp)),
+          )
         }
       }
       if (progress != null && !progress.isFinished && progress.progressFraction > 0f) {
