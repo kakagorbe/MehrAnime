@@ -79,27 +79,18 @@ import com.example.data.remote.streaming.BolbolJanClient
 import com.example.data.remote.streaming.FilmjooApiClient
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
-import com.example.data.remote.comic.DoujinsComicClient
-import com.example.data.remote.comic.EhentaiComicClient
-import com.example.data.remote.comic.HentaiEraComicClient
-import com.example.data.remote.comic.HdPornComicsComicClient
-import com.example.data.remote.comic.HentaiFoxComicClient
-import com.example.data.remote.comic.HentaiReadComicClient
-import com.example.data.remote.comic.ImhentaiComicClient
-import com.example.data.remote.comic.MangaDistrictComicClient
-import com.example.data.remote.comic.Manhwa18ComicClient
-import com.example.data.remote.comic.MultpornComicClient
-import com.example.data.remote.comic.NhentaiComicClient
-import com.example.data.remote.comic.NhentaiToComicClient
-import com.example.data.remote.comic.NhentaiXxxComicClient
-import com.example.data.remote.comic.ThreeHentaiComicClient
-import com.example.data.remote.comic.ThreeHentaiToComicClient
+import com.example.data.remote.comic.ComicClients
 import com.example.data.repository.AnimeRepositoryImpl
+import com.example.data.repository.ComicDownloadRepositoryImpl
 import com.example.data.repository.ComicRepositoryImpl
 import com.example.data.repository.DownloadRepositoryImpl
 import com.example.data.repository.LibraryRepositoryImpl
 import com.example.domain.model.AppThemeMode
 import com.example.domain.model.UserSettings
+import com.example.ui.assistant.AssistantDestination
+import com.example.ui.assistant.AssistantFab
+import com.example.ui.assistant.AssistantScreen
+import com.example.ui.assistant.AssistantViewModel
 import com.example.ui.browse.BrowseScreen
 import com.example.ui.comic.ComicBrowseViewModel
 import com.example.ui.comic.ComicDetailsScreen
@@ -351,28 +342,27 @@ fun MainShell(
     remember(appContext, database) {
       val comicOkHttp = NetworkModule.provideStreamingOkHttpClient()
       ComicRepositoryImpl(
-        clients =
-          listOf(
-            NhentaiComicClient(comicOkHttp),
-            Manhwa18ComicClient(comicOkHttp),
-            EhentaiComicClient(comicOkHttp),
-            ThreeHentaiComicClient(comicOkHttp),
-            HentaiFoxComicClient(comicOkHttp),
-            MangaDistrictComicClient(comicOkHttp),
-            DoujinsComicClient(comicOkHttp),
-            ImhentaiComicClient(comicOkHttp),
-            NhentaiToComicClient(comicOkHttp),
-            NhentaiXxxComicClient(comicOkHttp),
-            HentaiEraComicClient(comicOkHttp),
-            MultpornComicClient(comicOkHttp),
-            HentaiReadComicClient(comicOkHttp),
-            ThreeHentaiToComicClient(comicOkHttp),
-            HdPornComicsComicClient(comicOkHttp),
-          ),
+        // fix220: the client list lives in ComicClients so the
+        // download worker resolves chapters from exactly the
+        // same fifteen sources, in the same merge order.
+        clients = ComicClients.create(comicOkHttp),
         continueReadingDao = database.comicContinueReadingDao(),
         chapterProgressDao = database.comicChapterProgressDao(),
         vocabularyCacheDir =
           java.io.File(appContext.filesDir, "comic-vocabulary"),
+        // fix220: downloaded chapters open offline from disk.
+        comicDownloadDao = database.comicDownloadDao(),
+        filesDir = appContext.filesDir,
+      )
+    }
+
+  // fix220: comic chapter downloads — own table, own queue,
+  // page files in private storage (filesDir/comic-downloads).
+  val comicDownloadRepository =
+    remember(appContext, database) {
+      ComicDownloadRepositoryImpl(
+        appContext = appContext,
+        downloadDao = database.comicDownloadDao(),
       )
     }
 
@@ -416,7 +406,8 @@ fun MainShell(
   }
 
   val showBottomBar =
-    currentRoute?.startsWith(MehrRoutes.SEARCH_BASE) != true &&
+    currentRoute != MehrRoutes.ASSISTANT &&
+      currentRoute?.startsWith(MehrRoutes.SEARCH_BASE) != true &&
       currentRoute?.startsWith(MehrRoutes.SECTION_BASE) != true &&
       currentRoute?.startsWith("details/") != true &&
       currentRoute?.startsWith("comic/") != true
@@ -781,6 +772,7 @@ fun MainShell(
                   ComicDetailsViewModel.Factory(
                     comicId = comicId,
                     comicRepository = comicRepository,
+                    comicDownloadRepository = comicDownloadRepository,
                   ),
               )
             ComicDetailsScreen(
@@ -821,6 +813,7 @@ fun MainShell(
                     initialChapterId = chapterId,
                     initialPage = page,
                     comicRepository = comicRepository,
+                    comicDownloadRepository = comicDownloadRepository,
                   ),
               )
             ComicReaderScreen(
@@ -830,10 +823,20 @@ fun MainShell(
           }
           composable(MehrRoutes.DOWNLOADS) {
             val downloadsViewModel: DownloadsViewModel =
-              viewModel(factory = DownloadsViewModel.Factory(downloadRepository))
+              viewModel(
+                factory =
+                  DownloadsViewModel.Factory(
+                    downloadRepository = downloadRepository,
+                    comicDownloadRepository = comicDownloadRepository,
+                    comicRepository = comicRepository,
+                  )
+              )
             DownloadsScreen(
               viewModel = downloadsViewModel,
               onDiscoverAnimeClick = { navigateToTab(MehrRoutes.ANIME) },
+              onOpenComicReader = { comicId, chapterId, page ->
+                openComicReader(comicId, chapterId, page)
+              },
             )
           }
           composable(
@@ -861,6 +864,7 @@ fun MainShell(
                     libraryRepository = libraryRepository,
                     adultPasswordStore = adultPasswordStore,
                     comicRepository = comicRepository,
+                    comicDownloadRepository = comicDownloadRepository,
                   )
               )
             val context = LocalContext.current
@@ -877,6 +881,59 @@ fun MainShell(
                 context.startActivity(intent)
               },
               animatedVisibilityScope = this@composable,
+            )
+          }
+          // fix220: assistant chat page. Its ViewModel (and the
+          // search engine behind it) is created only here, when
+          // the page opens; nothing assistant-related runs while
+          // the page is closed.
+          composable(MehrRoutes.ASSISTANT) {
+            val assistantViewModel: AssistantViewModel =
+              viewModel(
+                key = "assistant_vm",
+                factory =
+                  AssistantViewModel.Factory(
+                    animeRepository = animeRepository,
+                    comicRepository = comicRepository,
+                    adultPasswordStore = adultPasswordStore,
+                  ),
+              )
+            AssistantScreen(
+              viewModel = assistantViewModel,
+              onBackClick = { navController.popBackStack() },
+              onOpenAnimeDetails = { animeId, sharedKey ->
+                openDetails(animeId, sharedKey)
+              },
+              onOpenComicDetails = { comicId -> openComicDetails(comicId) },
+              onNavigate = { destination ->
+                when (destination) {
+                  AssistantDestination.HOME ->
+                    navigateToTab(MehrRoutes.HOME)
+                  AssistantDestination.ANIME ->
+                    navigateToTab(MehrRoutes.ANIME)
+                  AssistantDestination.SEARCH ->
+                    navController.navigate(MehrRoutes.searchRoute()) {
+                      launchSingleTop = true
+                    }
+                  AssistantDestination.ADULT_SEARCH ->
+                    navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                      launchSingleTop = true
+                    }
+                  AssistantDestination.DOWNLOADS ->
+                    navigateToTab(MehrRoutes.DOWNLOADS)
+                  AssistantDestination.LIBRARY ->
+                    navigateToTab(
+                      MehrRoutes.libraryRoute(LibraryTab.WATCHLIST)
+                    )
+                  AssistantDestination.SETTINGS ->
+                    navigateToTab(MehrRoutes.SETTINGS)
+                  AssistantDestination.COMIC_LIST ->
+                    navController.navigate(MehrRoutes.COMIC_LIST) {
+                      launchSingleTop = true
+                    }
+                  AssistantDestination.NONE -> Unit
+                }
+              },
             )
           }
           composable(MehrRoutes.SETTINGS) {
@@ -904,6 +961,26 @@ fun MainShell(
     // overlay and any dialog/menu (separate windows). No-op in
     // every other theme.
     ThemeScreenOverlays()
+
+    // fix220 sample 2: the floating assistant button sits at the
+    // bottom of every page (above the bottom nav when it shows),
+    // except on the assistant page itself and during the splash.
+    if (splashFinished && currentRoute != MehrRoutes.ASSISTANT) {
+      AssistantFab(
+        onClick = {
+          navController.navigate(MehrRoutes.ASSISTANT) {
+            launchSingleTop = true
+          }
+        },
+        modifier =
+          Modifier
+            .align(Alignment.BottomEnd)
+            .padding(
+              end = 16.dp,
+              bottom = if (showBottomBar) 96.dp else 22.dp,
+            ),
+      )
+    }
 
     // 1.0.5 (group H): splash shortened from 2s to ~1.2s (750ms hold + 450ms
     // exit); intro tweens scaled down to match so the animation still
