@@ -31,8 +31,15 @@ sealed interface SubscriptionCheckResult {
    * instead of lasting forever. Null = the Worker sent no
    * expiry (session-only unlock, the old behaviour).
    */
-  data class Valid(val expiresAtMs: Long?) :
-    SubscriptionCheckResult
+  data class Valid(
+    val expiresAtMs: Long?,
+    /**
+     * fix220: short-lived assistant token the Worker issues with
+     * a valid subscription (same subscription, no second key).
+     * Memory-only; null when the Worker does not send one.
+     */
+    val assistantToken: String? = null,
+  ) : SubscriptionCheckResult
 
   data object Invalid : SubscriptionCheckResult
   data object Unreachable : SubscriptionCheckResult
@@ -145,6 +152,8 @@ class SubscriptionKeyChecker(
           val expiresAt = json.optLong("expiresAt", 0L)
           val remaining = json.optLong("remainingMs", 0L)
           SubscriptionCheckResult.Valid(
+            assistantToken =
+              json.optString("assistantToken").trim().ifBlank { null },
             expiresAtMs = when {
               expiresAt > 0L -> expiresAt
               remaining > 0L ->
