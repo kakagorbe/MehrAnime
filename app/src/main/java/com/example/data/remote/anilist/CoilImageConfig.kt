@@ -78,15 +78,32 @@ object CoilImageConfig {
               // 2026-12-11 (200 image/jpeg with it). Signed
               // pix-fl URLs do not need it; sending it to every
               // phncdn host is harmless.
+              // fix218: the same pix-cdn77 gate covers the
+              // sister Aylo CDNs — ypncdn (Thumbzilla), t8cdn
+              // (Tube8) and rdtcdn (RedTube) all 403 without
+              // their own site's Referer and serve 200/206
+              // with it (live-probed 2026-12-12). Thumbzilla
+              // and the RedTube channel row were black for
+              // exactly this. Domain-contains like phncdn
+              // above: the site Referer to its whole CDN
+              // family is harmless.
+              val imageUrl = request.data as? String
+              val referer =
+                when {
+                  imageUrl?.contains("phncdn.com") == true ->
+                    "https://www.pornhub.com/"
+                  imageUrl?.contains("ypncdn.com") == true ->
+                    "https://www.thumbzilla.com/"
+                  imageUrl?.contains("t8cdn.com") == true ->
+                    "https://www.tube8.com/"
+                  imageUrl?.contains("rdtcdn.com") == true ->
+                    "https://www.redtube.com/"
+                  else -> null
+                }
               val refererRequest =
-                if ((request.data as? String)
-                    ?.contains("phncdn.com") == true
-                ) {
+                if (referer != null) {
                   request.newBuilder()
-                    .setHeader(
-                      "Referer",
-                      "https://www.pornhub.com/",
-                    )
+                    .setHeader("Referer", referer)
                     .build()
                 } else {
                   request
