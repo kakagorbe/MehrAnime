@@ -1,7 +1,9 @@
 package com.example.data.repository
 
+import com.example.data.download.ComicDownloadStore
 import com.example.data.local.db.dao.ComicChapterProgressDao
 import com.example.data.local.db.dao.ComicContinueReadingDao
+import com.example.data.local.db.dao.ComicDownloadDao
 import com.example.data.local.db.entity.ComicChapterProgressEntity
 import com.example.data.local.db.entity.ComicContinueReadingEntity
 import com.example.data.remote.comic.ComicSourceClient
@@ -58,6 +60,11 @@ class ComicRepositoryImpl(
   private val continueReadingDao: ComicContinueReadingDao,
   private val chapterProgressDao: ComicChapterProgressDao,
   private val vocabularyCacheDir: File? = null,
+  // fix220: downloaded chapters (offline reading). Nullable so
+  // other call sites keep compiling; without them details and
+  // the reader are network-only, exactly as before.
+  private val comicDownloadDao: ComicDownloadDao? = null,
+  private val filesDir: File? = null,
 ) : ComicRepository {
 
   // 1.0.88: speed. Fifteen sources answered in parallel but
@@ -902,13 +909,51 @@ class ComicRepositoryImpl(
     ) {
       return NetworkResult.Error(NetworkFailure.NotFound())
     }
-    return result
+    // fix220: offline details. When the source cannot answer
+    // (no network, VPN off, source down) but the user downloaded
+    // chapters of this comic, the details page renders from the
+    // download rows instead of an error — downloaded chapters
+    // stay reachable and readable with no connection at all.
+    if (result is NetworkResult.Error) {
+      localDetails(comicId)?.let { return NetworkResult.Success(it) }
+      return result
+    }
+    // fix220: a downloaded chapter the source no longer lists
+    // (removed/renumbered) must not vanish from details while
+    // its files are on the phone; append it after the live list.
+    val data = (result as NetworkResult.Success).data
+    val local = localDetails(comicId) ?: return result
+    val liveIds = data.chapters.map { it.id }.toSet()
+    val missing = local.chapters.filter { it.id !in liveIds }
+    if (missing.isEmpty()) return result
+    return NetworkResult.Success(
+      data.copy(chapters = data.chapters + missing)
+    )
+  }
+
+  /** fix220: details built from this comic's download rows, if any. */
+  private suspend fun localDetails(comicId: String): ComicDetails? {
+    val dao = comicDownloadDao ?: return null
+    val dir = filesDir ?: return null
+    val rows = runCatching { dao.getForComicOnce(comicId) }.getOrNull()
+      ?: return null
+    if (rows.isEmpty()) return null
+    return ComicDownloadStore.localDetails(dir, rows)
   }
 
   override suspend fun getChapter(
     comicId: String,
     chapterId: String,
   ): NetworkResult<ComicChapterContent> {
+    // fix220: a completed download opens from disk first — no
+    // network, no waiting, works fully offline, and the saved
+    // reading position keeps working because details fall back
+    // to the download rows the same way. A chapter that is only
+    // partly downloaded never renders from disk (placeholder
+    // holes); it loads from the source like before.
+    localChapter(comicId, chapterId)?.let {
+      return NetworkResult.Success(it)
+    }
     val (kind, sourceKey) =
       parseComicId(comicId) ?: return NetworkResult.Error(NetworkFailure.NotFound())
     val client =
@@ -922,6 +967,24 @@ class ComicRepositoryImpl(
       return NetworkResult.Error(NetworkFailure.NotFound())
     }
     return result
+  }
+
+  /** fix220: the offline reader payload, when fully downloaded. */
+  private suspend fun localChapter(
+    comicId: String,
+    chapterId: String,
+  ): ComicChapterContent? {
+    val dao = comicDownloadDao ?: return null
+    val dir = filesDir ?: return null
+    val rows = runCatching { dao.getForComicOnce(comicId) }.getOrNull()
+      ?: return null
+    val row = rows.firstOrNull { it.chapterId == chapterId } ?: return null
+    val siblings = rows.sortedWith(
+      compareBy({ it.chapterNumber }, { it.createdAtEpochMs })
+    )
+    return runCatching {
+      ComicDownloadStore.localChapterContent(dir, row, siblings)
+    }.getOrNull()
   }
 
   override fun observeContinueReading(
