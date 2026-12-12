@@ -183,4 +183,11 @@ data class AssistantUiState(
   val isSearching: Boolean = false,
   /** Worker not activated yet / unreachable: honest banner. */
   val workerUnavailable: Boolean = false,
+  /**
+   * fix225: live adult gate state for rendering. Adult cards and
+   * the comic-list go button hide the moment this is false, so a
+   * subscription expiring mid-session never leaves adult posters
+   * or a working adult entry in the chat.
+   */
+  val adultUnlocked: Boolean = false,
 )
