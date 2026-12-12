@@ -2,6 +2,7 @@ package com.example.ui.comic
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,10 +43,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -55,6 +58,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -87,11 +92,15 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
 import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.ComicPageImage
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.theme.LocalMehrColors
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
@@ -116,6 +125,9 @@ private data class ReaderSettings(
   val display: ReaderDisplay = ReaderDisplay.FIT_WIDTH,
   val direction: ReaderDirection = ReaderDirection.LTR,
   val spacingDp: Float = 0f,
+  // fix220: colorization is optional and off by default; only
+  // the reader-settings switch turns it on (persisted).
+  val colorizeEnabled: Boolean = false,
 )
 
 private fun loadReaderSettings(context: Context): ReaderSettings {
@@ -132,6 +144,7 @@ private fun loadReaderSettings(context: Context): ReaderSettings {
     direction =
       enumValue("direction", ReaderDirection.entries.toTypedArray(), ReaderDirection.LTR),
     spacingDp = prefs.getFloat("spacing", 0f).coerceIn(0f, 32f),
+    colorizeEnabled = prefs.getBoolean("colorize_enabled", false),
   )
 }
 
@@ -143,6 +156,7 @@ private fun saveReaderSettings(context: Context, settings: ReaderSettings) {
     .putString("display", settings.display.name)
     .putString("direction", settings.direction.name)
     .putFloat("spacing", settings.spacingDp)
+    .putBoolean("colorize_enabled", settings.colorizeEnabled)
     .apply()
 }
 
@@ -169,7 +183,93 @@ fun ComicReaderScreen(
   var thumbnailsVisible by remember { mutableStateOf(false) }
   var currentPage by remember { mutableIntStateOf(uiState.initialPage) }
 
+  // fix220: on-device colorization state, keyed by page image URL
+  // so vertical scroll, pager, every display mode and the
+  // thumbnail strip all show the same before/after choice.
+  val scope = rememberCoroutineScope()
+  var colorizedFiles by remember { mutableStateOf<Map<String, File>>(emptyMap()) }
+  var showColorized by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var colorizeProgress by remember {
+    mutableStateOf<ComicColorizer.Progress?>(null)
+  }
+  var colorizeJob by remember { mutableStateOf<Job?>(null) }
+  var colorizeError by remember { mutableStateOf<Int?>(null) }
+  var confirmModelDownload by remember { mutableStateOf(false) }
+  var confirmAlreadyColored by remember { mutableStateOf(false) }
+
+  fun startColorize(force: Boolean = false) {
+    val page = uiState.content?.pages?.getOrNull(currentPage) ?: return
+    val url = page.imageUrl
+    colorizeError = null
+    colorizeProgress =
+      ComicColorizer.Progress(ComicColorizer.Stage.PAGE_LOAD, null)
+    colorizeJob =
+      scope.launch {
+        try {
+          val file =
+            ComicColorizer.colorize(context, url, force) { progress ->
+              colorizeProgress = progress
+            }
+          colorizedFiles = colorizedFiles + (url to file)
+          showColorized = showColorized + url
+        } catch (e: CancellationException) {
+          // User cancelled: page stays original, nothing cached.
+        } catch (e: ComicColorizer.ColorizeException) {
+          if (e.kind == ComicColorizer.ErrorKind.ALREADY_COLORED) {
+            confirmAlreadyColored = true
+          } else {
+            colorizeError =
+              when (e.kind) {
+                ComicColorizer.ErrorKind.MODEL_DOWNLOAD ->
+                  R.string.comic_colorize_error_model_download
+                ComicColorizer.ErrorKind.MODEL_VERIFY ->
+                  R.string.comic_colorize_error_model_verify
+                ComicColorizer.ErrorKind.PAGE_LOAD ->
+                  R.string.comic_colorize_error_page_load
+                ComicColorizer.ErrorKind.INFERENCE ->
+                  R.string.comic_colorize_error_inference
+                ComicColorizer.ErrorKind.SAVE ->
+                  R.string.comic_colorize_error_save
+                ComicColorizer.ErrorKind.ALREADY_COLORED ->
+                  R.string.comic_colorize_error_inference
+              }
+          }
+        } catch (e: Exception) {
+          colorizeError = R.string.comic_colorize_error_inference
+        } finally {
+          colorizeProgress = null
+          colorizeJob = null
+        }
+      }
+  }
+
+  fun onColorizeClick() {
+    val page = uiState.content?.pages?.getOrNull(currentPage) ?: return
+    val url = page.imageUrl
+    if (!settings.colorizeEnabled) return
+    if (colorizeJob != null) return
+    // Before/after toggle: a cached result flips instantly.
+    if (colorizedFiles.containsKey(url)) {
+      showColorized =
+        if (url in showColorized) showColorized - url else showColorized + url
+      return
+    }
+    if (Build.VERSION.SDK_INT < 27) {
+      colorizeError = R.string.comic_colorize_error_unsupported
+      return
+    }
+    if (!ComicColorizer.isModelReady(context)) {
+      confirmModelDownload = true
+      return
+    }
+    startColorize()
+  }
+
   fun updateSettings(next: ReaderSettings) {
+    if (settings.colorizeEnabled && !next.colorizeEnabled) {
+      colorizeJob?.cancel()
+      showColorized = emptySet()
+    }
     settings = next
     saveReaderSettings(context, next)
   }
@@ -196,6 +296,25 @@ fun ComicReaderScreen(
   val content = uiState.content
   LaunchedEffect(content?.chapter?.id) {
     currentPage = uiState.initialPage
+  }
+  // fix220: cached colorized pages are shown only while the user has
+  // colorization switched on in reader settings (default off), so a
+  // previously colorized chapter opens in the original by default.
+  LaunchedEffect(content?.chapter?.id, settings.colorizeEnabled) {
+    if (!settings.colorizeEnabled) {
+      showColorized = emptySet()
+    } else if (content != null) {
+      val cached =
+        content.pages.mapNotNull { page ->
+          ComicColorizer.cachedFile(context, page.imageUrl)?.let { file ->
+            page.imageUrl to file
+          }
+        }.toMap()
+      if (cached.isNotEmpty()) {
+        colorizedFiles = colorizedFiles + cached
+        showColorized = showColorized + cached.keys
+      }
+    }
   }
   LaunchedEffect(currentPage, content?.chapter?.id) {
     if (content != null) viewModel.onPageChanged(currentPage)
@@ -249,6 +368,9 @@ fun ComicReaderScreen(
         ReaderPages(
           content = content,
           settings = settings,
+          colorizedFiles = colorizedFiles,
+          showColorized =
+            if (settings.colorizeEnabled) showColorized else emptySet(),
           initialPage = uiState.initialPage,
           currentPage = currentPage,
           onPageChanged = { currentPage = it },
@@ -279,7 +401,20 @@ fun ComicReaderScreen(
       ReaderTopBar(
         title = uiState.details?.summary?.title.orEmpty(),
         chapterTitle = content?.chapter?.title.orEmpty(),
+        // fix220: offline badge + current chapter download state.
+        isOfflineChapter = uiState.isOfflineChapter,
+        downloadItem =
+          content?.chapter?.id?.let { uiState.downloadsByChapter[it] },
+        onDownloadClick = viewModel::downloadCurrentChapter,
+        onPauseDownload = viewModel::pauseCurrentChapterDownload,
+        onResumeDownload = viewModel::resumeCurrentChapterDownload,
+        colorizeEnabled = settings.colorizeEnabled,
+        colorizeActive =
+          settings.colorizeEnabled &&
+            (content?.pages?.getOrNull(currentPage)?.imageUrl
+              ?.let { it in showColorized } == true),
         onBackClick = onBackClick,
+        onColorizeClick = ::onColorizeClick,
         onChaptersClick = { chaptersOpen = true },
         onSettingsClick = { settingsOpen = true },
       )
@@ -296,6 +431,9 @@ fun ComicReaderScreen(
           ReaderThumbnailStrip(
             content = content,
             currentPage = currentPage,
+            colorizedFiles = colorizedFiles,
+            showColorized =
+            if (settings.colorizeEnabled) showColorized else emptySet(),
             onJump = { page -> currentPage = page },
           )
         }
@@ -316,6 +454,116 @@ fun ComicReaderScreen(
         )
       }
     }
+  }
+
+  if (confirmModelDownload) {
+    AlertDialog(
+      onDismissRequest = { confirmModelDownload = false },
+      title = { Text(text = stringResource(R.string.comic_colorize_title)) },
+      text = {
+        Text(text = stringResource(R.string.comic_colorize_model_confirm))
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            confirmModelDownload = false
+            startColorize()
+          }
+        ) {
+          Text(text = stringResource(R.string.comic_colorize_start))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmModelDownload = false }) {
+          Text(text = stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+  if (confirmAlreadyColored) {
+    AlertDialog(
+      onDismissRequest = { confirmAlreadyColored = false },
+      title = { Text(text = stringResource(R.string.comic_colorize_title)) },
+      text = {
+        Text(text = stringResource(R.string.comic_colorize_already_colored))
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            confirmAlreadyColored = false
+            startColorize(force = true)
+          }
+        ) {
+          Text(text = stringResource(R.string.comic_colorize_anyway))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmAlreadyColored = false }) {
+          Text(text = stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+  colorizeProgress?.let { progress ->
+    AlertDialog(
+      onDismissRequest = {},
+      title = { Text(text = stringResource(R.string.comic_colorize_title)) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Text(
+            text =
+              when (progress.stage) {
+                ComicColorizer.Stage.MODEL_DOWNLOAD ->
+                  stringResource(
+                    R.string.comic_colorize_downloading_model,
+                    toPersianNumber(
+                      ((progress.fraction ?: 0f) * 100).toInt()
+                    ),
+                  )
+                ComicColorizer.Stage.PAGE_LOAD ->
+                  stringResource(R.string.comic_colorize_loading_page)
+                ComicColorizer.Stage.COLORIZING ->
+                  if (progress.tiles > 1) {
+                    stringResource(
+                      R.string.comic_colorize_working_tiles,
+                      toPersianNumber(progress.tile),
+                      toPersianNumber(progress.tiles),
+                    )
+                  } else {
+                    stringResource(R.string.comic_colorize_working)
+                  }
+                ComicColorizer.Stage.SAVING ->
+                  stringResource(R.string.comic_colorize_saving)
+              }
+          )
+          if (progress.fraction != null) {
+            LinearProgressIndicator(
+              progress = { progress.fraction ?: 0f },
+              modifier = Modifier.fillMaxWidth(),
+            )
+          } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { colorizeJob?.cancel() }) {
+          Text(text = stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+  colorizeError?.let { errorRes ->
+    AlertDialog(
+      onDismissRequest = { colorizeError = null },
+      title = { Text(text = stringResource(R.string.comic_colorize_title)) },
+      text = { Text(text = stringResource(errorRes)) },
+      confirmButton = {
+        TextButton(onClick = { colorizeError = null }) {
+          Text(text = stringResource(R.string.action_close))
+        }
+      },
+    )
   }
 
   if (settingsOpen) {
@@ -342,6 +590,8 @@ fun ComicReaderScreen(
 private fun ReaderPages(
   content: ComicChapterContent,
   settings: ReaderSettings,
+  colorizedFiles: Map<String, File>,
+  showColorized: Set<String>,
   initialPage: Int,
   currentPage: Int,
   onPageChanged: (Int) -> Unit,
@@ -385,6 +635,12 @@ private fun ReaderPages(
           ReaderPageImage(
             page = page,
             settings = settings,
+            colorizedFile =
+              if (page.imageUrl in showColorized) {
+                colorizedFiles[page.imageUrl]
+              } else {
+                null
+              },
             onTap = { _, _ -> onToggleChrome() },
           )
         }
@@ -436,6 +692,12 @@ private fun ReaderPages(
           ReaderPageImage(
             page = content.pages[pageIndex],
             settings = settings,
+            colorizedFile =
+              if (content.pages[pageIndex].imageUrl in showColorized) {
+                colorizedFiles[content.pages[pageIndex].imageUrl]
+              } else {
+                null
+              },
             pager = true,
             onTap = { offset, width ->
               val fraction = if (width > 0) offset.x / width else 0.5f
@@ -481,6 +743,7 @@ private fun ReaderPageImage(
   settings: ReaderSettings,
   onTap: (Offset, Int) -> Unit,
   pager: Boolean = false,
+  colorizedFile: File? = null,
 ) {
   var scale by remember(page.index) { mutableFloatStateOf(1f) }
   var offset by remember(page.index) { mutableStateOf(Offset.Zero) }
@@ -504,9 +767,9 @@ private fun ReaderPageImage(
   // screen-width bitmap thousands of pixels high; Coil keeps the
   // aspect inside these bounds and the draw scales it back up.
   val request =
-    remember(page.imageUrl) {
+    remember(page.imageUrl, colorizedFile?.absolutePath) {
       ImageRequest.Builder(context)
-        .data(page.imageUrl)
+        .data(colorizedFile ?: page.imageUrl)
         .size(1440, 8192)
         .build()
     }
@@ -595,6 +858,23 @@ private fun ReaderPageImage(
             ),
       )
     }
+    if (colorizedFile != null) {
+      Surface(
+        shape = RoundedCornerShape(100.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        modifier =
+          Modifier.align(Alignment.TopStart)
+            .padding(10.dp)
+            .testTag("reader_colorized_badge_${page.index}"),
+      ) {
+        Text(
+          text = stringResource(R.string.comic_colorized_badge),
+          style = MaterialTheme.typography.labelMedium,
+          color = LocalMehrColors.current.goldAccent,
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+      }
+    }
   }
 }
 
@@ -666,9 +946,19 @@ private fun ReaderEndCard(
 private fun ReaderTopBar(
   title: String,
   chapterTitle: String,
+  colorizeActive: Boolean,
+  colorizeEnabled: Boolean,
   onBackClick: () -> Unit,
+  onColorizeClick: () -> Unit,
   onChaptersClick: () -> Unit,
   onSettingsClick: () -> Unit,
+  // fix220: current chapter download state (details has delete;
+  // in the reader a completed chapter just shows its check).
+  isOfflineChapter: Boolean = false,
+  downloadItem: ComicDownloadItem? = null,
+  onDownloadClick: () -> Unit = {},
+  onPauseDownload: () -> Unit = {},
+  onResumeDownload: () -> Unit = {},
 ) {
   Surface(
     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
@@ -694,13 +984,48 @@ private fun ReaderTopBar(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        if (chapterTitle.isNotBlank()) {
+        val subtitle = listOf(
+          chapterTitle,
+          if (isOfflineChapter) {
+            stringResource(R.string.comic_download_offline_badge)
+          } else {
+            ""
+          },
+        ).filter { it.isNotBlank() }.joinToString(" • ")
+        if (subtitle.isNotBlank()) {
           Text(
-            text = chapterTitle,
+            text = subtitle,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+      // fix220: download this chapter / watch its progress /
+      // pause / resume, without leaving the reader.
+      ComicChapterDownloadButton(
+        item = downloadItem,
+        onDownload = onDownloadClick,
+        onPause = onPauseDownload,
+        onResume = onResumeDownload,
+        onDeleteRequest = {},
+      )
+      if (colorizeEnabled) {
+        IconButton(
+          onClick = onColorizeClick,
+          modifier = Modifier.testTag("reader_colorize_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Palette,
+            contentDescription =
+              stringResource(R.string.comic_colorize_title),
+            tint =
+              if (colorizeActive) {
+                LocalMehrColors.current.goldAccent
+              } else {
+                MaterialTheme.colorScheme.onSurface
+              },
           )
         }
       }
@@ -813,6 +1138,8 @@ private fun ReaderBottomBar(
 private fun ReaderThumbnailStrip(
   content: ComicChapterContent,
   currentPage: Int,
+  colorizedFiles: Map<String, File>,
+  showColorized: Set<String>,
   onJump: (Int) -> Unit,
 ) {
   val stripState = rememberLazyListState()
@@ -854,7 +1181,12 @@ private fun ReaderThumbnailStrip(
         ) {
           val placeholder = rememberPosterPlaceholderPainter()
           AsyncImage(
-            model = page.thumbnailUrl ?: page.imageUrl,
+            model =
+              if (page.imageUrl in showColorized) {
+                colorizedFiles[page.imageUrl] ?: page.thumbnailUrl ?: page.imageUrl
+              } else {
+                page.thumbnailUrl ?: page.imageUrl
+              },
             contentDescription = null,
             contentScale = ContentScale.Crop,
             placeholder = placeholder,
@@ -964,6 +1296,39 @@ private fun ReaderSettingsSheet(
           valueRange = 0f..32f,
           onValueChange = { onSettingsChange(settings.copy(spacingDp = it)) },
         )
+      }
+      item(key = "reader_settings_colorize") {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.comic_colorize_setting),
+              style =
+                MaterialTheme.typography.titleSmall.copy(
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = stringResource(R.string.comic_colorize_setting_desc),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          Switch(
+            checked = settings.colorizeEnabled,
+            onCheckedChange = {
+              onSettingsChange(settings.copy(colorizeEnabled = it))
+            },
+            modifier = Modifier.testTag("reader_colorize_switch"),
+          )
+        }
       }
     }
   }
