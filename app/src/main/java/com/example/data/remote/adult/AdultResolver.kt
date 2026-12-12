@@ -309,7 +309,7 @@ class AdultResolver(
       ) {
         entry.copy(
           displayTitle = existing.displayTitle,
-          posterUrl = existing.posterUrl ?: entry.posterUrl,
+          posterUrl = entry.posterUrl ?: existing.posterUrl,
           rawId = entry.rawId.ifBlank { existing.rawId },
           durationSeconds = entry.durationSeconds ?: existing.durationSeconds,
           views = maxOf(entry.views, existing.views),
@@ -336,7 +336,20 @@ class AdultResolver(
       } else {
         merged
       }
-    val effective = titleKept.copy(domainId = domainId)
+    // fix218: same keep-the-old-poster rule on the plain branch —
+    // a poster-less re-registration must not black out the card.
+    val posterKept =
+      if (
+        titleKept.posterUrl.isNullOrBlank() &&
+          existing != null &&
+          existing.pageUrl == entry.pageUrl &&
+          !existing.posterUrl.isNullOrBlank()
+      ) {
+        titleKept.copy(posterUrl = existing.posterUrl)
+      } else {
+        titleKept
+      }
+    val effective = posterKept.copy(domainId = domainId)
     fallbackRegistry[domainId] = effective
     while (fallbackRegistry.size > FALLBACK_REGISTRY_MAX_ITEMS) {
       fallbackRegistry.remove(fallbackRegistry.keys.first())
@@ -1554,7 +1567,7 @@ class AdultResolver(
     return try {
       val out = ArrayList<FallbackPendingRow>()
       // Loose episode videos need no second fetch — they are rows
-      // as-is (no poster on the Videos tab).
+      // as-is, with the card thumb the search page carried.
       when (val result = watchHentai.searchVideos(searchTitle)) {
         is NetworkResult.Success -> {
           for (video in result.data) {
@@ -1564,7 +1577,7 @@ class AdultResolver(
                 displayTitle = video.title,
                 episodeNumber = video.episodeNumber,
                 pageUrl = video.url,
-                posterUrl = null,
+                posterUrl = video.thumbUrl,
               ),
             )
           }
@@ -1676,7 +1689,7 @@ class AdultResolver(
           displayTitle = video.title,
           episodeNumber = video.episodeNumber,
           pageUrl = video.url,
-          posterUrl = null,
+          posterUrl = video.thumbUrl,
         )
       }
     } catch (e: CancellationException) {
@@ -1702,7 +1715,7 @@ class AdultResolver(
           displayTitle = episode.title,
           episodeNumber = episode.episodeNumber,
           pageUrl = episode.url,
-          posterUrl = null,
+          posterUrl = episode.thumbUrl,
         )
       }
     } catch (e: CancellationException) {
@@ -1728,7 +1741,7 @@ class AdultResolver(
           displayTitle = episode.title,
           episodeNumber = episode.episodeNumber,
           pageUrl = episode.url,
-          posterUrl = null,
+          posterUrl = episode.thumbUrl,
         )
       }
     } catch (e: CancellationException) {
@@ -1754,7 +1767,7 @@ class AdultResolver(
           displayTitle = episode.title,
           episodeNumber = episode.episodeNumber,
           pageUrl = episode.url,
-          posterUrl = null,
+          posterUrl = episode.thumbUrl,
         )
       }
     } catch (e: CancellationException) {
@@ -1809,12 +1822,21 @@ class AdultResolver(
               hanime.synonyms.firstOrNull()?.let { urlSlugStem(it) } == stem
           }
         if (dupHanime) continue
-        val dupFallback =
-          kept.any { other ->
+        val dupIndex =
+          kept.indexOfFirst { other ->
             other.episodeNumber == row.episodeNumber &&
               urlSlugStem(other.pageUrl) == stem
           }
-        if (dupFallback) continue
+        if (dupIndex >= 0) {
+          // fix218: the earlier source still wins the row, but a
+          // poster-bearing duplicate donates its poster when the
+          // kept row has none (black card otherwise).
+          val other = kept[dupIndex]
+          if (other.posterUrl.isNullOrBlank() && !row.posterUrl.isNullOrBlank()) {
+            kept[dupIndex] = other.copy(posterUrl = row.posterUrl)
+          }
+          continue
+        }
       }
       kept.add(row)
     }
