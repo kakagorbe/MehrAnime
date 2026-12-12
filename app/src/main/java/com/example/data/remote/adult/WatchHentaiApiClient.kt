@@ -335,7 +335,7 @@ private fun adultSrcsetBest(srcset: String, baseUri: String): String? {
   var bestUrl: String? = null
   var bestWidth = -1.0
   for (entry in srcset.split(',')) {
-    val parts = entry.trim().split(Regex("\s+")).filter { it.isNotBlank() }
+    val parts = entry.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
     if (parts.isEmpty()) continue
     val width =
       parts.getOrNull(1)?.trim()?.removeSuffix("w")?.removeSuffix("x")
