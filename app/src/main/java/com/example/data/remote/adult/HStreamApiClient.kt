@@ -60,6 +60,7 @@ data class HStreamVideo(
   val title: String,
   val url: String,
   val episodeNumber: Int,
+  val thumbUrl: String? = null,
 )
 
 /** One 720p DASH manifest (+ its English subtitle file). */
@@ -103,7 +104,12 @@ class HStreamApiClient(
         val title = element.attr("title").ifBlank { element.text() }.trim()
         if (title.isBlank()) continue
         byUrl.getOrPut(link) {
-          HStreamVideo(title = title, url = link, episodeNumber = number)
+          HStreamVideo(
+              title = title,
+              url = link,
+              episodeNumber = number,
+              thumbUrl = adultCardThumbUrl(element),
+            )
         }
       }
       NetworkResult.Success(byUrl.values.toList())
