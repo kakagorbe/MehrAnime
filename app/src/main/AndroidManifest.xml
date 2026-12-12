@@ -2,31 +2,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- fix220: ONNX Runtime (comic colorization) declares minSdk 27
-         while the app supports 24. Override so the app still installs
-         on API 24-26; the reader checks the SDK level before loading
-         any ORT class and shows an honest message there. -->
-    <uses-sdk tools:overrideLibrary="ai.onnxruntime" />
-
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Required for EpisodeDownloadWorker.setForeground() with type DATA_SYNC
-         (targetSdk 36 / Android 14+): without the DATA_SYNC foreground-service
-         permission, setForeground() throws on WorkManager's service thread and
-         the app crashes when a download starts. -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-
-    <!-- 1.0.15: ADM (Advanced Download Manager) visibility — Android 11+
-         package visibility: without these <queries> entries,
-         PackageManager cannot see com.dv.adm / com.dv.adm.pay, so the
-         "is ADM installed" check would always say no. -->
-    <queries>
-        <package android:name="com.dv.adm" />
-        <package android:name="com.dv.adm.pay" />
-    </queries>
-
     <application
         android:name=".MehrAnimeApp"
         android:allowBackup="true"
