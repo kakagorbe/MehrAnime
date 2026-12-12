@@ -73,17 +73,18 @@ class HentaiMamaApiClient(
         if (link.isBlank() || !link.contains("/tvshows/")) continue
         val title = element.attr("title").ifBlank { element.text() }.trim()
         if (title.isBlank()) continue
-        val poster =
-          element.selectFirst("img")?.absUrl("src")?.takeIf { it.isNotBlank() }
-            ?: element.parent()?.selectFirst("img")?.absUrl("src")
-              ?.takeIf { it.isNotBlank() }
-        byUrl.getOrPut(link) {
-          HentaiMamaSeries(
-            slug = link.substringAfter("/tvshows/").trim('/'),
-            title = title,
-            url = link,
-            posterUrl = poster,
-          )
+        val poster = adultCardThumbUrl(element)
+        val existingSeries = byUrl[link]
+        if (existingSeries == null) {
+          byUrl[link] =
+            HentaiMamaSeries(
+              slug = link.substringAfter("/tvshows/").trim('/'),
+              title = title,
+              url = link,
+              posterUrl = poster,
+            )
+        } else if (existingSeries.posterUrl == null && poster != null) {
+          byUrl[link] = existingSeries.copy(posterUrl = poster)
         }
       }
       NetworkResult.Success(byUrl.values.toList())
@@ -109,15 +110,18 @@ class HentaiMamaApiClient(
           numberRegex.find(link)?.groupValues?.getOrNull(1)?.toIntOrNull()
             ?: continue
         val title = element.attr("title").ifBlank { element.text() }.trim()
-        val thumb =
-          element.selectFirst("img")?.absUrl("src")?.takeIf { it.isNotBlank() }
-        byUrl.getOrPut(link) {
-          HentaiMamaEpisode(
-            number = number,
-            title = title,
-            url = link,
-            thumbUrl = thumb,
-          )
+        val thumb = adultCardThumbUrl(element)
+        val existingEpisode = byUrl[link]
+        if (existingEpisode == null) {
+          byUrl[link] =
+            HentaiMamaEpisode(
+              number = number,
+              title = title,
+              url = link,
+              thumbUrl = thumb,
+            )
+        } else if (existingEpisode.thumbUrl == null && thumb != null) {
+          byUrl[link] = existingEpisode.copy(thumbUrl = thumb)
         }
       }
       NetworkResult.Success(byUrl.values.sortedBy { it.number })
