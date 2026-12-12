@@ -801,10 +801,10 @@
     <string name="assistant_send">بفرست</string>
     <string name="assistant_back">برگرد</string>
     <string name="assistant_clear">گفتگوی تازه</string>
-    <string name="assistant_welcome">سلام! من دستیار مهرم. هم برنامه رو کامل می‌شناسم و راهنماییت می‌کنم، هم هر چی بگی از انیمه، هنتای، فیلم ۱۸+، انیمیشن و کمیک برات پیدا می‌کنم. فقط با حرف خودت بگو چی می‌خوای.</string>
+    <string name="assistant_welcome">سلام! من دستیار مهرم. هم برنامه رو کامل می‌شناسم و راهنماییت می‌کنم، هم هر چی بگی از انیمه و بخش بزرگسالان برات پیدا می‌کنم. فقط با حرف خودت بگو چی می‌خوای.</string>
     <string name="assistant_suggestion_1">یه انیمه اکشن کوتاه و هیجانی پیدا کن</string>
     <string name="assistant_suggestion_2">دانلودها کجان و چطور آفلاین ببینم؟</string>
-    <string name="assistant_suggestion_3">یه کمیک عاشقانه جدید می‌خوام</string>
+    <string name="assistant_suggestion_3">تو بخش بزرگسالان یه چیز عاشقانه جدید می‌خوام</string>
     <string name="assistant_thinking">دارم فکر می‌کنم…</string>
     <string name="assistant_searching">دارم تو منبع‌ها می‌گردم…</string>
     <string name="assistant_nearest">دقیقش پیدا نشد؛ نزدیک‌ترین‌ها اینان:</string>
