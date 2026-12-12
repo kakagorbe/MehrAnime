@@ -570,7 +570,7 @@ class ThreeHentaiComicClient(
     private val TAG_LINK_REGEX =
       Regex("<a class=\"name\" href=\"([^\"]+)\"[^>]*>\\s*([^<]+?)\\s*</a>")
     private val THUMB_REGEX =
-      Regex("data-src=\"(https://s\\d+\\.3hentai\\.net/[^\"]+/\\d+t\\.(?:jpg|png|webp))\"")
+      Regex("data-src=\"(https://s\\d+\\.3hentai\\.(?:net|xyz)/[^\"]+/\\d+t\\.(?:jpg|png|webp))\"")
     private val FULL_PAGE_REGEX =
       Regex("(\\d+)t\\.(jpg|png|webp)$")
   }
