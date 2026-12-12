@@ -928,8 +928,17 @@ fun MainShell(
                   AssistantDestination.SETTINGS ->
                     navigateToTab(MehrRoutes.SETTINGS)
                   AssistantDestination.COMIC_LIST ->
-                    navController.navigate(MehrRoutes.COMIC_LIST) {
-                      launchSingleTop = true
+                    // fix225: defense in depth — the comic list has
+                    // no gate of its own, so a locked session goes
+                    // to the gated adult search instead.
+                    if (adultPasswordStore.isUnlockedThisSession) {
+                      navController.navigate(MehrRoutes.COMIC_LIST) {
+                        launchSingleTop = true
+                      }
+                    } else {
+                      navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                        launchSingleTop = true
+                      }
                     }
                   AssistantDestination.NONE -> Unit
                 }
