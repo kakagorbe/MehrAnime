@@ -63,7 +63,7 @@ class ComicDownloadRepositoryImpl(
           // fall through to a fresh re-download at the tail.
           val dir = existing.localDirPath?.let(::File)
           if (dir != null && dir.exists() &&
-            ComicDownloadStore.readManifest(dir) != null
+            ComicDownloadStore.isChapterComplete(dir)
           ) {
             return downloadId
           }
@@ -178,7 +178,7 @@ class ComicDownloadRepositoryImpl(
     if (existing.status == DownloadStatus.COMPLETED.raw) {
       val dir = existing.localDirPath?.let(::File)
       if (dir != null && dir.exists() &&
-        ComicDownloadStore.readManifest(dir) != null
+        ComicDownloadStore.isChapterComplete(dir)
       ) {
         return
       }
