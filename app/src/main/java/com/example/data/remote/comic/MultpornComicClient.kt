@@ -228,7 +228,7 @@ class MultpornComicClient(
           "&sort_by=totalcount_1&sort_order=DESC" +
           if (zeroPage > 0) "&page=$zeroPage" else ""
       filters.query.isNotBlank() ->
-        "$BASE/search?search_api_views_fulltext=" +
+        "$BASE/search?search=" +
           comicEncode(filters.query.trim()) +
           if (zeroPage > 0) "&page=$zeroPage" else ""
       else ->
@@ -348,7 +348,7 @@ class MultpornComicClient(
   private fun parseCards(html: String): List<ComicSummary> {
     val items = ArrayList<ComicSummary>()
     val seen = HashSet<String>()
-    val chunks = html.split(TITLE_FIELD_MARKER)
+    val chunks = html.split(CARD_MARKER_REGEX)
     for (chunk in chunks.drop(1)) {
       val link = ITEM_LINK_REGEX.find(chunk) ?: continue
       val prefix = link.groupValues[1]
@@ -560,7 +560,11 @@ class MultpornComicClient(
   companion object {
     const val GALLERY_CHAPTER_ID = "gallery"
     private const val BASE = "https://multporn.net"
-    private const val TITLE_FIELD_MARKER = "views-field-title"
+    // fix218: text-search cards carry views-field-item-label,
+    // genre/taxonomy cards views-field-title — split on both
+    // (the search route returned zero cards on the old marker).
+    private val CARD_MARKER_REGEX =
+      Regex("views-field-(?:title|item-label)")
     private const val CACHE_TTL_MS = 5L * 60L * 1000L
     private const val GENRE_CACHE_TTL_MS = 30L * 60L * 1000L
     private const val CACHE_MAX_ENTRIES = 24
