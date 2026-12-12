@@ -495,6 +495,7 @@ class AnimationApiClient(
           // strengthening behind the shown cards.
           val shown = cheapTitles(cached.items)
           launchTitleFetches(shown, onTitlesUpdated)
+          launchPosterFetches(shown, onTitlesUpdated)
           val refreshed = cached.copy(items = shown)
           // fix212: re-storing an incomplete page would keep
           // pushing its 60 s expiry out on every hit.
@@ -678,6 +679,7 @@ class AnimationApiClient(
       val shown =
         cheapTitles(merged).take(MAX_MERGED_PAGE_ITEMS)
       launchTitleFetches(shown, onTitlesUpdated)
+      launchPosterFetches(shown, onTitlesUpdated)
       val resultPage =
         AnimationPage(
           items = shown,
@@ -749,6 +751,17 @@ class AnimationApiClient(
         ).firstOrNull { !AdultTitles.isBlockedCandidate(it) }
       val better = AdultTitles.better(item.title, candidate)
       if (better != item.title) item.copy(title = better) else item
+    }.map { item ->
+      // fix218: free fix — session-cached RedTube poster
+      // (see launchPosterFetches).
+      if (item.source == StreamingSource.REDTUBE &&
+        item.posterUrl.isNullOrBlank()
+      ) {
+        cachedPoster(item)?.let { item.copy(posterUrl = it) }
+          ?: item
+      } else {
+        item
+      }
     }
   }
 
@@ -824,6 +837,127 @@ class AnimationApiClient(
         flush()
       }
     }
+  }
+
+  // fix218: RedTube poster enrichment, animation twin of
+  // SexVideoApiClient.launchPosterFetches. API thumb is
+  // the broken `videos//original` template (nulled at
+  // parse); details og:image is a healthy signed
+  // pix-cdn77.rdtcdn URL (live 2026-12-12; Coil sends the
+  // redtube Referer). Session cache, shared semaphore,
+  // display order, batched patches, page never waits.
+  // Only posterless RedTube cards qualify.
+  private val posterCacheLock = Any()
+  private val posterCache = LinkedHashMap<String, String>()
+
+  private fun cachedPoster(item: AnimationItem): String? {
+    val key = titleCacheKey(item) ?: return null
+    return synchronized(posterCacheLock) {
+      posterCache[key]?.takeIf { it.isNotBlank() }
+    }
+  }
+
+  private fun launchPosterFetches(
+    cheap: List<AnimationItem>,
+    onTitlesUpdated: ((List<AnimationItem>) -> Unit)?,
+  ) {
+    if (sexVideo == null) return
+    val posterless =
+      cheap.filter {
+        it.source == StreamingSource.REDTUBE &&
+          it.posterUrl.isNullOrBlank()
+      }.distinctBy { titleCacheKey(it) }
+        .filter { item ->
+          val key = titleCacheKey(item)
+          key != null &&
+            synchronized(posterCacheLock) { key !in posterCache }
+        }
+    if (posterless.isEmpty()) return
+    titleScope.launch {
+      val pending = ArrayList<AnimationItem>()
+      val pendingLock = Any()
+      fun flush() {
+        val batch =
+          synchronized(pendingLock) {
+            val copy = pending.toList()
+            pending.clear()
+            copy
+          }
+        if (batch.isNotEmpty()) {
+          runCatching { onTitlesUpdated?.invoke(batch) }
+        }
+      }
+      val flusher =
+        launch {
+          while (isActive) {
+            delay(TITLE_FLUSH_MS)
+            flush()
+          }
+        }
+      try {
+        coroutineScope {
+          posterless.map { item ->
+            async {
+              val poster =
+                titleSemaphore.withPermit {
+                  fetchPagePoster(item)
+                }
+              if (poster != null) {
+                synchronized(pendingLock) {
+                  pending.add(item.copy(posterUrl = poster))
+                }
+              }
+            }
+          }.awaitAll()
+        }
+      } catch (_: CancellationException) {
+        // Background pass only; cached results stay usable.
+      } finally {
+        flusher.cancel()
+        flush()
+      }
+    }
+  }
+
+  /** Details-page og:image, validated like a parse-time thumb. */
+  private suspend fun fetchPagePoster(item: AnimationItem): String? {
+    val client = sexVideo ?: return null
+    val cacheKey = titleCacheKey(item)
+    if (cacheKey != null) {
+      synchronized(posterCacheLock) {
+        posterCache[cacheKey]?.let {
+          return it.takeIf { poster -> poster.isNotBlank() }
+        }
+      }
+    }
+    // Transient failure must not negative-cache for the
+    // session; only a fetched page with no valid og:image.
+    var fetched = false
+    val poster =
+      try {
+        withTimeoutOrNull(TITLE_FETCH_TIMEOUT_MS) {
+          val html =
+            fetchText(item.pageUrl, "https://www.redtube.com/")
+          fetched = true
+          val doc = Jsoup.parse(html, item.pageUrl)
+          client.validThumbUrl(
+            doc.selectFirst("meta[property=og:image]")?.attr("content"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
+    if (cacheKey != null && (poster != null || fetched)) {
+      synchronized(posterCacheLock) {
+        posterCache[cacheKey] = poster.orEmpty()
+        while (posterCache.size > MAX_CACHED_TITLES) {
+          posterCache.remove(posterCache.keys.first())
+        }
+      }
+    }
+    return poster
   }
 
   /**
