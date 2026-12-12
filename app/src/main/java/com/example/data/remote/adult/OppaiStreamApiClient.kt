@@ -69,6 +69,7 @@ data class OppaiEpisode(
   val title: String,
   val url: String,
   val episodeNumber: Int,
+  val thumbUrl: String? = null,
 )
 
 /** One direct WebM (+ its verified English subtitle file, when it exists). */
@@ -192,7 +193,12 @@ class OppaiStreamApiClient(
             ?: titleFromWatchUrl(link)
             ?: continue
         byUrl.getOrPut(link) {
-          OppaiEpisode(title = title, url = link, episodeNumber = number)
+          OppaiEpisode(
+              title = title,
+              url = link,
+              episodeNumber = number,
+              thumbUrl = adultCardThumbUrl(element),
+            )
         }
       }
       return byUrl.values.toList()
