@@ -36,7 +36,8 @@ class AssistantViewModel(
 
   private val engine = AssistantSearchEngine(animeRepository, comicRepository)
 
-  private val _uiState = MutableStateFlow(AssistantUiState())
+  private val _uiState =
+    MutableStateFlow(AssistantUiState(adultUnlocked = adultUnlocked))
   val uiState: StateFlow<AssistantUiState> = _uiState.asStateFlow()
 
   private var nextId = 1L
@@ -55,6 +56,7 @@ class AssistantViewModel(
   fun send() {
     val text = _uiState.value.input.trim()
     if (text.isEmpty() || _uiState.value.isThinking) return
+    refreshAdultGate()
     _uiState.update {
       it.copy(
         input = "",
@@ -100,10 +102,24 @@ class AssistantViewModel(
         plan.action == AssistantAction.REFINE) &&
         plan.section != AssistantSection.NONE
     if (!wantsSearch) {
-      appendAssistant(
-        text = plan.reply,
-        navigateTo = plan.navigateTo,
-      )
+      // fix225: the model output is never trusted with the adult
+      // gate. A guide plan pointing at the comic list (an adult
+      // section with no gate of its own) while locked becomes the
+      // same locked message a locked search gets.
+      if (plan.navigateTo == AssistantDestination.COMIC_LIST &&
+        !adultUnlocked
+      ) {
+        appendAssistant(
+          text = plan.reply,
+          navigateTo = AssistantDestination.ADULT_SEARCH,
+          adultLocked = true,
+        )
+      } else {
+        appendAssistant(
+          text = plan.reply,
+          navigateTo = plan.navigateTo,
+        )
+      }
       _uiState.update { it.copy(isThinking = false) }
       return
     }
@@ -119,10 +135,15 @@ class AssistantViewModel(
     lastPlan = plan
     _uiState.update { it.copy(isSearching = true) }
     val outcome = engine.execute(plan)
+    // fix225: the subscription can expire during a long search;
+    // adult cards are only delivered while the gate is still open.
+    val gateStillOpen = !plan.section.isAdult || adultUnlocked
+    refreshAdultGate()
     _uiState.update { it.copy(isThinking = false, isSearching = false) }
     appendAssistant(
       text = plan.reply,
-      cards = outcome.cards,
+      cards = if (gateStillOpen) outcome.cards else emptyList(),
+      adultLocked = !gateStillOpen,
       nearestOnly = outcome.nearestOnly,
       navigateTo = plan.navigateTo,
       searchFailed = outcome.failed,
@@ -162,7 +183,35 @@ class AssistantViewModel(
     turnJob?.cancel()
     tasteNote = ""
     lastPlan = null
-    _uiState.value = AssistantUiState()
+    _uiState.value = AssistantUiState(adultUnlocked = adultUnlocked)
+  }
+
+  /**
+   * fix225: syncs the rendered gate state with the live session
+   * and strips adult cards from history when the gate has closed
+   * (subscription expiry / lock), so old posters never linger.
+   */
+  private fun refreshAdultGate() {
+    val unlocked = adultUnlocked
+    _uiState.update { state ->
+      if (unlocked) {
+        state.copy(adultUnlocked = true)
+      } else {
+        state.copy(
+          adultUnlocked = false,
+          messages = state.messages.map { message ->
+            if (message.cards.any { it.section.isAdult }) {
+              message.copy(
+                cards = message.cards.filter { !it.section.isAdult },
+                adultLocked = true,
+              )
+            } else {
+              message
+            }
+          },
+        )
+      }
+    }
   }
 
   class Factory(
