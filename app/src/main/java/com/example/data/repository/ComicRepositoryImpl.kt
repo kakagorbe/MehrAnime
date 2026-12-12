@@ -306,14 +306,21 @@ class ComicRepositoryImpl(
     val candidates =
       interleave(
         successPages.map { (client, archive, pageData) ->
-          pageData.items.map { item ->
-            ComicCandidate(
-              item = item,
-              client = client,
-              provenByConstruction =
-                archive || client.kind == ComicSourceKind.MANHWA18,
-            )
-          }
+          // fix218: a card with no cover or no title is a black
+          // card — drop it here, once, for every source, before
+          // dedupe (so a covered same-title copy from another
+          // source survives). hasMore below still comes from the
+          // raw pages, so paging never stalls on a dropped card.
+          pageData.items
+            .filter { !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() }
+            .map { item ->
+              ComicCandidate(
+                item = item,
+                client = client,
+                provenByConstruction =
+                  archive || client.kind == ComicSourceKind.MANHWA18,
+              )
+            }
         }
       ).distinctBy { it.item.id }
     // fix215: verify the multi-genre AND before title dedupe, so
