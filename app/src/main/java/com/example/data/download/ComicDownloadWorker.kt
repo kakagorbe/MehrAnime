@@ -40,6 +40,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -99,7 +101,7 @@ class ComicDownloadWorker(
       // Cold process (no MainShell): adult routing state must be
       // loaded before any byte is fetched, exactly like the adult
       // branch of EpisodeDownloadWorker.
-      AdultProxyBackup.init(applicationContext)
+      runCatching { AdultProxyBackup.init(applicationContext) }
       runCatching {
         val saved =
           SettingsDataStoreRepository(applicationContext).settingsFlow.first()
@@ -112,7 +114,15 @@ class ComicDownloadWorker(
         entity.chapterId,
       )
 
-      try {
+        // fix225: heartbeat so a slow resolve or page fetch is
+        // never mistaken for a dead worker by stale-row checks.
+        val heartbeat = launch {
+          while (isActive) {
+            delay(20_000L)
+            runCatching { downloadDao.touchIfDownloading(entity.id) }
+          }
+        }
+        try {
         trySetForeground(entity)
         val manifest = resolveManifest(entity, chapterDir)
         ComicDownloadStore.writeManifest(chapterDir, manifest)
@@ -174,16 +184,21 @@ class ComicDownloadWorker(
         // Paused/deleted/system-stopped: leave the row as the
         // repository set it; only a row still DOWNLOADING (the
         // system stopped us) flips to PAUSED and hands the turn on.
-        val latest = downloadDao.getById(entity.id)
-        if (latest != null && latest.status == DownloadStatus.DOWNLOADING.raw) {
-          downloadDao.updateStatus(
-            id = entity.id,
-            status = DownloadStatus.PAUSED.raw,
-            localDirPath = chapterDir.absolutePath,
-            errorMessage = null,
-          )
-          runCatching {
-            withContext(NonCancellable) {
+        // fix225: the whole handler runs NonCancellable — Room
+        // suspend calls in a cancelled scope throw immediately,
+        // which used to leave the row DOWNLOADING forever.
+        withContext(NonCancellable) {
+          val latest = downloadDao.getById(entity.id)
+          if (latest != null &&
+            latest.status == DownloadStatus.DOWNLOADING.raw
+          ) {
+            downloadDao.updateStatus(
+              id = entity.id,
+              status = DownloadStatus.PAUSED.raw,
+              localDirPath = chapterDir.absolutePath,
+              errorMessage = null,
+            )
+            runCatching {
               ComicDownloadQueuePump.pump(
                 downloadDao,
                 WorkManager.getInstance(applicationContext),
@@ -231,6 +246,8 @@ class ComicDownloadWorker(
           )
         }
         Result.failure()
+      } finally {
+        heartbeat.cancel()
       }
     }
 
