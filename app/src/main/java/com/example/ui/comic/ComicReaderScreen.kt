@@ -607,6 +607,71 @@ private fun ReaderPageImage(
 }
 
 @Composable
+private fun ReaderEndCard(
+  hasNextChapter: Boolean,
+  onNextChapter: () -> Unit,
+  onBackClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(20.dp),
+      color = MaterialTheme.colorScheme.surfaceContainer,
+      border =
+        BorderStroke(
+          width = 1.dp,
+          color = LocalMehrColors.current.goldAccent.copy(alpha = 0.45f),
+        ),
+      modifier = Modifier.fillMaxWidth().widthIn(max = 420.dp),
+    ) {
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.CheckCircle,
+          contentDescription = null,
+          tint = LocalMehrColors.current.goldAccent,
+          modifier = Modifier.size(40.dp),
+        )
+        Text(
+          text = stringResource(R.string.comic_chapter_finished),
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        if (hasNextChapter) {
+          Button(
+            onClick = onNextChapter,
+            shape = RoundedCornerShape(100.dp),
+            modifier = Modifier.fillMaxWidth().testTag("reader_next_chapter"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.AutoStories,
+              contentDescription = null,
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(text = stringResource(R.string.comic_next_chapter))
+          }
+        }
+        Button(
+          onClick = onBackClick,
+          shape = RoundedCornerShape(100.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(text = stringResource(R.string.comic_back_to_details))
+        }
+      }
+    }
+  }
+}
+
+
+@Composable
 private fun ReaderTopBar(
   title: String,
   chapterTitle: String,
