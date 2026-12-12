@@ -1222,19 +1222,53 @@ class SexVideoResolver(
       if (animes.isNotEmpty()) onTitlesUpdated?.invoke(animes)
     }
 
-  /** Registry-strong titles over a cached page's stale copies. */
+  /**
+   * Registry-strong titles over a cached page's stale copies.
+   * fix218: registry posters too — a RedTube card whose
+   * og:image enrichment landed after this page was cached
+   * keeps a null cover in the cached copy; the registry
+   * (titleUpdateSink registered the patched item) has it.
+   */
   private fun refreshedTitles(animes: List<Anime>): List<Anime> {
-    if (animes.none { AdultTitles.isWeak(it.displayTitle) }) {
+    if (animes.none {
+        AdultTitles.isWeak(it.displayTitle) ||
+          it.coverImageUrl.isNullOrBlank()
+      }
+    ) {
       return animes
     }
     val cards = registryCardsFor(animes.map { it.id })
     return animes.map { old ->
-      val title =
-        cards[old.id]?.displayTitle?.takeIf { it.isNotBlank() }
-      if (title == null || title == old.displayTitle) {
+      val card = cards[old.id]
+      val title = card?.displayTitle?.takeIf { it.isNotBlank() }
+      val cover =
+        if (old.coverImageUrl.isNullOrBlank()) {
+          card?.coverImageUrl?.takeIf { it.isNotBlank() }
+        } else {
+          null
+        }
+      if ((title == null || title == old.displayTitle) &&
+        cover == null
+      ) {
         old
       } else {
-        old.copy(displayTitle = title, romajiTitle = title)
+        old.copy(
+          displayTitle = title ?: old.displayTitle,
+          romajiTitle = title ?: old.romajiTitle,
+          coverImageUrl = cover ?: old.coverImageUrl,
+          episodes =
+            if (cover == null) {
+              old.episodes
+            } else {
+              old.episodes.map { episode ->
+                if (episode.thumbnailUrl.isNullOrBlank()) {
+                  episode.copy(thumbnailUrl = cover)
+                } else {
+                  episode
+                }
+              }
+            },
+        )
       }
     }
   }
@@ -1279,9 +1313,15 @@ class SexVideoResolver(
     animes: List<Anime>,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
   ) {
+    // fix218: posterless cards join too — the client's
+    // RedTube og:image pass runs off the same call (other
+    // sources' null thumbs cost no request there).
     val weakItems =
       animes
-        .filter { AdultTitles.isWeak(it.displayTitle) }
+        .filter {
+          AdultTitles.isWeak(it.displayTitle) ||
+            it.coverImageUrl.isNullOrBlank()
+        }
         .distinctBy { it.id }
         .mapNotNull { lookup(it.id) }
     if (weakItems.isNotEmpty()) {
