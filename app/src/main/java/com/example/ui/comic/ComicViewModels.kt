@@ -9,11 +9,14 @@ import com.example.data.remote.common.NetworkResult
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicChapterProgress
 import com.example.domain.model.ComicContinueReading
+import com.example.domain.model.ComicChapter
 import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
+import com.example.domain.repository.ComicDownloadRepository
 import com.example.domain.repository.ComicRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -377,11 +380,17 @@ data class ComicDetailsUiState(
   val isNotFound: Boolean = false,
   val progressByChapter: Map<String, ComicChapterProgress> = emptyMap(),
   val continueReading: ComicContinueReading? = null,
+  // fix220: download state per chapter id (queued/downloading/
+  // paused/completed/failed), for the chapter download buttons.
+  val downloadsByChapter: Map<String, ComicDownloadItem> = emptyMap(),
 )
 
 class ComicDetailsViewModel(
   private val comicId: String,
   private val comicRepository: ComicRepository,
+  // fix220: chapter downloads. Nullable so other call sites keep
+  // compiling; without it the download buttons stay hidden.
+  private val comicDownloadRepository: ComicDownloadRepository? = null,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(ComicDetailsUiState())
@@ -400,6 +409,45 @@ class ComicDetailsViewModel(
       val continueReading = comicRepository.getContinueReading(comicId)
       _uiState.update { it.copy(continueReading = continueReading) }
     }
+    val downloads = comicDownloadRepository
+    if (downloads != null) {
+      viewModelScope.launch {
+        downloads.observeForComic(comicId).collect { rows ->
+          _uiState.update {
+            it.copy(downloadsByChapter = rows.associateBy { row -> row.chapterId })
+          }
+        }
+      }
+    }
+  }
+
+  /** fix220: queue one chapter for offline reading. */
+  fun downloadChapter(chapter: ComicChapter) {
+    val details = _uiState.value.details ?: return
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.enqueueChapter(details, chapter) }
+  }
+
+  /** fix220: queue every chapter not already downloaded/queued. */
+  fun downloadAllChapters() {
+    val details = _uiState.value.details ?: return
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.enqueueAllChapters(details) }
+  }
+
+  fun pauseChapterDownload(item: ComicDownloadItem) {
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.pauseDownload(item.id) }
+  }
+
+  fun resumeChapterDownload(item: ComicDownloadItem) {
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.resumeDownload(item.id) }
+  }
+
+  fun deleteChapterDownload(item: ComicDownloadItem) {
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.deleteDownload(item.id) }
   }
 
   fun retry() {
@@ -436,11 +484,16 @@ class ComicDetailsViewModel(
   class Factory(
     private val comicId: String,
     private val comicRepository: ComicRepository,
+    private val comicDownloadRepository: ComicDownloadRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(ComicDetailsViewModel::class.java)) {
-        return ComicDetailsViewModel(comicId, comicRepository) as T
+        return ComicDetailsViewModel(
+          comicId,
+          comicRepository,
+          comicDownloadRepository,
+        ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
@@ -460,13 +513,23 @@ data class ComicReaderUiState(
   val isUnreachable: Boolean = false,
   // 1.0.77: see ComicDetailsUiState.isNotFound.
   val isNotFound: Boolean = false,
-)
+  // fix220: download state per chapter id; the top bar shows the
+  // current chapter's state (download / progress / downloaded).
+  val downloadsByChapter: Map<String, ComicDownloadItem> = emptyMap(),
+) {
+  /** fix220: true when the open chapter renders from disk. */
+  val isOfflineChapter: Boolean
+    get() = content?.pages?.firstOrNull()?.imageUrl?.startsWith("file:") == true
+}
 
 class ComicReaderViewModel(
   private val comicId: String,
   private val initialChapterId: String,
   private val initialPage: Int,
   private val comicRepository: ComicRepository,
+  // fix220: chapter downloads from the reader top bar. Nullable
+  // so other call sites keep compiling.
+  private val comicDownloadRepository: ComicDownloadRepository? = null,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow(ComicReaderUiState(initialPage = initialPage))
@@ -478,6 +541,41 @@ class ComicReaderViewModel(
   init {
     loadDetails()
     openChapter(initialChapterId, initialPage)
+    val downloads = comicDownloadRepository
+    if (downloads != null) {
+      viewModelScope.launch {
+        downloads.observeForComic(comicId).collect { rows ->
+          _uiState.update {
+            it.copy(downloadsByChapter = rows.associateBy { row -> row.chapterId })
+          }
+        }
+      }
+    }
+  }
+
+  /** fix220: queue the open chapter for offline reading. */
+  fun downloadCurrentChapter() {
+    val details = _uiState.value.details ?: return
+    val chapter = _uiState.value.content?.chapter ?: return
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.enqueueChapter(details, chapter) }
+  }
+
+  fun pauseCurrentChapterDownload() {
+    val item = currentDownload() ?: return
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.pauseDownload(item.id) }
+  }
+
+  fun resumeCurrentChapterDownload() {
+    val item = currentDownload() ?: return
+    val downloads = comicDownloadRepository ?: return
+    viewModelScope.launch { downloads.resumeDownload(item.id) }
+  }
+
+  private fun currentDownload(): ComicDownloadItem? {
+    val chapterId = _uiState.value.content?.chapter?.id ?: return null
+    return _uiState.value.downloadsByChapter[chapterId]
   }
 
   fun retry() {
@@ -568,6 +666,7 @@ class ComicReaderViewModel(
     private val initialChapterId: String,
     private val initialPage: Int,
     private val comicRepository: ComicRepository,
+    private val comicDownloadRepository: ComicDownloadRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -577,6 +676,7 @@ class ComicReaderViewModel(
           initialChapterId,
           initialPage,
           comicRepository,
+          comicDownloadRepository,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
