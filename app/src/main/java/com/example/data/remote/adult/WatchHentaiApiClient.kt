@@ -5,6 +5,7 @@ import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.fetchTextCancellable
 import java.io.IOException
+import java.net.URI
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.UnknownHostException
@@ -14,6 +15,7 @@ import okhttp3.Request
 import org.json.JSONException
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 
 /**
  * WatchHentai fallback client (1.0.17, adults section).
@@ -50,6 +52,7 @@ data class WatchHentaiVideo(
   val title: String,
   val url: String,
   val episodeNumber: Int,
+  val thumbUrl: String? = null,
 )
 
 class WatchHentaiApiClient(
@@ -66,17 +69,18 @@ class WatchHentaiApiClient(
         if (link.isBlank() || !link.contains("/series/")) continue
         val title = element.attr("title").ifBlank { element.text() }.trim()
         if (title.isBlank()) continue
-        val poster =
-          element.selectFirst("img")?.absUrl("src")?.takeIf { it.isNotBlank() }
-            ?: element.parent()?.selectFirst("img")?.absUrl("src")
-              ?.takeIf { it.isNotBlank() }
-        byUrl.getOrPut(link) {
-          WatchHentaiSeries(
-            slug = link.substringAfter("/series/").trim('/'),
-            title = title,
-            url = link,
-            posterUrl = poster,
-          )
+        val poster = adultCardThumbUrl(element)
+        val existingSeries = byUrl[link]
+        if (existingSeries == null) {
+          byUrl[link] =
+            WatchHentaiSeries(
+              slug = link.substringAfter("/series/").trim('/'),
+              title = title,
+              url = link,
+              posterUrl = poster,
+            )
+        } else if (existingSeries.posterUrl == null && poster != null) {
+          byUrl[link] = existingSeries.copy(posterUrl = poster)
         }
       }
       NetworkResult.Success(byUrl.values.toList())
@@ -110,13 +114,19 @@ class WatchHentaiApiClient(
             ?: continue
         val title = element.attr("title").ifBlank { element.text() }.trim()
         if (title.isBlank()) continue
-        byUrl.getOrPut(link) {
-          WatchHentaiVideo(
-            slug = slug,
-            title = title,
-            url = link,
-            episodeNumber = number,
-          )
+        val thumb = adultCardThumbUrl(element)
+        val existingVideo = byUrl[link]
+        if (existingVideo == null) {
+          byUrl[link] =
+            WatchHentaiVideo(
+              slug = slug,
+              title = title,
+              url = link,
+              episodeNumber = number,
+              thumbUrl = thumb,
+            )
+        } else if (existingVideo.thumbUrl == null && thumb != null) {
+          byUrl[link] = existingVideo.copy(thumbUrl = thumb)
         }
       }
       NetworkResult.Success(byUrl.values.toList())
@@ -142,15 +152,18 @@ class WatchHentaiApiClient(
           numberRegex.find(link)?.groupValues?.getOrNull(1)?.toIntOrNull()
             ?: continue
         val title = element.attr("title").ifBlank { element.text() }.trim()
-        val thumb =
-          element.selectFirst("img")?.absUrl("src")?.takeIf { it.isNotBlank() }
-        byUrl.getOrPut(link) {
-          WatchHentaiEpisode(
-            number = number,
-            title = title,
-            url = link,
-            thumbUrl = thumb,
-          )
+        val thumb = adultCardThumbUrl(element)
+        val existingEpisode = byUrl[link]
+        if (existingEpisode == null) {
+          byUrl[link] =
+            WatchHentaiEpisode(
+              number = number,
+              title = title,
+              url = link,
+              thumbUrl = thumb,
+            )
+        } else if (existingEpisode.thumbUrl == null && thumb != null) {
+          byUrl[link] = existingEpisode.copy(thumbUrl = thumb)
         }
       }
       NetworkResult.Success(byUrl.values.sortedBy { it.number })
@@ -230,4 +243,117 @@ class WatchHentaiApiClient(
       is IOException -> NetworkFailure.NoInternet(e)
       else -> NetworkFailure.Unknown(e)
     }
+}
+
+/**
+ * fix218: card thumbnail for one hentai fallback link, shared by
+ * the fallback clients in this package. Live-probed 2026-12-12:
+ * WatchHentai cards keep the real poster in `data-src` (the `src`
+ * is a data: SVG placeholder) on an img that is a SIBLING of the
+ * poster link / inside the title link's article; HentaiMama's
+ * title link reaches its poster only through the series-card
+ * article; Oppai cards carry a placeholder `img.aspect` BEFORE
+ * the real `img.cover` (plus icon imgs); HStream/HentaiPlay keep
+ * a plain img inside the link (HStream's src is site-relative).
+ * So: imgs inside the link first (cover class first, aspect /
+ * icon / avatar / logo classes skipped), then walk up to 5
+ * ancestors while the ancestor holds at most one img — a wider
+ * container (the results grid) holds many and would hand back
+ * another card's poster. Per img, lazy attrs win over src:
+ * data-src / data-lazy-src / data-original / data-thumb, then
+ * the widest data-srcset / srcset entry, then src; data: URIs
+ * and placeholder-looking URLs never count. Relative and
+ * protocol-relative URLs resolve against the page base
+ * (absUrl / URI.resolve). Null when the card truly has no
+ * usable img — never a guessed URL.
+ */
+internal fun adultCardThumbUrl(link: Element): String? {
+  adultThumbFromImgs(link.select("img"))?.let { return it }
+  var ancestor = link.parent()
+  var depth = 0
+  while (ancestor != null && depth < 5) {
+    val imgs = ancestor.select("img")
+    if (imgs.size > 1) {
+      // A multi-img card (e.g. Hentaigasm's .item-post, not
+      // live-probed — its domain does not resolve from the VM):
+      // the thumb anchor points at the same page as this link,
+      // so its img is this card's, never a neighbour's.
+      val ownHref = link.absUrl("href")
+      for (anchor in ancestor.select("a[href]")) {
+        if (anchor.absUrl("href") == ownHref) {
+          adultThumbFromImgs(anchor.select("img"))?.let { return it }
+        }
+      }
+      break
+    }
+    if (imgs.size == 1) adultThumbFromImgs(imgs)?.let { return it }
+    ancestor = ancestor.parent()
+    depth++
+  }
+  return null
+}
+
+private fun adultThumbFromImgs(imgs: List<Element>): String? {
+  val ordered = imgs.sortedByDescending { it.hasClass("cover") }
+  for (img in ordered) {
+    // Exact class tokens only: HStream thumbs carry the Tailwind
+    // "aspect-video" class, which must not read as Oppai's
+    // placeholder "aspect" img.
+    val cls = img.classNames()
+    if ("aspect" in cls || "icon" in cls || "avatar" in cls || "logo" in cls) {
+      continue
+    }
+    for (attr in listOf("data-src", "data-lazy-src", "data-original", "data-thumb")) {
+      adultUsableThumb(img.absUrl(attr))?.let { return it }
+    }
+    for (attr in listOf("data-srcset", "srcset")) {
+      val raw = img.attr(attr)
+      if (raw.isNotBlank()) {
+        adultSrcsetBest(raw, img.baseUri())?.let { return it }
+      }
+    }
+    adultUsableThumb(img.absUrl("src"))?.let { return it }
+  }
+  return null
+}
+
+private fun adultUsableThumb(url: String): String? {
+  val clean = url.trim().replace(" ", "%20")
+  if (clean.isBlank() || clean.startsWith("data:", ignoreCase = true)) return null
+  val lower = clean.lowercase().substringBefore('?')
+  if (
+    lower.endsWith(".svg") || "placeholder" in lower || "spacer" in lower ||
+      "blank." in lower || "no-image" in lower || "noimage" in lower ||
+      "/aspect." in lower
+  ) {
+    return null
+  }
+  return clean
+}
+
+private fun adultSrcsetBest(srcset: String, baseUri: String): String? {
+  var bestUrl: String? = null
+  var bestWidth = -1.0
+  for (entry in srcset.split(',')) {
+    val parts = entry.trim().split(Regex("\s+")).filter { it.isNotBlank() }
+    if (parts.isEmpty()) continue
+    val width =
+      parts.getOrNull(1)?.trim()?.removeSuffix("w")?.removeSuffix("x")
+        ?.toDoubleOrNull() ?: 0.0
+    if (width >= bestWidth) {
+      bestWidth = width
+      bestUrl = parts[0]
+    }
+  }
+  val raw = bestUrl ?: return null
+  val resolved =
+    try {
+      URI(baseUri).resolve(raw).toString()
+    } catch (_: Exception) {
+      when {
+        raw.startsWith("//") -> "https:$raw"
+        else -> raw
+      }
+    }
+  return adultUsableThumb(resolved)
 }
