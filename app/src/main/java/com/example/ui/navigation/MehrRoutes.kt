@@ -76,6 +76,10 @@ object MehrRoutes {
 
   const val ADULT_SEARCH = "search/adult"
 
+  // fix220: the in-app assistant chat page (floating button on
+  // every page). Not a bottom tab.
+  const val ASSISTANT = "assistant"
+
   const val SECTION_BASE = "section"
   const val SECTION_ARG_KIND = "kind"
   const val SECTION_ARG_GENRE = "genre"
