@@ -9,6 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.db.dao.BrokenLinkReportDao
 import com.example.data.local.db.dao.ComicChapterProgressDao
 import com.example.data.local.db.dao.ComicContinueReadingDao
+import com.example.data.local.db.dao.ComicDownloadDao
 import com.example.data.local.db.dao.ContinueWatchingDao
 import com.example.data.local.db.dao.DownloadDao
 import com.example.data.local.db.dao.EpisodeProgressDao
@@ -17,6 +18,7 @@ import com.example.data.local.db.dao.WatchlistDao
 import com.example.data.local.db.entity.BrokenLinkReportEntity
 import com.example.data.local.db.entity.ComicChapterProgressEntity
 import com.example.data.local.db.entity.ComicContinueReadingEntity
+import com.example.data.local.db.entity.ComicDownloadEntity
 import com.example.data.local.db.entity.ContinueWatchingItemEntity
 import com.example.data.local.db.entity.DownloadItemEntity
 import com.example.data.local.db.entity.EpisodeProgressEntity
@@ -37,8 +39,10 @@ import com.example.data.local.db.entity.WatchlistItemEntity
       // 1.0.71: comics reading progress (two new tables).
       ComicContinueReadingEntity::class,
       ComicChapterProgressEntity::class,
+      // fix220: comic chapter downloads (one new table).
+      ComicDownloadEntity::class,
     ],
-  version = 8,
+  version = 9,
   exportSchema = false,
 )
 abstract class MehrAnimeDatabase : RoomDatabase() {
@@ -61,6 +65,9 @@ abstract class MehrAnimeDatabase : RoomDatabase() {
   abstract fun comicContinueReadingDao(): ComicContinueReadingDao
 
   abstract fun comicChapterProgressDao(): ComicChapterProgressDao
+
+  // fix220: comic chapter downloads DAO (own queue, own table).
+  abstract fun comicDownloadDao(): ComicDownloadDao
 
   companion object {
     private const val DATABASE_NAME = "mehr_anime.db"
@@ -279,6 +286,61 @@ abstract class MehrAnimeDatabase : RoomDatabase() {
         }
       }
 
+    /**
+     * fix220: adds the `comic_downloads` table only. Same safe
+     * shape as MIGRATION_7_8: no existing table is touched and no
+     * row is deleted — users upgrading from v8 keep their whole
+     * library, video downloads and comic progress, and the comic
+     * downloads table starts empty. The CREATE TABLE text and
+     * index names mirror ComicDownloadEntity exactly
+     * (exportSchema=false, so Room verifies the identity hash
+     * against them on upgrade).
+     */
+    val MIGRATION_8_9 =
+      object : Migration(8, 9) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `comic_downloads` (
+              `id` TEXT NOT NULL,
+              `comicId` TEXT NOT NULL,
+              `chapterId` TEXT NOT NULL,
+              `comicTitle` TEXT NOT NULL,
+              `chapterTitle` TEXT NOT NULL,
+              `chapterNumber` REAL NOT NULL,
+              `coverUrl` TEXT,
+              `comicType` TEXT NOT NULL,
+              `comicCountry` TEXT NOT NULL,
+              `comicStatus` TEXT NOT NULL,
+              `localDirPath` TEXT,
+              `downloadedPages` INTEGER NOT NULL,
+              `totalPages` INTEGER NOT NULL,
+              `downloadedBytes` INTEGER NOT NULL,
+              `progressPercent` INTEGER NOT NULL,
+              `status` TEXT NOT NULL,
+              `errorMessage` TEXT,
+              `createdAtEpochMs` INTEGER NOT NULL,
+              `updatedAtEpochMs` INTEGER NOT NULL,
+              PRIMARY KEY(`id`)
+            )
+            """.trimIndent()
+          )
+          db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_comic_downloads_comicId` " +
+              "ON `comic_downloads` (`comicId`)"
+          )
+          db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_comic_downloads_status` " +
+              "ON `comic_downloads` (`status`)"
+          )
+          db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS " +
+              "`index_comic_downloads_comicId_chapterId` " +
+              "ON `comic_downloads` (`comicId`, `chapterId`)"
+          )
+        }
+      }
+
     @Volatile private var instance: MehrAnimeDatabase? = null
 
     fun getInstance(context: Context): MehrAnimeDatabase {
@@ -290,7 +352,7 @@ abstract class MehrAnimeDatabase : RoomDatabase() {
                 MehrAnimeDatabase::class.java,
                 DATABASE_NAME,
               )
-              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+              .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
               .build()
               .also { instance = it }
         }
