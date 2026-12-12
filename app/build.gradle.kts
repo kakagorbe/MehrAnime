@@ -90,7 +90,7 @@ android {
     applicationId = "com.mehranime.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 112
+    versionCode = 113
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -197,6 +197,8 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.coil.compose)
+  // fix220: on-device comic colorization (model downloads once at runtime)
+  implementation(libs.onnxruntime.android)
   implementation(libs.converter.moshi)
   implementation(libs.jsoup)
   implementation(libs.lottie.compose)
