@@ -58,6 +58,7 @@ data class HentaiPlayEpisode(
   val title: String,
   val url: String,
   val episodeNumber: Int,
+  val thumbUrl: String? = null,
 )
 
 /** One direct MP4 (subtitles are burned in — no subtitle file). */
@@ -101,7 +102,12 @@ class HentaiPlayApiClient(
             ?: titleFromSlug(link)
             ?: continue
         byUrl.getOrPut(link) {
-          HentaiPlayEpisode(title = title, url = link, episodeNumber = number)
+          HentaiPlayEpisode(
+              title = title,
+              url = link,
+              episodeNumber = number,
+              thumbUrl = adultCardThumbUrl(element),
+            )
         }
       }
       NetworkResult.Success(byUrl.values.toList())
