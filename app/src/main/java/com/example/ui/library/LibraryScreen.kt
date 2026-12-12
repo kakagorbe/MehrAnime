@@ -68,6 +68,8 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
 import com.example.domain.model.ComicContinueReading
+import com.example.domain.model.ComicDownloadItem
+import com.example.domain.model.DownloadStatus
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
@@ -77,6 +79,7 @@ import com.example.ui.components.ScrollToTopOnCriteriaChange
 import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.AdultsPasswordDialog
 import com.example.ui.home.components.AnimePosterGridCard
+import com.example.ui.comic.comicDownloadStatusText
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.PosterGridShimmerSkeleton
 import com.example.ui.home.components.ProgressRingBadge
@@ -113,6 +116,7 @@ fun LibraryScreen(
   val sexVideoHistory by viewModel.sexVideoHistory.collectAsStateWithLifecycle()
   val animationHistory by viewModel.animationHistory.collectAsStateWithLifecycle()
   val comicHistory by viewModel.comicHistory.collectAsStateWithLifecycle()
+  val comicDownloads by viewModel.comicDownloads.collectAsStateWithLifecycle()
   val adultsHistoryKind by viewModel.adultsHistoryKind.collectAsStateWithLifecycle()
   val adultsView by viewModel.adultsView.collectAsStateWithLifecycle()
   val showAdultsPasswordDialog by viewModel.showAdultsPasswordDialog.collectAsStateWithLifecycle()
@@ -420,6 +424,7 @@ fun LibraryScreen(
             ComicHistoryList(
               listState = comicHistoryListState,
               items = comicHistory,
+              downloads = comicDownloads,
               onOpenComicReader = onOpenComicReader,
               onRemove = viewModel::removeComicFromHistory,
               modifier = Modifier.weight(1f),
@@ -1174,8 +1179,10 @@ private fun ComicHistoryList(
   onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit,
   onRemove: (String) -> Unit,
   modifier: Modifier = Modifier,
+  // fix220: downloaded chapters, above continue-reading.
+  downloads: List<ComicDownloadItem> = emptyList(),
 ) {
-  if (items.isEmpty()) {
+  if (items.isEmpty() && downloads.isEmpty()) {
     Box(
       modifier = modifier.fillMaxWidth(),
       contentAlignment = Alignment.Center,
@@ -1198,6 +1205,42 @@ private fun ComicHistoryList(
     contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
+    // fix220: downloaded chapters first — they open offline, at
+    // the saved page when continue-reading points at the chapter.
+    if (downloads.isNotEmpty()) {
+      item(key = "library_comic_downloads_header") {
+        HomeSectionHeader(
+          title = stringResource(R.string.comic_downloads_section),
+          showSeeAll = false,
+        )
+      }
+      items(
+        items = downloads,
+        key = { item -> "comic_dl_hist_" + item.id },
+      ) { item ->
+        val savedPage = items
+          .firstOrNull {
+            it.comicId == item.comicId && it.chapterId == item.chapterId
+          }
+          ?.pageIndex ?: 0
+        ComicDownloadHistoryCard(
+          item = item,
+          onClick = {
+            if (item.status == DownloadStatus.COMPLETED) {
+              onOpenComicReader(item.comicId, item.chapterId, savedPage)
+            }
+          },
+        )
+      }
+      if (items.isNotEmpty()) {
+        item(key = "library_comic_history_header") {
+          HomeSectionHeader(
+            title = stringResource(R.string.comic_continue_reading),
+            showSeeAll = false,
+          )
+        }
+      }
+    }
     items(items = items, key = { item -> "comic_hist_${item.comicId}" }) { item ->
       ComicHistoryCard(
         item = item,
@@ -1290,6 +1333,85 @@ private fun ComicHistoryCard(
           contentDescription = stringResource(R.string.library_action_remove),
           tint = MaterialTheme.colorScheme.error,
         )
+      }
+    }
+  }
+}
+
+/**
+ * fix220: one downloaded chapter inside the gated comic history.
+ * Completed chapters open the reader offline; anything else
+ * shows its queue/download state (management lives in the
+ * Downloads tab).
+ */
+@Composable
+private fun ComicDownloadHistoryCard(
+  item: ComicDownloadItem,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border =
+      BorderStroke(
+        width = 1.dp,
+        color = LocalMehrColors.current.glassBorder.copy(alpha = 0.3f),
+      ),
+    modifier =
+      Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+        .testTag("comic_download_history_card_" + item.id),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        modifier = Modifier.width(54.dp).aspectRatio(2f / 3f),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+      ) {
+        val placeholder = rememberPosterPlaceholderPainter()
+        AsyncImage(
+          model = item.coverUrl,
+          contentDescription = item.comicTitle,
+          contentScale = ContentScale.Crop,
+          placeholder = placeholder,
+          error = placeholder,
+          fallback = placeholder,
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = item.comicTitle,
+          style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = listOf(item.chapterTitle, comicDownloadStatusText(item))
+            .filter { it.isNotBlank() }.joinToString(" • "),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (
+          item.totalPages > 0 &&
+            item.status != DownloadStatus.COMPLETED
+        ) {
+          androidx.compose.material3.LinearProgressIndicator(
+            progress = { item.progressPercent / 100f },
+            modifier = Modifier.fillMaxWidth().height(4.dp)
+              .clip(RoundedCornerShape(100.dp)),
+          )
+        }
       }
     }
   }
