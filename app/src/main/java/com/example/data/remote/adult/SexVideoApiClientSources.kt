@@ -103,10 +103,23 @@ internal fun SexVideoApiClient.parseXVideosCards(
     val rawId =
       pageUrl.substringAfter(hrefPrefix).substringBefore("/").trim()
     if (rawId.isBlank()) continue
-    val thumb =
-      block.selectFirst("img[data-src]")?.attr("data-src")?.trim()
-        ?.takeIf { it.isNotBlank() }
-        ?: block.selectFirst("img[src]")?.attr("src")?.trim()?.takeIf { it.isNotBlank() }
+    // fix218: 16/26 cards ship the un-substituted THUMBNUM
+    // template in data-src (404); frame 1 (xv_1_t.jpg) is
+    // healthy but its _p upgrade 404s, so THUMBNUM cards
+    // keep _t. First VALID attr wins: a lightbox-blank
+    // data-src no longer hides a real src (or vice versa).
+    val img = link.selectFirst("img") ?: block.selectFirst("img")
+    val thumbUrl =
+      listOf(img?.attr("data-src"), img?.attr("src"))
+        .firstNotNullOfOrNull { raw ->
+          val cleaned = raw?.trim()?.takeIf { it.isNotBlank() }
+            ?: return@firstNotNullOfOrNull null
+          val fixed = cleaned.replace("THUMBNUM", "1")
+          validThumbUrl(
+            if ("THUMBNUM" in cleaned) fixed
+            else upgradeXVideosThumb(fixed),
+          )
+        }
     val metadataText = block.selectFirst(".metadata, p.metadata")?.text().orEmpty()
     val durationText =
       block.selectFirst(".duration")?.text()?.trim().orEmpty()
@@ -119,7 +132,7 @@ internal fun SexVideoApiClient.parseXVideosCards(
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = thumb?.takeIf { !it.contains("lightbox-blank") }?.let { upgradeXVideosThumb(it) }?.let { validThumbUrl(it) },
+        thumbUrl = thumbUrl,
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(metadataText),
         ratingPercent = null,
@@ -273,12 +286,16 @@ internal fun SexVideoApiClient.xHamsterThumbUrl(
   createdUnix: Long?,
 ): String? {
   // 1.0.47: validated — one place covers both call sites.
-  if (imageUrl != null && createdUnix != null &&
+  // fix218: first VALID wins — an invalid imageURL falls
+  // back to thumbURL (and vice versa) instead of shipping
+  // a black poster.
+  return if (imageUrl != null && createdUnix != null &&
     createdUnix >= SexVideoApiClient.XHAMSTER_IMAGE_URL_MIN_CREATED_UNIX
   ) {
-    return validThumbUrl(imageUrl)
+    firstValidThumb(imageUrl, thumbUrl)
+  } else {
+    firstValidThumb(thumbUrl, imageUrl)
   }
-  return validThumbUrl(thumbUrl)
 }
 
 internal suspend fun SexVideoApiClient.xHamsterVideoLinks(pageUrl: String): List<SexVideoLink> {
@@ -371,13 +388,22 @@ internal fun SexVideoApiClient.parsePornTrexCards(html: String): List<SexVideoIt
     val rawId =
       Regex("/video/(\\d+)/").find(pageUrl)?.groupValues?.getOrNull(1)
         ?.takeIf { it.isNotBlank() } ?: continue
+    // fix218: the first /video/ link is a.thumb — no title
+    // attr, empty text — so EVERY card was dropped (zero
+    // cards everywhere, live 2026-12-12). The real title
+    // sits in p.inf a[title], then the img alt.
+    val titleLink = block.selectFirst("p.inf a")
     val title =
-      link.attr("title").trim().ifBlank { link.text().trim() }
-        .takeIf { it.isNotBlank() } ?: continue
+      titleLink?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+        ?: titleLink?.text()?.trim()?.takeIf { it.isNotBlank() }
+        ?: block.selectFirst("img.cover")?.attr("alt")?.trim()
+          ?.takeIf { it.isNotBlank() }
+        ?: link.attr("title").trim().ifBlank { link.text().trim() }
+          .takeIf { it.isNotBlank() }
+        ?: continue
+    val img = block.selectFirst("img.cover")
     val thumb =
-      block.selectFirst("img.cover[data-src]")?.attr("data-src")?.trim()
-        ?.takeIf { it.isNotBlank() }
-        ?: block.selectFirst("img.cover[src]")?.attr("src")?.trim()?.takeIf { it.isNotBlank() }
+      firstValidThumb(img?.attr("data-src"), img?.attr("src"))
     val durationText = block.selectFirst("div.durations")?.text()?.trim().orEmpty()
     // Collapse digit-space-digit ("11 130" -> "11130") before the
     // compact-count parse, or the space reads as a separator and
@@ -393,7 +419,7 @@ internal fun SexVideoApiClient.parsePornTrexCards(html: String): List<SexVideoIt
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = thumb?.let { validThumbUrl(it) },
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = rating,
@@ -556,10 +582,9 @@ internal fun SexVideoApiClient.parseYouJizzCards(html: String): List<SexVideoIte
     val title =
       block.selectFirst("div.video-title a")?.text()?.trim()
         ?.takeIf { it.isNotBlank() } ?: continue
+    val img = link.selectFirst("img") ?: block.selectFirst("img")
     val thumb =
-      block.selectFirst("img[data-original]")?.attr("data-original")?.trim()
-        ?.takeIf { it.isNotBlank() }
-        ?: block.selectFirst("img[src]")?.attr("src")?.trim()?.takeIf { it.isNotBlank() }
+      firstValidThumb(img?.attr("data-original"), img?.attr("src"))
     val durationText = block.selectFirst("span.time")?.text()?.trim().orEmpty()
     val viewsText = block.selectFirst("span.format-views")?.text()?.trim().orEmpty()
     byUrl.getOrPut(pageUrl) {
@@ -568,7 +593,7 @@ internal fun SexVideoApiClient.parseYouJizzCards(html: String): List<SexVideoIte
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = thumb?.let { validThumbUrl(it) },
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = viewsText.replace(",", "").toLongOrNull() ?: 0L,
         ratingPercent = null,
@@ -656,12 +681,13 @@ internal suspend fun SexVideoApiClient.tube8Feed(page: Int = 1): List<SexVideoIt
 /**
  * `article.video-box[data-video-id]` cards: title from the
  * `aria-label` attribute, link `/porn-video/<id>/`, duration
- * from `div.video-duration span`. NO views on the cards (views
- * 0, page order kept) and NO usable thumb: the `data-src` is a
- * pix-cdn77 `/plain/` transform that 403s without a Referer,
- * and the image pipeline sends none — so thumbUrl stays null
- * and the placeholder shows (same rule as Pornhub's broken
- * /plain/ thumbs in 1.0.47).
+ * from `div.video-duration span`, thumb from `img[data-src]`.
+ * NO views on the cards (views 0, page order kept).
+ * fix218: thumbUrl was hardcoded null because the signed
+ * pix-cdn77.t8cdn `data-src` 403s without a Referer — Coil
+ * now sends the tube8 Referer for t8cdn hosts (live-probed
+ * 2026-12-12: 403 without, 200/206 with), so the real
+ * poster ships. First valid attr wins.
  */
 internal fun SexVideoApiClient.parseTube8Cards(html: String): List<SexVideoItem> {
   val doc = Jsoup.parse(html)
@@ -672,6 +698,9 @@ internal fun SexVideoApiClient.parseTube8Cards(html: String): List<SexVideoItem>
     val pageUrl = ("https://www.tube8.com" + link.attr("href").trim()).substringBefore("#").trim()
     if (pageUrl.isBlank()) continue
     val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() } ?: continue
+    val img = link.selectFirst("img") ?: block.selectFirst("img")
+    val thumb =
+      firstValidThumb(img?.attr("data-src"), img?.attr("src"))
     val durationText = block.selectFirst("div.video-duration span")?.text()?.trim().orEmpty()
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
@@ -679,7 +708,7 @@ internal fun SexVideoApiClient.parseTube8Cards(html: String): List<SexVideoItem>
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = null,
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = 0L,
         ratingPercent = null,
@@ -737,9 +766,9 @@ internal fun SexVideoApiClient.parseThumbzillaCards(html: String): List<SexVideo
     val pageUrl = ("https://www.thumbzilla.com" + link.attr("href").trim()).substringBefore("#").trim()
     if (pageUrl.isBlank()) continue
     val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() } ?: continue
+    val img = link.selectFirst("img") ?: block.selectFirst("img")
     val thumb =
-      block.selectFirst("img[data-src]")?.attr("data-src")?.trim()
-        ?.takeIf { it.isNotBlank() }
+      firstValidThumb(img?.attr("data-src"), img?.attr("src"))
     val durationText = block.selectFirst("div.video-duration span")?.text()?.trim().orEmpty()
     byUrl.getOrPut(pageUrl) {
       SexVideoItem(
@@ -747,7 +776,7 @@ internal fun SexVideoApiClient.parseThumbzillaCards(html: String): List<SexVideo
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = thumb?.let { validThumbUrl(it) },
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = 0L,
         ratingPercent = null,
@@ -863,9 +892,11 @@ internal fun SexVideoApiClient.parseTnaFlixCards(html: String): List<SexVideoIte
     val title =
       block.selectFirst("a.video-title")?.text()?.trim()
         ?.takeIf { it.isNotBlank() } ?: continue
+    // fix218: src fallback — 1/60 cards carry only a valid
+    // src and lost their poster (live 2026-12-12).
+    val img = link.selectFirst("img") ?: block.selectFirst("img")
     val thumb =
-      block.selectFirst("img[data-src]")?.attr("data-src")?.trim()
-        ?.takeIf { it.isNotBlank() }
+      firstValidThumb(img?.attr("data-src"), img?.attr("src"))
     val durationText = block.selectFirst("div.thumb-icon.video-duration")?.text()?.trim().orEmpty()
     val viewsText = block.selectFirst("i.icon-eye")?.parent()?.text()?.trim().orEmpty()
     val rating =
@@ -878,7 +909,7 @@ internal fun SexVideoApiClient.parseTnaFlixCards(html: String): List<SexVideoIte
         rawId = rawId,
         title = title,
         pageUrl = pageUrl,
-        thumbUrl = thumb?.let { validThumbUrl(it) },
+        thumbUrl = thumb,
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = rating,
