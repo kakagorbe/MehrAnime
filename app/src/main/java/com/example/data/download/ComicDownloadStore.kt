@@ -62,14 +62,19 @@ object ComicDownloadStore {
   fun existingPageFile(dir: File, index: Int): File? {
     val prefix = String.format(Locale.US, "%04d.", index + 1)
     return dir.listFiles()?.firstOrNull { file ->
-      file.isFile && file.name.startsWith(prefix) && file.length() > 0L
+      // fix225: a leftover .part from a killed/paused run also
+      // starts with the page prefix; counting it as stored made
+      // chapters "complete" with missing pages.
+      file.isFile && file.name.startsWith(prefix) &&
+        !file.name.endsWith(".part") && file.length() > 0L
     }
   }
 
   /** The stored cover file of a comic folder, if downloaded. */
   fun existingCoverFile(comicDir: File): File? =
     comicDir.listFiles()?.firstOrNull { file ->
-      file.isFile && file.name.startsWith("cover.") && file.length() > 0L
+      file.isFile && file.name.startsWith("cover.") &&
+        !file.name.endsWith(".part") && file.length() > 0L
     }
 
   /** How many of [totalPages] page files are stored, and their bytes. */
@@ -163,6 +168,20 @@ object ComicDownloadStore {
         pages = pages.sortedBy { it.index },
       )
     }.getOrNull()
+
+  /**
+   * fix225: true only when the manifest exists AND every page
+   * file is really on disk. A COMPLETED row failing this (pages
+   * deleted, .part leftovers counted by older builds) must be
+   * re-downloadable instead of a permanent no-op.
+   */
+  fun isChapterComplete(dir: File): Boolean {
+    val manifest = readManifest(dir) ?: return false
+    return manifest.pages.all { page ->
+      val file = File(dir, page.fileName)
+      file.exists() && file.length() > 0L
+    }
+  }
 
   /**
    * The offline reader payload for a COMPLETED chapter: every
