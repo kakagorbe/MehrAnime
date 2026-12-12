@@ -7,9 +7,11 @@ import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.streaming.SourceIds
 import com.example.domain.model.ComicContinueReading
+import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
+import com.example.domain.repository.ComicDownloadRepository
 import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.LibraryRepository
 import com.example.ui.home.AdultsPasswordError
@@ -59,6 +61,9 @@ class LibraryViewModel(
   // 1.0.71: comic continue-reading history. Nullable so other
   // call sites keep compiling; without it the comic tab is empty.
   private val comicRepository: ComicRepository? = null,
+  // fix220: downloaded comic chapters for the gated comic
+  // history. Nullable so other call sites keep compiling.
+  private val comicDownloadRepository: ComicDownloadRepository? = null,
 ) : ViewModel() {
 
   private val _sortMode = MutableStateFlow(LibrarySortMode.RECENTLY_ADDED)
@@ -236,6 +241,19 @@ class LibraryViewModel(
   /** Comic continue-reading — Library only, never any home row. */
   val comicHistory: StateFlow<List<ComicContinueReading>> =
     (comicRepository?.observeContinueReading() ?: flowOf(emptyList()))
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList(),
+      )
+
+  /**
+   * fix220: downloaded comic chapters — shown only inside the
+   * gated comic history, above continue-reading, so a downloaded
+   * chapter is reachable offline even with no reading history.
+   */
+  val comicDownloads: StateFlow<List<ComicDownloadItem>> =
+    (comicDownloadRepository?.observeAll() ?: flowOf(emptyList()))
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -455,11 +473,17 @@ class LibraryViewModel(
     private val libraryRepository: LibraryRepository,
     private val adultPasswordStore: AdultPasswordStore? = null,
     private val comicRepository: ComicRepository? = null,
+    private val comicDownloadRepository: ComicDownloadRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(LibraryViewModel::class.java)) {
-        return LibraryViewModel(libraryRepository, adultPasswordStore, comicRepository) as T
+        return LibraryViewModel(
+          libraryRepository,
+          adultPasswordStore,
+          comicRepository,
+          comicDownloadRepository,
+        ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
