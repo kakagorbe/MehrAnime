@@ -1,0 +1,617 @@
+package com.example.ui.assistant
+
+import com.example.data.remote.adult.AdultChannelOption
+import com.example.data.remote.adult.AnimationVocabularyOption
+import com.example.data.remote.adult.SexVideoGenres
+import com.example.data.remote.common.NetworkResult
+import com.example.domain.model.Anime
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicGenreOption
+import com.example.domain.model.ComicSort
+import com.example.domain.model.ComicStatus
+import com.example.domain.repository.AnimeRepository
+import com.example.domain.repository.ComicRepository
+import com.example.ui.home.AnimeGenreOption
+import kotlinx.coroutines.CancellationException
+
+/**
+ * fix220: executes an [AssistantPlan] against the EXISTING search
+ * and filter machinery of all five sections — the same repository
+ * calls the search screens make, with the same vocabularies:
+ *
+ * - ANIME: [AnimeRepository.searchAnime] / browseAnime with the
+ *   Persian genre names, year and status filters.
+ * - HENTAI: [AnimeRepository.searchAdultCatalog] (Hanime catalog,
+ *   genre + brand + studio) plus [AnimeRepository.searchHentaiFallbacks]
+ *   for name queries, exactly like the adults search tab.
+ * - SEX_VIDEO: [AnimeRepository.searchSexVideoCatalog] with
+ *   [SexVideoGenres] keys, country terms and live channel suggest.
+ * - ANIMATION: [AnimeRepository.searchAnimationCatalog] with
+ *   vocabulary options resolved through the live vocabulary APIs.
+ * - COMIC: [ComicRepository.search] with [ComicFilters] whose
+ *   genre options come from the merged comic vocabulary.
+ *
+ * Exact first, nearest after: results are re-ranked by title
+ * similarity to the query (exact title on top). When a filtered
+ * search comes back empty the filters relax step by step
+ * (channels, then countries, then genres, then the query itself
+ * shortens) and the outcome is flagged [Outcome.nearestOnly] so
+ * the chat can say honestly that these are the closest matches.
+ * Nothing is invented: every card is a real search hit.
+ */
+class AssistantSearchEngine(
+  private val animeRepository: AnimeRepository,
+  private val comicRepository: ComicRepository,
+) {
+
+  data class Outcome(
+    val cards: List<AssistantCard>,
+    val nearestOnly: Boolean,
+    val failed: Boolean = false,
+  )
+
+  suspend fun execute(plan: AssistantPlan): Outcome =
+    try {
+      when (plan.section) {
+        AssistantSection.ANIME -> searchAnimeSection(plan)
+        AssistantSection.HENTAI -> searchHentaiSection(plan)
+        AssistantSection.SEX_VIDEO -> searchSexVideoSection(plan)
+        AssistantSection.ANIMATION -> searchAnimationSection(plan)
+        AssistantSection.COMIC -> searchComicSection(plan)
+        AssistantSection.NONE -> Outcome(emptyList(), nearestOnly = false)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      Outcome(emptyList(), nearestOnly = false, failed = true)
+    }
+
+  // ---------- ANIME ----------
+
+  private suspend fun searchAnimeSection(plan: AssistantPlan): Outcome {
+    val genres = mapAnimeGenres(plan.genres)
+    val status = plan.status?.uppercase()?.takeIf {
+      it == "RELEASING" || it == "FINISHED"
+    }
+    val attempts =
+      listOf(
+        Attempt(plan.query, genres, plan.year, status),
+        Attempt(plan.query, genres, null, status),
+        Attempt(plan.query, emptyList(), null, null),
+        Attempt(shortenQuery(plan.query), emptyList(), null, null),
+        Attempt("", genres, plan.year, status),
+      ).distinct()
+    var relaxed = false
+    for (attempt in attempts) {
+      if (attempt.query.isBlank() && attempt.genres.isEmpty() &&
+        attempt.year == null && attempt.status == null
+      ) {
+        continue
+      }
+      val items = fetchAnime(attempt, plan)
+      val cards = rankAnime(items, plan, AssistantSection.ANIME)
+      if (cards.isNotEmpty()) {
+        return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
+      }
+      relaxed = true
+    }
+    return Outcome(emptyList(), nearestOnly = true)
+  }
+
+  private data class Attempt(
+    val query: String,
+    val genres: List<String>,
+    val year: Int?,
+    val status: String?,
+  )
+
+  private suspend fun fetchAnime(attempt: Attempt, plan: AssistantPlan): List<Anime> {
+    val sort =
+      when (plan.sort?.uppercase()) {
+        "RATING", "POPULAR" -> listOf("SCORE_DESC")
+        "LATEST", "NEWEST" -> listOf("START_DATE_DESC")
+        else -> null
+      }
+    val result =
+      if (attempt.query.isNotBlank()) {
+        animeRepository.searchAnime(
+          query = attempt.query,
+          genres = attempt.genres.ifEmpty { null },
+          status = attempt.status,
+          seasonYear = attempt.year,
+          sort = sort,
+          page = 1,
+        )
+      } else {
+        animeRepository.browseAnime(
+          sort = sort ?: listOf("POPULARITY_DESC"),
+          status = attempt.status,
+          seasonYear = attempt.year,
+          genres = attempt.genres.ifEmpty { null },
+          page = 1,
+        )
+      }
+    return when (result) {
+      is NetworkResult.Success -> result.data.items
+      is NetworkResult.Error -> emptyList()
+    }
+  }
+
+  /** Model genre words (any language) -> Persian source names. */
+  private fun mapAnimeGenres(raw: List<String>): List<String> {
+    if (raw.isEmpty()) return emptyList()
+    val known =
+      AnimeGenreOption.defaultGenres.mapNotNull { it.genreName }
+    val englishToPersian =
+      mapOf(
+        "action" to "اکشن", "romance" to "عاشقانه",
+        "fantasy" to "فانتزی", "adventure" to "ماجراجویی",
+        "drama" to "درام", "comedy" to "کمدی",
+        "sci-fi" to "علمی‌تخیلی", "science fiction" to "علمی‌تخیلی",
+        "horror" to "ترسناک", "mystery" to "معمایی",
+        "sports" to "ورزشی", "thriller" to "هیجان‌انگیز",
+        "ecchi" to "اچی", "mecha" to "مکا",
+        "music" to "موسیقی", "psychological" to "روانشناختی",
+        "slice of life" to "برش زندگی",
+        "supernatural" to "فراطبیعی",
+        "magical girl" to "دختر جادویی", "mahou shoujo" to "دختر جادویی",
+      )
+    return raw.mapNotNull { term ->
+      val t = term.trim()
+      known.firstOrNull { it.equals(t, ignoreCase = true) }
+        ?: englishToPersian[t.lowercase()]
+        ?: known.firstOrNull { normalize(it).contains(normalize(t)) }
+    }.distinct()
+  }
+
+  // ---------- HENTAI ----------
+
+  private suspend fun searchHentaiSection(plan: AssistantPlan): Outcome {
+    // First call learns the live Hanime vocabulary (genre + brand
+    // counts cover the whole catalog), then the model's terms are
+    // mapped onto real tags/brands and the real filtered search
+    // runs. The catalog is cached, so the second call is cheap.
+    val probe =
+      animeRepository.searchAdultCatalog(
+        query = plan.query,
+        genres = emptySet(),
+      )
+    val probeData = (probe as? NetworkResult.Success)?.data
+      ?: return Outcome(emptyList(), nearestOnly = true, failed = true)
+    val genreTags =
+      mapTerms(plan.genres, probeData.genreCounts.map { it.tag }).toSet()
+    val brandNames =
+      mapTerms(plan.channels, probeData.brandCounts.map { it.tag }).toSet()
+    val studioNames =
+      if (plan.channels.isEmpty()) {
+        emptySet()
+      } else {
+        val studios =
+          runCatching { animeRepository.hentaiStudioVocabulary() }
+            .getOrDefault(emptyList())
+        mapTerms(plan.channels, studios.map { it.label }).toSet()
+      }
+    var relaxed = false
+    var results: List<Anime> = emptyList()
+    if (genreTags.isNotEmpty() || brandNames.isNotEmpty() ||
+      studioNames.isNotEmpty()
+    ) {
+      val filtered =
+        animeRepository.searchAdultCatalog(
+          query = plan.query,
+          genres = genreTags,
+          brands = brandNames,
+          studios = studioNames,
+        )
+      results =
+        (filtered as? NetworkResult.Success)?.data?.results.orEmpty()
+      if (results.isEmpty()) relaxed = true
+    }
+    if (results.isEmpty()) {
+      results = probeData.results
+    }
+    if (plan.query.isNotBlank() && genreTags.isEmpty() &&
+      brandNames.isEmpty() && studioNames.isEmpty()
+    ) {
+      // Same second phase as the adults search tab: the six
+      // fallback sources append their episode rows.
+      val fallbacks =
+        runCatching {
+          animeRepository.searchHentaiFallbacks(plan.query, results)
+        }.getOrDefault(emptyList())
+      results = results + fallbacks
+    }
+    val cards = rankAnime(results, plan, AssistantSection.HENTAI)
+    return Outcome(
+      cards,
+      nearestOnly = relaxed || (cards.isNotEmpty() && !isExact(plan, cards)),
+    )
+  }
+
+  // ---------- SEX VIDEO ----------
+
+  private suspend fun searchSexVideoSection(plan: AssistantPlan): Outcome {
+    val genreKeys =
+      mapTerms(plan.genres, SexVideoGenres.GENRES.map { it.key }).toSet()
+    val countryTerms =
+      plan.countries.mapNotNull { term ->
+        SexVideoGenres.COUNTRIES.firstOrNull {
+          it.term.equals(term.trim(), ignoreCase = true) ||
+            it.persianName == term.trim()
+        }?.term
+      }.toSet()
+    val channels = resolveChannels(plan.channels) { name ->
+      animeRepository.suggestSexVideoChannels(name)
+    }
+    val attempts =
+      listOf(
+        Triple(plan.query, genreKeys, countryTerms) to channels,
+        Triple(plan.query, genreKeys, countryTerms) to emptySet(),
+        Triple(plan.query, genreKeys, emptySet()) to emptySet(),
+        Triple(plan.query, emptySet<String>(), emptySet<String>()) to
+          emptySet(),
+        Triple(shortenQuery(plan.query), emptySet<String>(),
+          emptySet<String>()) to emptySet(),
+      ).distinct()
+    var relaxed = false
+    for ((triple, attemptChannels) in attempts) {
+      val (query, genres, countries) = triple
+      if (query.isBlank() && genres.isEmpty() && countries.isEmpty() &&
+        attemptChannels.isEmpty()
+      ) {
+        continue
+      }
+      val result =
+        animeRepository.searchSexVideoCatalog(
+          query = query,
+          genres = genres,
+          countries = countries,
+          channels = attemptChannels,
+        )
+      val items =
+        (result as? NetworkResult.Success)?.data?.results.orEmpty()
+      val cards = rankAnime(items, plan, AssistantSection.SEX_VIDEO)
+      if (cards.isNotEmpty()) {
+        return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
+      }
+      relaxed = true
+    }
+    return Outcome(emptyList(), nearestOnly = true)
+  }
+
+  // ---------- ANIMATION ----------
+
+  private suspend fun searchAnimationSection(plan: AssistantPlan): Outcome {
+    val options = resolveAnimationOptions(plan.genres)
+    val channels = resolveChannels(plan.channels) { name ->
+      animeRepository.suggestAnimationChannels(name)
+    }
+    val attempts =
+      listOf(
+        Triple(plan.query, options, channels),
+        Triple(plan.query, options, emptySet()),
+        Triple(plan.query, emptyList(), emptySet()),
+        Triple(shortenQuery(plan.query), emptyList(), emptySet()),
+      ).distinct()
+    var relaxed = false
+    for ((query, selected, attemptChannels) in attempts) {
+      if (query.isBlank() && selected.isEmpty() &&
+        attemptChannels.isEmpty()
+      ) {
+        continue
+      }
+      val result =
+        animeRepository.searchAnimationCatalog(
+          query = query,
+          selected = selected,
+          page = 1,
+          channels = attemptChannels,
+        )
+      val items =
+        (result as? NetworkResult.Success)?.data?.results.orEmpty()
+      val cards = rankAnime(items, plan, AssistantSection.ANIMATION)
+      if (cards.isNotEmpty()) {
+        return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
+      }
+      relaxed = true
+    }
+    return Outcome(emptyList(), nearestOnly = true)
+  }
+
+  private suspend fun resolveAnimationOptions(
+    terms: List<String>,
+  ): List<AnimationVocabularyOption> {
+    if (terms.isEmpty()) return emptyList()
+    val popular =
+      runCatching { animeRepository.popularAnimationVocabulary() }
+        .getOrDefault(emptyList())
+    val out = mutableListOf<AnimationVocabularyOption>()
+    for (term in terms) {
+      val fromPopular =
+        popular.firstOrNull {
+          it.key.equals(term.trim(), ignoreCase = true) ||
+            it.label.equals(term.trim(), ignoreCase = true)
+        }
+      if (fromPopular != null) {
+        out.add(fromPopular)
+        continue
+      }
+      val found =
+        runCatching { animeRepository.searchAnimationVocabulary(term) }
+          .getOrDefault(emptyList())
+          .ifEmpty {
+            runCatching { animeRepository.suggestAnimationVocabulary(term) }
+              .getOrDefault(emptyList())
+          }
+      bestOption(term, found)?.let { out.add(it) }
+    }
+    return out.distinctBy { it.key }
+  }
+
+  private fun bestOption(
+    term: String,
+    options: List<AnimationVocabularyOption>,
+  ): AnimationVocabularyOption? {
+    val t = normalize(term)
+    return options.firstOrNull { normalize(it.key) == t }
+      ?: options.firstOrNull { normalize(it.label) == t }
+      ?: options.maxByOrNull { similarity(term, it.label) }
+        ?.takeIf { similarity(term, it.label) >= 0.45 }
+  }
+
+  // ---------- COMIC ----------
+
+  private suspend fun searchComicSection(plan: AssistantPlan): Outcome {
+    val genreOptions = resolveComicGenres(plan.genres)
+    val status =
+      when (plan.status?.uppercase()) {
+        "ONGOING", "RELEASING" -> ComicStatus.ONGOING
+        "COMPLETED", "FINISHED" -> ComicStatus.COMPLETED
+        else -> null
+      }
+    val sort =
+      if (plan.sort?.uppercase() in setOf("POPULAR", "RATING")) {
+        ComicSort.POPULAR
+      } else {
+        ComicSort.NEWEST
+      }
+    val attempts =
+      listOf(
+        ComicFilters(
+          query = plan.query, genres = genreOptions,
+          status = status, sort = sort,
+        ),
+        ComicFilters(query = plan.query, genres = genreOptions, sort = sort),
+        ComicFilters(query = plan.query, sort = sort),
+        ComicFilters(query = shortenQuery(plan.query), sort = sort),
+        ComicFilters(genres = genreOptions, sort = sort),
+      ).distinct()
+    var relaxed = false
+    for (filters in attempts) {
+      if (filters.query.isBlank() && filters.genres.isEmpty() &&
+        filters.status == null
+      ) {
+        continue
+      }
+      val result = comicRepository.search(filters, page = 1)
+      val items =
+        (result as? NetworkResult.Success)?.data?.items.orEmpty()
+      val excluded =
+        plan.excludeTitles.map { normalize(it) }.toSet()
+      val cards =
+        items
+          .filter { normalize(it.title) !in excluded }
+          .sortedByDescending { similarity(plan.query, it.title) }
+          .take(plan.limit)
+          .map { AssistantCard.ComicCard(it) }
+      if (cards.isNotEmpty()) {
+        val exact =
+          plan.query.isBlank() ||
+            cards.any { similarity(plan.query, it.title) >= EXACT_SCORE }
+        return Outcome(cards, nearestOnly = relaxed || !exact)
+      }
+      relaxed = true
+    }
+    return Outcome(emptyList(), nearestOnly = true)
+  }
+
+  private suspend fun resolveComicGenres(
+    terms: List<String>,
+  ): Set<ComicGenreOption> {
+    if (terms.isEmpty()) return emptySet()
+    val popular =
+      runCatching { comicRepository.popularVocabulary() }
+        .getOrDefault(emptyList())
+    val out = mutableSetOf<ComicGenreOption>()
+    for (term in terms) {
+      val t = normalize(term)
+      val fromPopular =
+        popular.firstOrNull {
+          normalize(it.key) == t || normalize(it.label) == t
+        }
+      if (fromPopular != null) {
+        out.add(fromPopular)
+        continue
+      }
+      val found =
+        runCatching { comicRepository.searchVocabulary(term) }
+          .getOrDefault(emptyList())
+          .ifEmpty {
+            runCatching { comicRepository.suggestVocabulary(term) }
+              .getOrDefault(emptyList())
+          }
+      val best =
+        found.firstOrNull { normalize(it.key) == t }
+          ?: found.firstOrNull { normalize(it.label) == t }
+          ?: found.maxByOrNull { similarity(term, it.label) }
+            ?.takeIf { similarity(term, it.label) >= 0.45 }
+      if (best != null) out.add(best)
+    }
+    return out
+  }
+
+  // ---------- shared helpers ----------
+
+  private suspend fun resolveChannels(
+    names: List<String>,
+    suggest: suspend (String) -> List<AdultChannelOption>,
+  ): Set<AdultChannelOption> {
+    if (names.isEmpty()) return emptySet()
+    val out = mutableSetOf<AdultChannelOption>()
+    for (name in names) {
+      val found =
+        runCatching { suggest(name) }.getOrDefault(emptyList())
+      val best =
+        found.firstOrNull {
+          it.label.equals(name.trim(), ignoreCase = true)
+        } ?: found.maxByOrNull { similarity(name, it.label) }
+          ?.takeIf { similarity(name, it.label) >= 0.5 }
+      if (best != null) out.add(best)
+    }
+    return out
+  }
+
+  /** Map free model terms onto a real vocabulary, nearest wins. */
+  private fun mapTerms(terms: List<String>, vocabulary: List<String>): List<String> {
+    if (terms.isEmpty() || vocabulary.isEmpty()) return emptyList()
+    return terms.mapNotNull { term ->
+      val t = normalize(term)
+      vocabulary.firstOrNull { normalize(it) == t }
+        ?: vocabulary.firstOrNull {
+          normalize(it).contains(t) || t.contains(normalize(it))
+        }
+        ?: vocabulary.maxByOrNull { similarity(term, it) }
+          ?.takeIf { similarity(term, it) >= 0.55 }
+    }.distinct()
+  }
+
+  private fun rankAnime(
+    items: List<Anime>,
+    plan: AssistantPlan,
+    section: AssistantSection,
+  ): List<AssistantCard> {
+    val excluded = plan.excludeTitles.map { normalize(it) }.toSet()
+    var pool =
+      items.distinctBy { it.id }
+        .filter { normalize(it.displayTitle) !in excluded }
+    // «کوتاه‌ترش کن» about the item: hard-filter when the data
+    // exists, keep unknown-duration rows only if nothing survives.
+    plan.maxDurationMinutes?.let { max ->
+      val filtered =
+        pool.filter {
+          (it.durationMinutes ?: Int.MAX_VALUE) <= max
+        }
+      if (filtered.isNotEmpty()) pool = filtered
+    }
+    plan.maxEpisodes?.let { max ->
+      val filtered =
+        pool.filter { (it.episodesCount ?: Int.MAX_VALUE) <= max }
+      if (filtered.isNotEmpty()) pool = filtered
+    }
+    val scored =
+      pool.map { anime ->
+        val titles =
+          listOfNotNull(
+            anime.displayTitle, anime.romajiTitle, anime.englishTitle,
+            anime.nativeTitle,
+          ) + anime.synonyms
+        val score =
+          if (plan.query.isBlank()) {
+            (anime.averageScore ?: 0) / 100.0
+          } else {
+            titles.maxOf { similarity(plan.query, it) }
+          }
+        anime to score
+      }
+    return scored
+      .sortedWith(
+        compareByDescending<Pair<Anime, Double>> { it.second }
+          .thenByDescending { it.first.averageScore ?: 0 }
+          .thenByDescending { it.first.popularity }
+      )
+      .take(plan.limit)
+      .map { AssistantCard.AnimeCard(it.first, section) }
+  }
+
+  private fun isExact(plan: AssistantPlan, cards: List<AssistantCard>): Boolean {
+    if (plan.query.isBlank()) return true
+    return cards.any { similarity(plan.query, it.title) >= EXACT_SCORE }
+  }
+
+  private fun shortenQuery(query: String): String {
+    val words = query.trim().split(' ').filter { it.isNotBlank() }
+    return if (words.size <= 2) query.trim()
+    else words.take(2).joinToString(" ")
+  }
+
+  companion object {
+    private const val EXACT_SCORE = 0.72
+
+    /** Lowercase, punctuation-free, single-spaced. No regex. */
+    fun normalize(text: String): String {
+      val builder = StringBuilder()
+      var lastWasSpace = true
+      for (ch in text.lowercase()) {
+        when {
+          ch.isLetterOrDigit() -> {
+            builder.append(ch)
+            lastWasSpace = false
+          }
+          !lastWasSpace -> {
+            builder.append(' ')
+            lastWasSpace = true
+          }
+        }
+      }
+      return builder.toString().trim()
+    }
+
+    /**
+     * 0..1 title similarity: exact / containment / token overlap /
+     * edit distance, whichever is strongest. This is what puts
+     * the exact title first and the nearest titles after it.
+     */
+    fun similarity(a: String, b: String): Double {
+      val x = normalize(a)
+      val y = normalize(b)
+      if (x.isEmpty() || y.isEmpty()) return 0.0
+      if (x == y) return 1.0
+      if (y.contains(x) || x.contains(y)) {
+        val shorter = minOf(x.length, y.length).toDouble()
+        val longer = maxOf(x.length, y.length).toDouble()
+        return 0.75 + 0.25 * (shorter / longer)
+      }
+      val xTokens = x.split(' ').toSet()
+      val yTokens = y.split(' ').toSet()
+      val overlap =
+        xTokens.intersect(yTokens).size.toDouble() /
+          maxOf(xTokens.size, yTokens.size)
+      val edit = 1.0 - levenshtein(x, y).toDouble() /
+        maxOf(x.length, y.length)
+      return maxOf(overlap * 0.9, edit)
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+      if (a.isEmpty()) return b.length
+      if (b.isEmpty()) return a.length
+      var previous = IntArray(b.length + 1) { it }
+      var current = IntArray(b.length + 1)
+      for (i in 1..a.length) {
+        current[0] = i
+        for (j in 1..b.length) {
+          val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+          current[j] =
+            minOf(
+              previous[j] + 1,
+              current[j - 1] + 1,
+              previous[j - 1] + cost,
+            )
+        }
+        val swap = previous
+        previous = current
+        current = swap
+      }
+      return previous[b.length]
+    }
+  }
+}
