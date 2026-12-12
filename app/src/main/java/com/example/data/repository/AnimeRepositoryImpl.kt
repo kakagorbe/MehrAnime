@@ -870,12 +870,8 @@ class AnimeRepositoryImpl(
             .distinct()
             .filter { it.isNotBlank() }
             .filter { it != kept.romajiTitle && it != kept.englishTitle && it != kept.displayTitle }
-        canonical[existingIndex] =
-          kept.copy(
-            synonyms = mergedSynonyms,
-            genres = (kept.genres + hit.genres)
-              .map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-          )
+        // fix218: poster borrow.
+        canonical[existingIndex] = kept.withDuplicateHit(hit, mergedSynonyms)
       } else {
         canonical.add(hit)
       }
@@ -987,8 +983,9 @@ class AnimeRepositoryImpl(
         synonyms =
           listOf(entry.faTitle, entry.normalizedTitle)
             .filter { it.isNotBlank() && it != entry.title && it != display },
-        // fix215: carry index genres.
+        // fix215/218: genres + thumb.
         genres = entry.genres,
+        coverImageUrl = bolbolPosterUrl(entry.thumb),
       )
     }
   }
