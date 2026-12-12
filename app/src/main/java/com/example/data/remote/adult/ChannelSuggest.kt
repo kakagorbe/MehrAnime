@@ -1216,7 +1216,7 @@ internal suspend fun AdultResolver.oppaiStudioRows(
         displayTitle = episode.title,
         episodeNumber = episode.episodeNumber,
         pageUrl = episode.url,
-        posterUrl = null,
+        posterUrl = episode.thumbUrl,
       )
     out.add(fallbackEntryToAnime(registerFallbackEntry(entry)))
   }
