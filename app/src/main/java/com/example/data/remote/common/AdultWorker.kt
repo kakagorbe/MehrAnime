@@ -143,6 +143,10 @@ object AdultHosts {
       "ehgt.org",
       "hath.network",
       "3hentai.net",
+      // fix218: covers moved to s1.3hentai.xyz — without this
+      // suffix they loaded direct (filtered/black) while the
+      // list itself came through the Worker fine.
+      "3hentai.xyz",
       "hentaifox.com",
       "hentaifoxcd.com",
       "mangadistrict.com",
@@ -191,10 +195,16 @@ object AdultHosts {
   /**
    * The ONLY hosts on the private-proxy backup route: the four
    * sources that block Cloudflare egress IPs (XVideos, XNXX,
-   * Eporner, xHamster) and their page/poster/media CDNs. Eporner's
-   * subdomains (www, static-eu-cdn posters, vid-*-cdn MP4s,
-   * dash-*-cdn HLS, imggen) are covered by "eporner.com".
-   * Everything else adult is on the Worker route.
+   * Eporner, xHamster) and their page/poster/media CDNs, plus
+   * (fix218) the two comic cover CDNs that refuse datacenter IPs
+   * outright — hentaifox's i3.hentaifoxcd.com and supercdn.site
+   * (imhentai.to / nhentai.to covers) answered 403 through the
+   * Worker, so their covers ride the proxy chain instead. Only
+   * the cover CDNs move; the comic sites themselves stay on the
+   * Worker route. Eporner's subdomains (www, static-eu-cdn
+   * posters, vid-*-cdn MP4s, dash-*-cdn HLS, imggen) are covered
+   * by "eporner.com". Everything else adult is on the Worker
+   * route.
    */
   val PROXY_HOST_SUFFIXES =
     setOf(
@@ -205,6 +215,9 @@ object AdultHosts {
       "xhcdn.com",
       "xvideos-cdn.com",
       "xnxx-cdn.com",
+      // fix218: comic cover CDNs that 403 datacenter IPs.
+      "hentaifoxcd.com",
+      "supercdn.site",
     )
 
   /** Sources whose dynamic stream hosts belong on the proxy route. */
