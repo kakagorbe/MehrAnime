@@ -751,6 +751,7 @@ fun MainShell(
                 kind == SectionKind.ADULTS_NEWEST ||
                 kind == SectionKind.SEXVIDEO_TRENDING ||
                 kind == SectionKind.SEXVIDEO_NEWEST ||
+                kind == SectionKind.SEXVIDEO_TOP_RATED ||
                 kind == SectionKind.SEXVIDEO_FULL_VIDEO ||
                 kind == SectionKind.SEXVIDEO_BRAZZERS ||
                 kind == SectionKind.ANIMATION
