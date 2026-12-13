@@ -6,8 +6,11 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- fix228: the database holds the adults history and
+         watchlist mixed with the normal lists, and the
+         download folders hold adult files — none of that goes
+         to cloud backup. Settings still back up. -->
+    <exclude domain="database" path="."/>
+    <exclude domain="file" path="downloads/"/>
+    <exclude domain="file" path="comic-downloads/"/>
 </full-backup-content>
