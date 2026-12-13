@@ -532,8 +532,8 @@ class DetailsViewModel(
    * bypassed / episode union). The current list stays on
    * screen the whole time; fresh rows land progressively
    * through [applyRefreshedAnime], nothing is removed.
-   * One result event: added count + whether every leg
-   * answered.
+   * One result event: added count + whether the check
+   * failed outright (no leg answered at all, fix233).
    */
   fun refreshEpisodes() {
     val current = _uiState.value as? DetailsUiState.Success ?: return
@@ -551,7 +551,7 @@ class DetailsViewModel(
       viewModelScope.launch {
         _refreshState.value =
           DetailsRefreshUiState(isRefreshing = true)
-        var complete = true
+        var anyAnswered = false
         try {
           val kind = SourceIds.kindOf(animeId)
           val isNormal =
@@ -583,9 +583,11 @@ class DetailsViewModel(
                 null
               }
             when (own) {
-              is NetworkResult.Success ->
+              is NetworkResult.Success -> {
+                anyAnswered = true
                 applyRefreshedAnime(animeId, own.data)
-              else -> complete = false
+              }
+              else -> Unit
             }
           }
           val currentAnime =
@@ -607,10 +609,11 @@ class DetailsViewModel(
               },
             )
           outcome.anime?.let { applyRefreshedAnime(animeId, it) }
-          if (!outcome.complete) complete = false
+          if (outcome.anyAnswered) anyAnswered = true
         } catch (t: Throwable) {
           if (t is CancellationException) throw t
-          complete = false
+          // fix233: a throw after some leg answered is not
+          // an error when nothing new landed.
         }
         val afterKeys =
           (_uiState.value as? DetailsUiState.Success)
@@ -623,7 +626,7 @@ class DetailsViewModel(
         _refreshResult.emit(
           DetailsRefreshResult(
             addedCount = (afterKeys - beforeKeys).size,
-            complete = complete,
+            failed = !anyAnswered,
           )
         )
       }
@@ -1297,8 +1300,8 @@ data class DetailsRefreshUiState(
   val progressSource: DetailsRefreshSource? = null,
 )
 
-/** fix232: one finished manual refresh. */
+/** fix232/fix233: one finished manual refresh. */
 data class DetailsRefreshResult(
   val addedCount: Int,
-  val complete: Boolean,
+  val failed: Boolean,
 )
