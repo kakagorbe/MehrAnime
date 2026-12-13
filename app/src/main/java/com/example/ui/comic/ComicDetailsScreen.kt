@@ -1,5 +1,12 @@
 package com.example.ui.comic
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +90,30 @@ fun ComicDetailsScreen(
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  // fix228: ask for the notification permission on the first
+  // comic download too (only video downloads asked before, so
+  // a comic-first user on Android 13+ got no progress or
+  // completed notifications). The download itself is never
+  // held hostage to the answer.
+  val context = LocalContext.current
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(
+      ActivityResultContracts.RequestPermission()
+    ) { }
+  fun requestNotificationPermissionIfNeeded() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted =
+        ContextCompat.checkSelfPermission(
+          context,
+          Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        notificationPermissionLauncher.launch(
+          Manifest.permission.POST_NOTIFICATIONS
+        )
+      }
+    }
+  }
   Column(
     modifier = modifier.fillMaxSize().statusBarsPadding(),
   ) {
@@ -203,7 +235,10 @@ fun ComicDetailsScreen(
                   status != DownloadStatus.DOWNLOADING
               }
               OutlinedButton(
-                onClick = viewModel::downloadAllChapters,
+                onClick = {
+                  requestNotificationPermissionIfNeeded()
+                  viewModel.downloadAllChapters()
+                },
                 enabled = remaining > 0,
                 shape = RoundedCornerShape(100.dp),
                 modifier =
@@ -286,11 +321,15 @@ fun ComicDetailsScreen(
               progress = uiState.progressByChapter[chapter.id],
               isSingleChapter = details.chapters.size == 1,
               downloadItem = downloadItem,
-              onDownloadClick = { viewModel.downloadChapter(chapter) },
+              onDownloadClick = {
+                requestNotificationPermissionIfNeeded()
+                viewModel.downloadChapter(chapter)
+              },
               onPauseDownload = {
                 downloadItem?.let(viewModel::pauseChapterDownload)
               },
               onResumeDownload = {
+                requestNotificationPermissionIfNeeded()
                 downloadItem?.let(viewModel::resumeChapterDownload)
               },
               onDeleteDownloadRequest = {
