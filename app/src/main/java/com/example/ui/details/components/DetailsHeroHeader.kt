@@ -46,7 +46,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.remote.streaming.SourceIds
 import com.example.domain.model.Anime
@@ -62,6 +61,7 @@ import com.example.ui.theme.LocalMehrThemeStyle
 import com.example.ui.theme.MangaSticker
 import com.example.ui.theme.isGlassThemeActive
 import com.example.ui.theme.withNeonTitleGlow
+import com.example.ui.components.PosterImage
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -74,6 +74,10 @@ fun DetailsHeroHeader(
   // 1.0.12: highest-watched episode number (null = nothing watched
   // yet) — shown as the small badge above the title (Solution 2).
   highestWatchedEpisodeNumber: Int? = null,
+  // fix230: every poster candidate failed to load — the
+  // caller borrows the same title's poster from the next
+  // source. Fires once per candidate set.
+  onPosterAllFailed: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val mehrColors = LocalMehrColors.current
@@ -108,14 +112,14 @@ fun DetailsHeroHeader(
     ) {
       // 1.0.29: cleaned title — no season suffix in the hero.
       val safeTitle = anime.cleanTitle.ifBlank { stringResource(R.string.anime_untitled) }
-      AsyncImage(
-        model = anime.bannerImageUrl ?: anime.coverImageUrl,
+      PosterImage(
+        candidates =
+          listOf(anime.bannerImageUrl, anime.coverImageUrl) +
+            anime.posterAlternates,
         contentDescription = safeTitle,
         contentScale = ContentScale.Crop,
         // m-P13: never show a blank hole while loading or when the URL fails.
         placeholder = imageFallback,
-        error = imageFallback,
-        fallback = imageFallback,
         modifier = Modifier.fillMaxSize(),
       )
 
@@ -233,15 +237,14 @@ fun DetailsHeroHeader(
       // 1.0.29: cleaned title — no season suffix in the hero.
       val safeTitle = anime.cleanTitle.ifBlank { stringResource(R.string.anime_untitled) }
       // Overlapping 2:3 Poster receiving Liquid Morph transition
-      AsyncImage(
-        model = anime.coverImageUrl,
+      PosterImage(
+        candidates = anime.posterCandidates,
         contentDescription = safeTitle,
         contentScale = ContentScale.Crop,
-        // m-P13: placeholder/error/fallback so a missing poster is a tinted
+        // m-P13: placeholder so a missing poster is a tinted
         // surface, not an empty gap.
         placeholder = imageFallback,
-        error = imageFallback,
-        fallback = imageFallback,
+        onAllFailed = onPosterAllFailed,
         modifier =
           Modifier.width(118.dp)
             .aspectRatio(2f / 3f)
