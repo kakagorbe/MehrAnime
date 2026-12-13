@@ -19,6 +19,7 @@ import com.example.data.remote.adult.HentaigasmApiClient
 import com.example.data.remote.adult.OppaiStreamApiClient
 import com.example.data.remote.adult.fetchDetailsWithoutCatalog
 import com.example.data.remote.adult.SexVideoApiClient
+import com.example.data.remote.adult.SexVideoFeedKind
 import com.example.data.remote.adult.SexVideoResolver
 import com.example.data.remote.adult.WatchHentaiApiClient
 import com.example.data.remote.common.DiagLogger
@@ -1174,7 +1175,8 @@ class AnimeRepositoryImpl(
     val sexVideo =
       (sexVideoResult as? NetworkResult.Success)?.data?.let {
         "OK trending=${it.trending.size} newest=${it.newest.size} " +
-          "full=${it.fullVideo.size} brazzers=${it.brazzers.size}"
+          "top=${it.topRated.size} full=${it.fullVideo.size} " +
+          "brazzers=${it.brazzers.size}"
       } ?: "FAIL err=${(sexVideoResult as? NetworkResult.Error)?.failure?.let { it::class.simpleName } ?: "?"}"
     val animation =
       (animationResult as? NetworkResult.Success)?.data?.let {
@@ -1200,6 +1202,7 @@ class AnimeRepositoryImpl(
       newest = hanimeFeeds?.newest ?: emptyList(),
       sexVideoTrending = sexVideoFeeds?.trending ?: emptyList(),
       sexVideoNewest = sexVideoFeeds?.newest ?: emptyList(),
+      sexVideoTopRated = sexVideoFeeds?.topRated ?: emptyList(),
       sexVideoFullVideo = sexVideoFeeds?.fullVideo ?: emptyList(),
       sexVideoBrazzers = sexVideoFeeds?.brazzers ?: emptyList(),
       // 1.0.43: surface the per-side failure — the UI shows a
@@ -1444,7 +1447,7 @@ class AnimeRepositoryImpl(
   }
 
   override suspend fun getSexVideoFeedPage(
-    trending: Boolean,
+    kind: SexVideoFeedKind,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)?,
     onTitlesUpdated: ((List<Anime>) -> Unit)?,
@@ -1455,7 +1458,7 @@ class AnimeRepositoryImpl(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
     return resolver.fetchSexVideoFeedPage(
-      trending = trending,
+      kind = kind,
       page = page,
       forceRefresh = forceRefresh,
       onPartial =
