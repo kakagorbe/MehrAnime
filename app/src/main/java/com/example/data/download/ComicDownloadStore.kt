@@ -41,6 +41,11 @@ object ComicDownloadStore {
 
   const val ROOT_DIR_NAME = "comic-downloads"
   private const val MANIFEST_NAME = "manifest.json"
+  // fix230: the comic's cover candidates (own cover first,
+  // then the same item's covers on the next sources), one URL
+  // per line beside the cover file. No Room column: the list
+  // is a download-folder fact, like the manifest.
+  private const val COVER_CANDIDATES_NAME = "cover-candidates.txt"
 
   /** Deterministic row id for one (comic, chapter) pair. */
   fun downloadIdOf(comicId: String, chapterId: String): String =
@@ -77,6 +82,55 @@ object ComicDownloadStore {
         !file.name.endsWith(".part") && file.length() > 0L
     }
 
+  /** fix230: stored cover file as a file URI, if downloaded. */
+  fun localCoverUri(filesDir: File, comicId: String): String? =
+    existingCoverFile(comicDir(filesDir, comicId))
+      ?.toURI()?.toString()
+
+  /**
+   * fix230: remember the cover candidates for [comicId]
+   * (own cover first, next-source covers after), merged with
+   * any already stored so a later enqueue never loses an
+   * earlier source's cover. Best effort, never throws.
+   */
+  fun writeCoverCandidates(
+    filesDir: File,
+    comicId: String,
+    urls: List<String?>,
+  ) {
+    runCatching {
+      val merged =
+        (urls + readCoverCandidates(filesDir, comicId))
+          .mapNotNull { it?.takeIf { url -> url.isNotBlank() } }
+          .distinct()
+      if (merged.isEmpty()) return@runCatching
+      val dir = comicDir(filesDir, comicId)
+      dir.mkdirs()
+      File(dir, COVER_CANDIDATES_NAME)
+        .writeText(merged.joinToString("\n"))
+    }
+  }
+
+  /** fix230: stored cover candidates, own cover first. */
+  fun readCoverCandidates(
+    filesDir: File,
+    comicId: String,
+  ): List<String> =
+    runCatching {
+      val file = File(
+        comicDir(filesDir, comicId),
+        COVER_CANDIDATES_NAME,
+      )
+      if (!file.isFile) {
+        emptyList()
+      } else {
+        file.readLines()
+          .map { it.trim() }
+          .filter { it.isNotBlank() }
+          .distinct()
+      }
+    }.getOrDefault(emptyList())
+
   /** How many of [totalPages] page files are stored, and their bytes. */
   fun storedPages(dir: File, totalPages: Int): Pair<Int, Long> {
     var count = 0
@@ -106,6 +160,9 @@ object ComicDownloadStore {
     val imageUrl: String,
     val width: Int? = null,
     val height: Int? = null,
+    // fix230: same page's thumbnail — the download tries it
+    // only after the full image failed every attempt.
+    val thumbnailUrl: String? = null,
   )
 
   data class Manifest(
@@ -125,6 +182,7 @@ object ComicDownloadStore {
           .put("url", page.imageUrl)
           .put("width", page.width ?: JSONObject.NULL)
           .put("height", page.height ?: JSONObject.NULL)
+          .put("thumb", page.thumbnailUrl ?: JSONObject.NULL)
       )
     }
     val root =
@@ -158,6 +216,8 @@ object ComicDownloadStore {
             imageUrl = obj.optString("url"),
             width = obj.optInt("width", -1).takeIf { it > 0 },
             height = obj.optInt("height", -1).takeIf { it > 0 },
+            thumbnailUrl =
+              obj.optString("thumb").takeIf { it.isNotBlank() },
           )
         )
       }
@@ -277,6 +337,16 @@ object ComicDownloadStore {
           sourceKey = sourceKey,
           title = first.comicTitle,
           coverUrl = coverFile?.toURI()?.toString() ?: first.coverUrl,
+          // fix230: after the stored file / row URL, the
+          // next-source covers remembered at enqueue time.
+          coverFallbackUrls =
+            (
+              readCoverCandidates(filesDir, first.comicId) +
+                listOfNotNull(first.coverUrl)
+              ).distinct()
+              .filter {
+                it != (coverFile?.toURI()?.toString() ?: first.coverUrl)
+              },
           type =
             runCatching { ComicType.valueOf(first.comicType) }
               .getOrDefault(ComicType.MANGA),
