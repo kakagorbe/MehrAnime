@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -35,17 +36,63 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ComicStatus
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicType
+import com.example.ui.components.PosterImage
 import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianDigitsString
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.theme.LocalMehrColors
+
+/**
+ * fix230: the comic cover — [PosterImage] (shared sequential
+ * candidate loader) with the comic placeholder. Candidates are
+ * tried in order, each only after the previous one failed:
+ * the card's own cover first, then the same item's covers on
+ * the next sources. A healthy first cover is one request,
+ * exactly as before.
+ */
+@Composable
+fun ComicCoverImage(
+  candidates: List<String?>,
+  contentDescription: String?,
+  modifier: Modifier = Modifier,
+  contentScale: ContentScale = ContentScale.Crop,
+  placeholder: Painter? = null,
+  onAllFailed: (() -> Unit)? = null,
+) {
+  PosterImage(
+    candidates = candidates,
+    contentDescription = contentDescription,
+    modifier = modifier,
+    contentScale = contentScale,
+    placeholder = placeholder ?: rememberPosterPlaceholderPainter(),
+    onAllFailed = onAllFailed,
+  )
+}
+
+/** fix230: [ComicCoverImage] for a card/details summary. */
+@Composable
+fun ComicCoverImage(
+  comic: ComicSummary,
+  modifier: Modifier = Modifier,
+  contentScale: ContentScale = ContentScale.Crop,
+  placeholder: Painter? = null,
+  onAllFailed: (() -> Unit)? = null,
+) {
+  ComicCoverImage(
+    candidates = listOf(comic.coverUrl) + comic.coverFallbackUrls,
+    contentDescription = comic.title,
+    modifier = modifier,
+    contentScale = contentScale,
+    placeholder = placeholder,
+    onAllFailed = onAllFailed,
+  )
+}
 
 /**
  * 1.0.71: comic poster cards — same visual family as the anime
@@ -79,14 +126,8 @@ fun ComicPosterCard(
         ),
     ) {
       Box(modifier = Modifier.fillMaxSize()) {
-        val placeholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = comic.coverUrl,
-          contentDescription = comic.title,
-          contentScale = ContentScale.Crop,
-          placeholder = placeholder,
-          error = placeholder,
-          fallback = placeholder,
+        ComicCoverImage(
+          comic = comic,
           modifier = Modifier.fillMaxSize(),
         )
         comic.rating?.let { rating ->
