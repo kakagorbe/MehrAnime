@@ -693,6 +693,7 @@
     <string name="comic_search_hint">Search comics…</string>
     <string name="adults_comics_load_failed">Comics failed to load</string>
     <string name="animation_title">Animation</string>
+    <string name="animation_newest_title">Newest animation</string>
     <string name="adults_animation_load_failed">Animation failed to load</string>
     <string name="animation_style_3d">3D</string>
     <string name="animation_style_mmd">MMD</string>
