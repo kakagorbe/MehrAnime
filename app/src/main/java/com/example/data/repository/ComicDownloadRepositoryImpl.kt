@@ -262,6 +262,26 @@ class ComicDownloadRepositoryImpl(
     runCatching { ComicDownloadQueuePump.pump(downloadDao, workManager) }
   }
 
+  override suspend fun clearAllDownloads() {
+    // Pause everything first so the pump cannot start the next
+    // chapter while folders are being deleted, then wait for
+    // each worker to go quiet before removing its folder.
+    val rows = downloadDao.getAllOnce()
+    if (rows.isEmpty()) return
+    runCatching { pauseAllDownloads() }
+    rows.forEach { row ->
+      awaitWorkerQuiescence(row.id)
+      val dir = row.localDirPath?.let(::File)
+        ?: ComicDownloadStore.chapterDir(
+          appContext.filesDir,
+          row.comicId,
+          row.chapterId,
+        )
+      if (dir.exists()) ComicDownloadStore.deleteChapterDir(dir)
+      downloadDao.deleteById(row.id)
+    }
+  }
+
   override suspend fun deleteCompletedDownloads() {
     val completed = downloadDao.getByStatus(DownloadStatus.COMPLETED.raw)
     completed.forEach { row ->
