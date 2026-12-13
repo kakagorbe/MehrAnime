@@ -1,5 +1,6 @@
 package com.example.domain.repository
 
+import com.example.data.remote.adult.SexVideoFeedKind
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.streaming.ResolvedStreamsResult
 import com.example.data.remote.streaming.StreamAudioType
@@ -49,6 +50,10 @@ interface AnimeRepository {
     // section simply hides those rows.
     val sexVideoTrending: List<Anime> = emptyList(),
     val sexVideoNewest: List<Anime> = emptyList(),
+    // fix235: top-rated sex-video row — same sources merged by
+    // rating. Empty when that feed returns nothing — the row
+    // hides like the others.
+    val sexVideoTopRated: List<Anime> = emptyList(),
     // 1.0.40: "full video 18+" row — FreePornVideos ONLY, its latest
     // feed filtered to the site's own "Full Video" cards. Empty when
     // that feed returns nothing — the row hides like the others.
@@ -167,12 +172,12 @@ interface AnimeRepository {
 
   /**
    * 1.0.36: one sex-video feed page for a «مشاهده همه» section
-   * page — [trending] picks most-viewed, otherwise newest-first.
-   * Page 1 is what the home rows show; later pages keep coming
-   * while [SexVideoFeedPage.hasMore] is true.
+   * page — [kind] picks most-viewed, newest-first or (fix235)
+   * top-rated. Page 1 is what the home rows show; later pages
+   * keep coming while [SexVideoFeedPage.hasMore] is true.
    */
   suspend fun getSexVideoFeedPage(
-    trending: Boolean,
+    kind: SexVideoFeedKind,
     page: Int,
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
