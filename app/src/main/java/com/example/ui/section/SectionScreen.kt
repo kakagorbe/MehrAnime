@@ -140,6 +140,7 @@ fun SectionScreen(
       SectionKind.ADULTS_NEWEST -> stringResource(R.string.adults_newest)
       SectionKind.SEXVIDEO_TRENDING -> stringResource(R.string.sex_video_trending)
       SectionKind.SEXVIDEO_NEWEST -> stringResource(R.string.sex_video_newest)
+      SectionKind.SEXVIDEO_TOP_RATED -> stringResource(R.string.sex_video_top_rated)
       SectionKind.SEXVIDEO_FULL_VIDEO -> stringResource(R.string.sex_video_full_video)
       SectionKind.SEXVIDEO_BRAZZERS -> stringResource(R.string.sex_video_brazzers)
       SectionKind.ANIMATION -> stringResource(R.string.animation_title)
@@ -264,6 +265,7 @@ fun SectionScreen(
               viewModel.kind == SectionKind.ANIMATION ||
                 viewModel.kind == SectionKind.SEXVIDEO_TRENDING ||
                 viewModel.kind == SectionKind.SEXVIDEO_NEWEST ||
+                viewModel.kind == SectionKind.SEXVIDEO_TOP_RATED ||
                 viewModel.kind == SectionKind.SEXVIDEO_FULL_VIDEO ||
                 viewModel.kind == SectionKind.SEXVIDEO_BRAZZERS
             ) {
