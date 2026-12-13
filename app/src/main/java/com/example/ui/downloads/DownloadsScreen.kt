@@ -77,6 +77,7 @@ import com.example.R
 import com.example.data.download.detectContainerOf
 import com.example.data.download.extractPersianSidecar
 import com.example.data.download.findSubtitleSidecar
+import com.example.data.remote.streaming.SourceIds
 import com.example.data.remote.streaming.StreamingSource
 import com.example.domain.model.DownloadExportFailure
 import com.example.domain.model.DownloadExportResult
@@ -109,10 +110,11 @@ fun DownloadsScreen(
   // (offline, at its saved page).
   onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit =
     { _, _, _ -> },
-  // fix227: live adults-gate check. Comic downloads are adult
-  // content: while the gate is locked their titles/covers never
-  // render here and the reader never opens from this tab. Video
-  // downloads are untouched. Default locked (safe).
+  // fix227 + fix228: live adults-gate check. Comic downloads
+  // AND adult video downloads are adult content: while the
+  // gate is locked their titles/covers never render here and
+  // nothing adult plays, shares or exports from this tab.
+  // Default locked (safe).
   isAdultUnlocked: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
@@ -179,7 +181,27 @@ fun DownloadsScreen(
     }
   }
 
+  // fix228: an adult video download (hentai / film 18+ /
+  // animation id ranges). Locked gate = generic locked row
+  // only, and every play/share/export tap re-checks live.
+  fun isAdultDownload(item: DownloadItem): Boolean {
+    val kind = SourceIds.kindOf(item.animeId)
+    return kind == SourceIds.SourceKind.HANIME ||
+      kind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+      kind == SourceIds.SourceKind.ANIMATION ||
+      kind == SourceIds.SourceKind.SEXVIDEO
+  }
+
+  fun adultGateBlocks(item: DownloadItem): Boolean {
+    if (isAdultDownload(item) && !isAdultUnlocked()) {
+      adultGateOpen = false
+      return true
+    }
+    return false
+  }
+
   fun playDownloadedItem(item: DownloadItem) {
+    if (adultGateBlocks(item)) return
     val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
     if (file == null) {
       // Missing file: do not just toast and leave a stale COMPLETED row —
@@ -272,6 +294,7 @@ fun DownloadsScreen(
   // its sidecar lazily here (on Dispatchers.IO); a failure plays the
   // video alone, like before.
   fun playWithExternalPlayer(item: DownloadItem) {
+    if (adultGateBlocks(item)) return
     val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
     if (file == null) {
       missingFileItem = item
@@ -328,6 +351,7 @@ fun DownloadsScreen(
   // here (on Dispatchers.IO); a failure shares the video alone, like
   // before. A sidecar that already exists shares at once, with no wait.
   fun shareDownloadedFile(item: DownloadItem) {
+    if (adultGateBlocks(item)) return
     val file = item.localFilePath?.let(::File)?.takeIf { it.exists() }
     if (file == null) {
       missingFileItem = item
@@ -349,12 +373,15 @@ fun DownloadsScreen(
   // 1.0.20 (Glass): live blurred poster behind downloads — first
   // downloaded cover (completed first, then downloading / paused /
   // failed); null (plain Glass colour) while loading or empty.
+  // fix228: the blurred background poster follows the gate too
+  // — no adult cover behind the tab while locked.
+  val posterCandidates =
+    uiState.completed + uiState.downloading + uiState.queued +
+      uiState.paused + uiState.failed
   val downloadsPosterUrl =
-    uiState.completed.firstOrNull()?.coverImageUrl
-      ?: uiState.downloading.firstOrNull()?.coverImageUrl
-      ?: uiState.queued.firstOrNull()?.coverImageUrl
-      ?: uiState.paused.firstOrNull()?.coverImageUrl
-      ?: uiState.failed.firstOrNull()?.coverImageUrl
+    posterCandidates
+      .firstOrNull { adultGateOpen || !isAdultDownload(it) }
+      ?.coverImageUrl
   val downloadsListState = rememberStableLazyListState("downloads_scroll")
   GlassBackground(
     posterUrl = downloadsPosterUrl,
@@ -514,6 +541,9 @@ fun DownloadsScreen(
             )
           }
           items(items = uiState.downloading, key = { it.id }) { item ->
+            if (isAdultDownload(item) && !adultGateOpen) {
+              LockedAdultDownloadRow()
+            } else {
             DownloadItemCard(
               item = item,
               onPause = { viewModel.pauseDownload(item.id) },
@@ -522,9 +552,14 @@ fun DownloadsScreen(
               onPlayCompleted = { playDownloadedItem(item) },
               onPlayExternal = { playWithExternalPlayer(item) },
               onShareFile = { shareDownloadedFile(item) },
-              onExport = { viewModel.exportDownload(item.id) },
+              onExport = {
+                if (!adultGateBlocks(item)) {
+                  viewModel.exportDownload(item.id)
+                }
+              },
               isExporting = item.id in exportingIds,
             )
+            }
           }
         }
 
@@ -533,6 +568,9 @@ fun DownloadsScreen(
         // counts as 1, so the first waiter is 2).
         if (uiState.queued.isNotEmpty()) {
           itemsIndexed(items = uiState.queued, key = { _, item -> item.id }) { index, item ->
+            if (isAdultDownload(item) && !adultGateOpen) {
+              LockedAdultDownloadRow()
+            } else {
             DownloadItemCard(
               item = item,
               // 1.0.68: place in line = active downloads + position
@@ -549,9 +587,14 @@ fun DownloadsScreen(
               onPlayCompleted = { playDownloadedItem(item) },
               onPlayExternal = { playWithExternalPlayer(item) },
               onShareFile = { shareDownloadedFile(item) },
-              onExport = { viewModel.exportDownload(item.id) },
+              onExport = {
+                if (!adultGateBlocks(item)) {
+                  viewModel.exportDownload(item.id)
+                }
+              },
               isExporting = item.id in exportingIds,
             )
+            }
           }
         }
 
@@ -563,6 +606,9 @@ fun DownloadsScreen(
             )
           }
           items(items = uiState.paused, key = { it.id }) { item ->
+            if (isAdultDownload(item) && !adultGateOpen) {
+              LockedAdultDownloadRow()
+            } else {
             DownloadItemCard(
               item = item,
               // 1.0.69d: paused rows are selectable and movable too
@@ -576,9 +622,14 @@ fun DownloadsScreen(
               onPlayCompleted = { playDownloadedItem(item) },
               onPlayExternal = { playWithExternalPlayer(item) },
               onShareFile = { shareDownloadedFile(item) },
-              onExport = { viewModel.exportDownload(item.id) },
+              onExport = {
+                if (!adultGateBlocks(item)) {
+                  viewModel.exportDownload(item.id)
+                }
+              },
               isExporting = item.id in exportingIds,
             )
+            }
           }
         }
 
@@ -590,6 +641,9 @@ fun DownloadsScreen(
             )
           }
           items(items = uiState.failed, key = { it.id }) { item ->
+            if (isAdultDownload(item) && !adultGateOpen) {
+              LockedAdultDownloadRow()
+            } else {
             DownloadItemCard(
               item = item,
               onPause = { viewModel.pauseDownload(item.id) },
@@ -598,9 +652,14 @@ fun DownloadsScreen(
               onPlayCompleted = { playDownloadedItem(item) },
               onPlayExternal = { playWithExternalPlayer(item) },
               onShareFile = { shareDownloadedFile(item) },
-              onExport = { viewModel.exportDownload(item.id) },
+              onExport = {
+                if (!adultGateBlocks(item)) {
+                  viewModel.exportDownload(item.id)
+                }
+              },
               isExporting = item.id in exportingIds,
             )
+            }
           }
         }
 
@@ -612,6 +671,9 @@ fun DownloadsScreen(
             )
           }
           items(items = uiState.completed, key = { it.id }) { item ->
+            if (isAdultDownload(item) && !adultGateOpen) {
+              LockedAdultDownloadRow()
+            } else {
             DownloadItemCard(
               item = item,
               onPause = { viewModel.pauseDownload(item.id) },
@@ -620,9 +682,14 @@ fun DownloadsScreen(
               onPlayCompleted = { playDownloadedItem(item) },
               onPlayExternal = { playWithExternalPlayer(item) },
               onShareFile = { shareDownloadedFile(item) },
-              onExport = { viewModel.exportDownload(item.id) },
+              onExport = {
+                if (!adultGateBlocks(item)) {
+                  viewModel.exportDownload(item.id)
+                }
+              },
               isExporting = item.id in exportingIds,
             )
+            }
           }
         }
 
@@ -841,7 +908,15 @@ fun DownloadsScreen(
         },
         text = {
           Text(
-            text = stringResource(R.string.downloads_delete_confirm_msg, item.animeTitle),
+            text =
+              stringResource(
+                R.string.downloads_delete_confirm_msg,
+                if (isAdultDownload(item) && !adultGateOpen) {
+                  stringResource(R.string.adults_locked_title)
+                } else {
+                  item.animeTitle
+                },
+              ),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -937,6 +1012,49 @@ fun DownloadsScreen(
       modifier = Modifier.align(Alignment.TopCenter),
     )
   }
+  }
+}
+
+/**
+ * fix228: generic locked row for an adult video download while
+ * the gate is closed — no title, no cover, no actions (the
+ * comic section below has its own identical locked row).
+ */
+@Composable
+private fun LockedAdultDownloadRow() {
+  Surface(
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+    shape = RoundedCornerShape(18.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    border = BorderStroke(
+      1.dp,
+      MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+    ),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(16.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.Lock,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(22.dp),
+      )
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = stringResource(R.string.adults_locked_title),
+          style = MaterialTheme.typography.titleSmall,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+          text = stringResource(R.string.adults_locked_hint),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
   }
 }
 
