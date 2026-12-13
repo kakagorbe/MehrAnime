@@ -19,6 +19,7 @@ import com.example.domain.model.RelatedAnime
 import com.example.domain.model.TitleMapping
 import com.example.domain.model.WatchlistStatus
 import com.example.domain.repository.AnimeRepository
+import com.example.domain.repository.DetailsRefreshSource
 import com.example.domain.repository.DownloadRepository
 import com.example.domain.repository.EpisodeProgress
 import com.example.domain.repository.LibraryRepository
@@ -94,6 +95,18 @@ class DetailsViewModel(
   private var borrowPosterJob: Job? = null
   private var enrichDetailsJob: Job? = null
   private var enrichEpisodesJob: Job? = null
+
+  // fix232: manual «آپدیت» state — spinner + the source
+  // leg being checked, and one result event per run.
+  private val _refreshState =
+    MutableStateFlow(DetailsRefreshUiState())
+  val refreshState: StateFlow<DetailsRefreshUiState> =
+    _refreshState.asStateFlow()
+  private val _refreshResult =
+    MutableSharedFlow<DetailsRefreshResult>(extraBufferCapacity = 1)
+  val refreshResult: SharedFlow<DetailsRefreshResult> =
+    _refreshResult.asSharedFlow()
+  private var refreshJob: Job? = null
   // fix213: related/similar load in the background now.
   private var relatedSimilarJob: Job? = null
   private var libraryObserverJob: Job? = null
@@ -116,6 +129,8 @@ class DetailsViewModel(
     detailsJob?.cancel()
     borrowPosterJob?.cancel()
     enrichEpisodesJob?.cancel()
+    refreshJob?.cancel()
+    _refreshState.value = DetailsRefreshUiState()
     relatedSimilarJob?.cancel()
     detailsJob =
       viewModelScope.launch {
@@ -506,6 +521,156 @@ class DetailsViewModel(
           } ?: return@launch
         applyEnrichedEpisodes(anime.id, enriched)
       }
+  }
+
+  /**
+   * fix232: the manual «آپدیت» button — every section.
+   * Normal anime: own source re-fetched fresh first, then
+   * the forced sequential union (Filmjoo, Animex, Bolbol,
+   * AniVault). Adult sections: the repository refresh
+   * re-asks their sources forced (catalog manual / guards
+   * bypassed / episode union). The current list stays on
+   * screen the whole time; fresh rows land progressively
+   * through [applyRefreshedAnime], nothing is removed.
+   * One result event: added count + whether every leg
+   * answered.
+   */
+  fun refreshEpisodes() {
+    val current = _uiState.value as? DetailsUiState.Success ?: return
+    if (_refreshState.value.isRefreshing) return
+    val animeId = current.anime.id
+    val beforeKeys =
+      current.anime.episodes
+        .map { (it.seasonNumber ?: 1) to it.episodeNumber }
+        .toSet()
+    // The background enrich/enrich-details would only
+    // duplicate the forced walk.
+    enrichEpisodesJob?.cancel()
+    enrichDetailsJob?.cancel()
+    refreshJob =
+      viewModelScope.launch {
+        _refreshState.value =
+          DetailsRefreshUiState(isRefreshing = true)
+        var complete = true
+        try {
+          val kind = SourceIds.kindOf(animeId)
+          val isNormal =
+            kind == SourceIds.SourceKind.FILMJOO ||
+              kind == SourceIds.SourceKind.ANIMEX ||
+              kind == SourceIds.SourceKind.BOLBOL_JAN
+          if (isNormal) {
+            _refreshState.value =
+              DetailsRefreshUiState(
+                isRefreshing = true,
+                progressSource = when (kind) {
+                  SourceIds.SourceKind.FILMJOO ->
+                    DetailsRefreshSource.FILMJOO
+                  SourceIds.SourceKind.ANIMEX ->
+                    DetailsRefreshSource.ANIMEX
+                  else -> DetailsRefreshSource.BOLBOL
+                },
+              )
+            val own =
+              try {
+                animeRepository.getAnimeDetails(
+                  animeId,
+                  forceRefresh = true,
+                  seedTitle =
+                    seedTitle.takeIf { animeId == initialAnimeId },
+                )
+              } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                null
+              }
+            when (own) {
+              is NetworkResult.Success ->
+                applyRefreshedAnime(animeId, own.data)
+              else -> complete = false
+            }
+          }
+          val currentAnime =
+            (_uiState.value as? DetailsUiState.Success)
+              ?.takeIf { it.anime.id == animeId }
+              ?.anime ?: current.anime
+          val outcome =
+            animeRepository.refreshDetails(
+              currentAnime,
+              onProgress = { source ->
+                _refreshState.value =
+                  DetailsRefreshUiState(
+                    isRefreshing = true,
+                    progressSource = source,
+                  )
+              },
+              onPartial = { partial ->
+                applyRefreshedAnime(animeId, partial)
+              },
+            )
+          outcome.anime?.let { applyRefreshedAnime(animeId, it) }
+          if (!outcome.complete) complete = false
+        } catch (t: Throwable) {
+          if (t is CancellationException) throw t
+          complete = false
+        }
+        val afterKeys =
+          (_uiState.value as? DetailsUiState.Success)
+            ?.takeIf { it.anime.id == animeId }
+            ?.anime?.episodes
+            ?.map { (it.seasonNumber ?: 1) to it.episodeNumber }
+            ?.toSet()
+            ?: beforeKeys
+        _refreshState.value = DetailsRefreshUiState()
+        _refreshResult.emit(
+          DetailsRefreshResult(
+            addedCount = (afterKeys - beforeKeys).size,
+            complete = complete,
+          )
+        )
+      }
+  }
+
+  /**
+   * fix232: merge one refresh snapshot into the page —
+   * episodes union (never replace, order kept by
+   * [applyEnrichedEpisodes]) plus fresh metadata when the
+   * snapshot actually carries it (poster/description/
+   * genres/uploader/date/trailer/premium). Blank fields
+   * never erase what is shown.
+   */
+  private fun applyRefreshedAnime(animeId: Int, fresh: Anime) {
+    applyEnrichedEpisodes(animeId, fresh)
+    _uiState.update { current ->
+      if (current is DetailsUiState.Success &&
+        current.anime.id == animeId
+      ) {
+        current.copy(
+          anime =
+            current.anime.copy(
+              displayTitle =
+                fresh.displayTitle.takeIf { it.isNotBlank() }
+                  ?: current.anime.displayTitle,
+              coverImageUrl =
+                fresh.coverImageUrl?.takeIf { it.isNotBlank() }
+                  ?: current.anime.coverImageUrl,
+              description =
+                fresh.description?.takeIf { it.isNotBlank() }
+                  ?: current.anime.description,
+              genres =
+                fresh.genres.ifEmpty { current.anime.genres },
+              uploaderName =
+                fresh.uploaderName?.takeIf { it.isNotBlank() }
+                  ?: current.anime.uploaderName,
+              publishedAtUnix =
+                fresh.publishedAtUnix
+                  ?: current.anime.publishedAtUnix,
+              isTrailer = fresh.isTrailer,
+              isPremium = fresh.isPremium,
+            ),
+        )
+      } else {
+        current
+      }
+    }
   }
 
   private fun observeLibraryForAnime(animeId: Int) {
@@ -1124,4 +1289,16 @@ private data class LibrarySnapshot(
   val animeDownloads: Map<Int, DownloadItem>,
   val progressByKey: Map<Pair<Int, Int>, EpisodeProgress>,
   val highestWatched: EpisodeProgress?,
+)
+
+/** fix232: manual-refresh button state. */
+data class DetailsRefreshUiState(
+  val isRefreshing: Boolean = false,
+  val progressSource: DetailsRefreshSource? = null,
+)
+
+/** fix232: one finished manual refresh. */
+data class DetailsRefreshResult(
+  val addedCount: Int,
+  val complete: Boolean,
 )
