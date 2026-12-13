@@ -676,6 +676,7 @@
     <!-- 1.0.35: sex-video (18+ movies) -->
     <string name="sex_video_trending">فیلم‌های ۱۸+ پربازدید</string>
     <string name="sex_video_newest">تازه‌ترین فیلم‌های ۱۸+</string>
+    <string name="sex_video_top_rated">برترین فیلم‌های ۱۸+</string>
     <string name="sex_video_full_video">full video 18+</string>
     <string name="sex_video_brazzers">Brazzers</string>
     <string name="adult_search_tab_hentai">هنتای</string>
