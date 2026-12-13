@@ -1112,7 +1112,14 @@ class SexVideoResolver(
    * is instant. Returns the updated Anime, or null when
    * nothing new was learned. Never throws except cancellation.
    */
-  suspend fun enrichDetails(domainId: Int): Anime? {
+  suspend fun enrichDetails(
+    domainId: Int,
+    // fix232: manual «آپدیت» — enrich even a complete
+    // card, walk every other source, refresh poster/specs
+    // from proven duplicates, and return the card even
+    // when nothing changed (the completeness signal).
+    forceRefresh: Boolean = false,
+  ): Anime? {
     return try {
       val item = lookup(domainId) ?: run {
         val seen = synchronized(lastSeenLock) { lastSeenAnime[domainId] }
@@ -1123,14 +1130,23 @@ class SexVideoResolver(
       // source (sequential, identity-proven, blacklist-
       // checked) fills only the empty fields. Original id,
       // title, source and page URL never move.
-      var enriched = apiClient.fetchVideoDetails(item) ?: item
-      if (enriched.description.isNullOrBlank() ||
+      val ownFresh = apiClient.fetchVideoDetails(item)
+      var enriched = ownFresh ?: item
+      if (forceRefresh ||
+        enriched.description.isNullOrBlank() ||
         enriched.tags.isEmpty() ||
         enriched.thumbUrl.isNullOrBlank()
       ) {
-        enriched = enrichFromDuplicate(enriched) ?: enriched
+        enriched =
+          enrichFromDuplicate(enriched, forceRefresh) ?: enriched
       }
-      if (enriched == item) return null
+      if (enriched == item && !forceRefresh) return null
+      // fix232: forced but nothing answered at all (own
+      // page down, no duplicate filled anything) — null,
+      // so the UI honestly says the check did not finish.
+      if (forceRefresh && enriched == item && ownFresh == null) {
+        return null
+      }
       register(enriched)
       saveRegistryToDisk()
       DiagLogger.log(
@@ -1164,6 +1180,7 @@ class SexVideoResolver(
    */
   private suspend fun enrichFromDuplicate(
     item: SexVideoItem,
+    forceRefresh: Boolean = false,
   ): SexVideoItem? {
     val title = item.title.trim()
     if (title.isBlank() ||
@@ -1176,7 +1193,10 @@ class SexVideoResolver(
     var current = item
     for (source in SexVideoSource.entries) {
       if (source == item.source) continue
-      if (!current.description.isNullOrBlank() &&
+      // fix232: forced refresh walks every source; the
+      // background path still stops once complete.
+      if (!forceRefresh &&
+        !current.description.isNullOrBlank() &&
         current.tags.isNotEmpty() &&
         !current.thumbUrl.isNullOrBlank()
       ) {
@@ -1212,26 +1232,55 @@ class SexVideoResolver(
         continue
       }
       val mergedTags =
-        if (current.tags.isEmpty()) {
+        if (forceRefresh) {
+          AnimationBlacklist.cleanTags(current.tags + duplicate.tags)
+        } else if (current.tags.isEmpty()) {
           AnimationBlacklist.cleanTags(duplicate.tags)
         } else {
           current.tags
         }
       if (AnimationBlacklist.isBlockedTags(mergedTags)) continue
+      // fix232: forced refresh takes the proven duplicate's
+      // fresh poster/specs when present; background only
+      // fills empty fields. Id/title/source/pageUrl and
+      // the blacklist checks above never move.
       current =
         current.copy(
           thumbUrl =
-            current.thumbUrl?.takeIf { it.isNotBlank() }
-              ?: apiClient.validThumbUrl(duplicate.thumbUrl),
+            if (forceRefresh) {
+              apiClient.validThumbUrl(duplicate.thumbUrl)
+                ?: current.thumbUrl?.takeIf { it.isNotBlank() }
+            } else {
+              current.thumbUrl?.takeIf { it.isNotBlank() }
+                ?: apiClient.validThumbUrl(duplicate.thumbUrl)
+            },
           description =
-            current.description?.takeIf { it.isNotBlank() }
-              ?: duplicate.description?.takeIf { it.isNotBlank() },
+            if (forceRefresh) {
+              duplicate.description?.takeIf { it.isNotBlank() }
+                ?: current.description?.takeIf { it.isNotBlank() }
+            } else {
+              current.description?.takeIf { it.isNotBlank() }
+                ?: duplicate.description?.takeIf { it.isNotBlank() }
+            },
           tags = mergedTags,
-          uploader = current.uploader ?: duplicate.uploader,
+          uploader =
+            if (forceRefresh) {
+              duplicate.uploader ?: current.uploader
+            } else {
+              current.uploader ?: duplicate.uploader
+            },
           publishedAtUnix =
-            current.publishedAtUnix ?: duplicate.publishedAtUnix,
+            if (forceRefresh) {
+              duplicate.publishedAtUnix ?: current.publishedAtUnix
+            } else {
+              current.publishedAtUnix ?: duplicate.publishedAtUnix
+            },
           durationSeconds =
-            current.durationSeconds ?: duplicate.durationSeconds,
+            if (forceRefresh) {
+              duplicate.durationSeconds ?: current.durationSeconds
+            } else {
+              current.durationSeconds ?: duplicate.durationSeconds
+            },
           views = maxOf(current.views, duplicate.views),
         )
     }
