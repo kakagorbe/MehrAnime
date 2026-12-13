@@ -30,7 +30,10 @@ import okhttp3.OkHttpClient
  * proxy in this round's probe.
  *
  * Routes: newest `/kai?page=N` (24/page; page 1 also carries a
- * five-card popular strip, deduplicated by id), popular
+ * five-card popular strip before the newest cards — fix234
+ * drops that strip on the plain newest first page only, so
+ * months-old popular cards never pose as newest; the popular,
+ * genre, language and search routes keep every card), popular
  * `/popular?page=N` (real most-liked order), genre
  * `/tag/<slug>?page=N` and language `/language/english|japanese`
  * (both take a real `sort=popular`), text search
@@ -142,7 +145,16 @@ class ThreeHentaiToComicClient(
         return NetworkResult.Success(it, fromCache = true)
       }
       val html = okHttpClient.fetchComicHtml(url)
-      var items = parseCards(html)
+      // fix234: the popular strip rides only the plain newest
+      // first page (/kai with no query, genre or language).
+      // Every other route — popular above all — is untouched.
+      val plainNewestFirstPage =
+        page == 1 &&
+          filters.sort == ComicSort.NEWEST &&
+          filters.query.isBlank() &&
+          filters.genres.isEmpty() &&
+          filters.language == null
+      var items = parseCards(html, plainNewestFirstPage)
       if (filters.genres.isNotEmpty() && filters.query.isNotBlank()) {
         val query = filters.query.trim()
         items = items.filter { it.title.contains(query, ignoreCase = true) }
@@ -349,14 +361,55 @@ class ThreeHentaiToComicClient(
   /**
    * Cards are `doujin` blocks with numeric data-tags (no names,
    * so no card-level blacklist test exists here), a cover thumb
-   * on the image host and a language flag on the title. The
-   * /kai page-1 popular strip repeats in the newest list, so
-   * ids are deduplicated within the page.
+   * on the image host and a language flag on the title. Ids are
+   * deduplicated within the page.
+   *
+   * fix234: on the plain newest first page the first five
+   * cards are a popular strip (live-checked 2026-12-13: about
+   * seven months old, real newest starts at card six), so
+   * they are dropped — but only with strip evidence, never
+   * blindly: a strip card repeating in the newest list below,
+   * or at least four of the five carrying gallery ids below
+   * the sixth card's id (ids grow with upload order here, and
+   * an old popular strip sits far below the newest card). If
+   * the site removes the strip, the first five are the real
+   * newest five with ids above the sixth and nothing is
+   * dropped. A dropped strip card that also appears in the
+   * newest list keeps its newest-list occurrence.
    */
-  private fun parseCards(html: String): List<ComicSummary> {
+  private fun parseCards(
+    html: String,
+    dropPopularStrip: Boolean,
+  ): List<ComicSummary> {
+    val matches = CARD_REGEX.findAll(html).toList()
+    val stripSize =
+      if (dropPopularStrip && matches.size > POPULAR_STRIP_SIZE) {
+        val strip = matches.take(POPULAR_STRIP_SIZE)
+        val rest = matches.drop(POPULAR_STRIP_SIZE)
+        val restIds = rest.map { it.groupValues[2] }.toSet()
+        val repeats =
+          strip.any { it.groupValues[2] in restIds }
+        val sixthId = rest.first().groupValues[2].toLongOrNull()
+        val belowSixth =
+          if (sixthId == null) {
+            0
+          } else {
+            strip.count {
+              (it.groupValues[2].toLongOrNull() ?: Long.MAX_VALUE) <
+                sixthId
+            }
+          }
+        if (repeats || belowSixth >= POPULAR_STRIP_SIZE - 1) {
+          POPULAR_STRIP_SIZE
+        } else {
+          0
+        }
+      } else {
+        0
+      }
     val items = ArrayList<ComicSummary>()
     val seen = HashSet<String>()
-    for (match in CARD_REGEX.findAll(html)) {
+    for (match in matches.drop(stripSize)) {
       val sourceKey = match.groupValues[2]
       if (!seen.add(sourceKey)) continue
       val title = comicDecodeEntities(match.groupValues[6]).trim()
@@ -553,6 +606,7 @@ class ThreeHentaiToComicClient(
   companion object {
     const val GALLERY_CHAPTER_ID = "gallery"
     private const val BASE = "https://3hentai.to"
+    private const val POPULAR_STRIP_SIZE = 5
     private const val CACHE_TTL_MS = 5L * 60L * 1000L
     private const val GENRE_CACHE_TTL_MS = 30L * 60L * 1000L
     private const val CACHE_MAX_ENTRIES = 24
