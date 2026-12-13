@@ -148,6 +148,8 @@ fun HomeScreen(
   val sexVideoBrazzersTitle = stringResource(R.string.sex_video_brazzers)
   val comicsTitle = stringResource(R.string.comics_title)
   val animationTitle = stringResource(R.string.animation_title)
+  val animationNewestTitle =
+    stringResource(R.string.animation_newest_title)
   val genreResultsPrefix = stringResource(R.string.genre_results_prefix)
   val selectedGenreLabel =
     uiState.selectedGenre.customLabel
@@ -550,6 +552,7 @@ fun HomeScreen(
             onOpenAdultsSection = { kind -> onNavigateToSection(kind, "") },
             comicsTitle = comicsTitle,
             animationTitle = animationTitle,
+            animationNewestTitle = animationNewestTitle,
             onOpenComicsSection = onOpenComicsSection,
             onOpenComicDetails = onOpenComicDetails,
           )
