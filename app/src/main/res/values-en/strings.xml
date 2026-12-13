@@ -71,6 +71,10 @@
     <string name="action_retry">Retry</string>
     <string name="home_empty_message">No anime found in this category.</string>
     <string name="home_error_title">Error loading data</string>
+    <string name="home_error_vpn_on">The anime home does not load with a VPN on; turn the VPN off and try again</string>
+    <string name="home_error_vpn_unknown">If your VPN is on, turn it off; if it is off, turn it on and try again</string>
+    <string name="adults_locked_title">Adults section is locked</string>
+    <string name="adults_locked_hint">To see this section, unlock it with the password from the library first</string>
     <string name="episode_prefix">Episode</string>
     <string name="genre_all">All</string>
     <string name="country_all">All countries</string>
@@ -790,6 +794,7 @@
     <string name="comic_downloads_delete_completed_title">Delete finished comic downloads?</string>
     <string name="comic_downloads_delete_completed_msg">%1$s downloaded chapters and their pages will be deleted. Active, queued and paused downloads are untouched.</string>
     <string name="comic_download_completed_msg">Comic chapter downloaded and ready to read offline</string>
+    <string name="comic_download_notification_title">Comic download</string>
     <string name="comic_download_failed">Chapter download failed</string>
     <string name="comic_download_failed_pages">Some pages did not download; resuming fetches only those</string>
     <string name="comic_download_failed_resolve">This chapter pages could not be loaded; check the connection or VPN</string>
