@@ -14,6 +14,7 @@ import com.example.data.remote.streaming.TitleNormalizer
 import com.example.data.remote.streaming.normalizeQualityLabel
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
+import com.example.domain.repository.DetailsRefreshSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -201,7 +202,7 @@ data class HentaiFallbackEntry(
 )
 
 class AdultResolver(
-  private val hanime: HanimeApiClient,
+  internal val hanime: HanimeApiClient,
   private val watchHentai: WatchHentaiApiClient,
   private val signer: HanimeWebSigner?,
   // 1.0.25: nullable so a missing client degrades gracefully — the
@@ -768,8 +769,21 @@ class AdultResolver(
     return out
   }
 
+  /** fix232: position-wise union; known non-blank wins. */
+  private fun unionEpisodeList(
+    known: List<String>,
+    fresh: List<String>,
+  ): List<String> {
+    val size = maxOf(known.size, fresh.size)
+    return (0 until size).map { index ->
+      known.getOrNull(index)?.takeIf { it.isNotBlank() }
+        ?: fresh.getOrNull(index).orEmpty()
+    }
+  }
+
   private suspend fun fetchAnimationDetails(
     entry: HentaiFallbackEntry,
+    forceRefresh: Boolean = false,
   ): NetworkResult<Anime> {
     val client = animation
       ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
@@ -785,13 +799,27 @@ class AdultResolver(
           tags = item.tags.ifEmpty { entry.tags },
           publishedAtUnix = item.publishedAtUnix ?: entry.publishedAtUnix,
           description = item.description ?: entry.description,
-          episodePageUrls = result.data.episodePageUrls.ifEmpty { entry.episodePageUrls },
-          episodeTitles = result.data.episodeTitles.ifEmpty { entry.episodeTitles },
+          // fix232: episode UNION by position (known URL
+          // wins its number, the fresh list extends it),
+          // not fill-only-when-empty.
+          episodePageUrls = unionEpisodeList(
+            entry.episodePageUrls, result.data.episodePageUrls,
+          ),
+          episodeTitles = unionEpisodeList(
+            entry.episodeTitles, result.data.episodeTitles,
+          ),
           detailsEnriched = true)
         val effective = registerFallback(enriched)
         saveFallbackRegistryToDisk()
         val merged =
-          crossMergeEntryDetails(effective) ?: effective
+          if (forceRefresh ||
+            effective.episodePageUrls.size <= 1
+          ) {
+            crossMergeEntryDetails(effective, forceRefresh)
+              ?: effective
+          } else {
+            crossMergeEntryDetails(effective) ?: effective
+          }
         NetworkResult.Success(merged.toAnime())
       }
       is NetworkResult.Error ->
@@ -802,7 +830,8 @@ class AdultResolver(
         ) {
           NetworkResult.Error(result.failure)
         } else {
-          val merged = crossMergeEntryDetails(entry) ?: entry
+          val merged =
+            crossMergeEntryDetails(entry, forceRefresh) ?: entry
           NetworkResult.Success(merged.toAnime())
         }
     }
@@ -1150,9 +1179,12 @@ class AdultResolver(
   }
 
   /** fix209 workB: details enrich (see [SexVideoResolver.enrichDetails]). */
-  suspend fun enrichSexVideoDetails(domainId: Int): Anime? {
+  suspend fun enrichSexVideoDetails(
+    domainId: Int,
+    forceRefresh: Boolean = false,
+  ): Anime? {
     return try {
-      sexVideo?.enrichDetails(domainId)
+      sexVideo?.enrichDetails(domainId, forceRefresh)
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
@@ -1171,7 +1203,13 @@ class AdultResolver(
     }
   }
 
-  suspend fun fetchDetails(animeId: Int): NetworkResult<Anime> {
+  suspend fun fetchDetails(
+    animeId: Int,
+    // fix232: manual «آپدیت» — catalog manual, guards
+    // bypassed, episodes unioned (see AdultCrossFallback).
+    forceRefresh: Boolean = false,
+    onProgress: ((DetailsRefreshSource) -> Unit)? = null,
+  ): NetworkResult<Anime> {
     return try {
       // 1.0.59: a fallback-only title has no Hanime catalog id — the
       // registry owns it (see searchFallbackRows). Unknown registry
@@ -1188,16 +1226,26 @@ class AdultResolver(
         if (entry.isAnimation != SourceIds.isAnimationId(animeId)) {
           return NetworkResult.Error(NetworkFailure.NotFound())
         }
-        if (entry.isAnimation) return fetchAnimationDetails(entry)
-        return hentaiEntryDetails(entry)
+        if (entry.isAnimation) {
+          onProgress?.invoke(
+            DetailsRefreshSource.ANIMATION_SOURCES,
+          )
+          return fetchAnimationDetails(entry, forceRefresh)
+        }
+        onProgress?.invoke(DetailsRefreshSource.HENTAI_SOURCES)
+        return hentaiEntryDetails(entry, forceRefresh)
       }
       val rawId =
         SourceIds.hanimeId(animeId)
           ?: return NetworkResult.Error(NetworkFailure.NotFound())
-      val item = findItem(rawId)
+      onProgress?.invoke(DetailsRefreshSource.HANIME)
+      val item = findItem(rawId, forceRefresh)
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
+      val grouped =
+        groupedAnimeFor(item, forceRefresh) ?: item.toAnime()
+      onProgress?.invoke(DetailsRefreshSource.HENTAI_SOURCES)
       NetworkResult.Success(
-        mergeWpIntoHentaiAnime(groupedAnimeFor(item) ?: item.toAnime()),
+        mergeWpIntoHentaiAnime(grouped, forceRefresh),
       )
     } catch (e: CancellationException) {
       throw e
@@ -1206,140 +1254,8 @@ class AdultResolver(
     }
   }
 
-  /**
-   * 1.0.29: the grouped [Anime] for [item], or null when the item is
-   * alone in its group (or the catalog cannot be read — the caller
-   * then falls back to the single-episode [HanimeItem.toAnime]).
-   *
-   * Group key = cleaned base title + series slug stem (see
-   * [adultGroupKey]): two catalog items merge ONLY when both agree.
-   * Known risks, documented not hidden:
-   * - [parseEpisodeNumber] defaults to 1 for a slug with no trailing
-   *   number, so two number-less items would collide at episode 1;
-   *   the requested item wins the tie and the other is dropped, so
-   *   the episode list never carries a duplicate number (and when
-   *   the dedupe leaves a single episode, the group is abandoned
-   *   entirely — the old single-episode page).
-   * - two genuinely different series could share a stripped base
-   *   name ("X" vs "X 2" is a sequel, but "X" the remake vs "X" the
-   *   original is not) — the slug-stem half of the key is the guard:
-   *   different series have different slugs, so they only merge when
-   *   both the name AND the slug stem agree, which is the same
-   *   series' episode numbering in practice. When in doubt the key
-   *   does not match and the titles stay separate (a missed group is
-   *   the old single-episode page; a wrong group would play the wrong
-   *   video).
-   *
-   * The grouped title is the CLEANED base title (the display
-   * cleaning of 1.0.29, [TitleCleaner.cleanTitleForDisplay]) — the
-   * 1.0.24 identity proof still passes because the served title is
-   * the episode item's raw name, which contains the cleaned base
-   * (contains leg, 0.9, either direction).
-   */
-  private suspend fun groupedAnimeFor(item: HanimeItem): Anime? {
-    val items = catalogItems() ?: return null
-    val key = adultGroupKey(item)
-    val group = items.filter { adultGroupKey(it) == key }
-    if (group.size < 2) return null
-    val domainId = SourceIds.hanimeDomainId(item.id)
-    val episodes =
-      group
-        .sortedWith(
-          compareBy<HanimeItem> { parseEpisodeNumber(it.slug) }
-            // A number collision (number-less slugs default to 1):
-            // the item the user opened wins, then the most-viewed.
-            .thenByDescending { if (it.id == item.id) 1 else 0 }
-            .thenByDescending { it.views },
-        )
-        .distinctBy { parseEpisodeNumber(it.slug) }
-        .map { grouped ->
-          Episode(
-            animeId = domainId,
-            episodeNumber = parseEpisodeNumber(grouped.slug),
-            // Same as Animex: no per-episode title is known, so the
-            // title stays blank and the UI shows the episode number.
-            title = "",
-          )
-        }
-    if (episodes.size < 2) return null
-    val cleanTitle = TitleCleaner.cleanTitleForDisplay(item.name)
-    val base = item.toAnime()
-    return base.copy(
-      displayTitle = cleanTitle.ifBlank { item.name },
-      romajiTitle = cleanTitle.ifBlank { item.name },
-      synonyms =
-        group.map { it.name }.filter { it.isNotBlank() }.distinct(),
-      episodes = episodes,
-      episodesCount = episodes.size,
-    )
-  }
-
-  /**
-   * 1.0.29: grouping key for one catalog item — the cleaned base
-   * title (normalized for comparison) plus the series slug stem.
-   * The stem is the slug with its trailing episode number removed
-   * ("ane-wa-yanmama-junyuu-chuu-1" -> "ane-wa-yanmama-junyuu-chuu");
-   * a slug with no trailing number is its own stem. Both halves must
-   * agree for two items to merge (see [groupedAnimeFor]).
-   */
-  private fun adultGroupKey(item: HanimeItem): String {
-    val base =
-      TitleNormalizer.normalizeSearchText(
-        TitleCleaner.cleanTitleForDisplay(item.name),
-      )
-    return base + "|" + seriesSlugStem(item.slug)
-  }
-
-  /** Slug minus a trailing "-N" episode number; the slug itself when it has none. */
-  private fun seriesSlugStem(slug: String): String {
-    val trimmed = slug.trim()
-    val withoutNumber = Regex("-(\\d+)$").replace(trimmed, "")
-    return withoutNumber.ifBlank { trimmed }
-  }
-
-  /**
-   * 1.0.29: the whole Hanime catalog from the in-memory cache when
-   * present, else one cached-or-live fetch (same 30-min cache as
-   * [searchCatalog]). Null when the catalog cannot be read — the
-   * caller falls back to the single item it already has.
-   */
-  internal suspend fun catalogItems(): List<HanimeItem>? {
-    return try {
-      // fix212: through fetchCatalog, never the raw memory copy
-      // — a stale catalog answers at once AND triggers the SWR
-      // background refresh, so opening details can no longer
-      // freeze the episode group at an hours-old catalog.
-      when (val result = hanime.fetchCatalog()) {
-        is NetworkResult.Success -> result.data
-        is NetworkResult.Error -> null
-      }
-    } catch (e: CancellationException) {
-      throw e
-    } catch (_: Exception) {
-      null
-    }
-  }
-
-  /**
-   * 1.0.29: the catalog item for one episode of a grouped title: same
-   * group key as [baseItem] (see [adultGroupKey]) and the requested
-   * episode number parsed from its slug. Null when the catalog cannot
-   * be read or no such item exists — the caller falls back to the
-   * base item (the old behaviour) rather than failing the resolve.
-   * The 1.0.24 proofs are unchanged: the Hanime handshake still uses
-   * the picked item's slug, and the fallbacks still prove the title
-   * (0.80) AND the episode number.
-   */
-  private suspend fun itemForGroupedEpisode(
-    baseItem: HanimeItem,
-    episodeNumber: Int,
-  ): HanimeItem? {
-    val items = catalogItems() ?: return null
-    val key = adultGroupKey(baseItem)
-    return items
-      .filter { adultGroupKey(it) == key && parseEpisodeNumber(it.slug) == episodeNumber }
-      .maxByOrNull { it.views }
-  }
+  // fix232: Hanime grouping/catalog moved to
+  // AdultCrossFallback (payload cap).
 
   /**
    * 1.0.23: adults search — client-side search over the live Hanime
@@ -2989,11 +2905,18 @@ class AdultResolver(
     }
   }
 
-  private suspend fun findItem(rawId: Int): HanimeItem? {
+  private suspend fun findItem(
+    rawId: Int,
+    forceRefresh: Boolean = false,
+  ): HanimeItem? {
     return try {
       // fix212: same SWR trigger as catalogItems — details must
       // not read an arbitrarily old memory catalog in silence.
-      when (val result = hanime.fetchCatalog()) {
+      // fix232: manual refresh reads the catalog manually.
+      val catalog =
+        if (forceRefresh) hanime.fetchCatalogManual()
+        else hanime.fetchCatalog()
+      when (val result = catalog) {
         is NetworkResult.Success -> result.data.firstOrNull { it.id == rawId }
         is NetworkResult.Error -> null
       }
@@ -3004,7 +2927,7 @@ class AdultResolver(
     }
   }
 
-  private fun HanimeItem.toAnime(): Anime {
+  internal fun HanimeItem.toAnime(): Anime {
     val domainId = SourceIds.hanimeDomainId(id)
     return Anime(
       id = domainId,
@@ -3031,7 +2954,7 @@ class AdultResolver(
     )
   }
 
-  private fun parseEpisodeNumber(slug: String): Int =
+  internal fun parseEpisodeNumber(slug: String): Int =
     Regex("-(\\d+)$").find(slug)?.groupValues?.getOrNull(1)?.toIntOrNull()
       ?: 1
 
