@@ -1833,19 +1833,23 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    // fix228: null = newest listing; slug = genre archive.
+    genreSlug: String? = "3d",
   ): SourcePage {
-    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    if (genreSlug == "3d" && !genre3dOnly(selected)) {
+      return SourcePage(emptyList(), 0, false)
+    }
     // Genre 3D is the intersection; selected options prove
     // themselves from detail tags, never from search relevance.
     val searchTerms = query.trim()
+    val basePath = if (genreSlug == null) "$HENTAIGASM_BASE/"
+      else "$HENTAIGASM_BASE/genre/$genreSlug/"
     val url =
       when {
-        searchTerms.isBlank() && page <= 1 -> "$HENTAIGASM_BASE/genre/3d/"
-        searchTerms.isBlank() -> "$HENTAIGASM_BASE/genre/3d/page/$page/"
-        page <= 1 ->
-          "$HENTAIGASM_BASE/genre/3d/?s=" + encodeQuery(searchTerms)
-        else ->
-          "$HENTAIGASM_BASE/genre/3d/page/$page/?s=" + encodeQuery(searchTerms)
+        searchTerms.isBlank() && page <= 1 -> basePath
+        searchTerms.isBlank() -> basePath + "page/$page/"
+        page <= 1 -> basePath + "?s=" + encodeQuery(searchTerms)
+        else -> basePath + "page/$page/?s=" + encodeQuery(searchTerms)
       }
     val html =
       try {
@@ -1872,7 +1876,8 @@ class AnimationApiClient(
       val tags =
         card.classNames()
           .filter { it.startsWith("tag-") }
-          .map { it.removePrefix("tag-").replace('-', ' ') }
+          .map { it.removePrefix("tag-").replace('-', ' ') } +
+          listOfNotNull(genreSlug?.replace('-', ' '))
       byUrl.getOrPut(pageUrl) {
         AnimationItem(
           source = StreamingSource.HENTAIGASM,
@@ -1899,19 +1904,22 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    genreSlug: String? = "3d",
   ): SourcePage {
-    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    if (genreSlug == "3d" && !genre3dOnly(selected)) {
+      return SourcePage(emptyList(), 0, false)
+    }
     // Genre 3D is the intersection; selected options prove
     // themselves from detail tags, never from search relevance.
     val searchTerms = query.trim()
+    val basePath = if (genreSlug == null) "$WATCHHENTAI_BASE/"
+      else "$WATCHHENTAI_BASE/genre/$genreSlug/"
     val url =
       when {
-        searchTerms.isBlank() && page <= 1 -> "$WATCHHENTAI_BASE/genre/3d/"
-        searchTerms.isBlank() -> "$WATCHHENTAI_BASE/genre/3d/page/$page/"
-        page <= 1 ->
-          "$WATCHHENTAI_BASE/genre/3d/?s=" + encodeQuery(searchTerms)
-        else ->
-          "$WATCHHENTAI_BASE/genre/3d/page/$page/?s=" + encodeQuery(searchTerms)
+        searchTerms.isBlank() && page <= 1 -> basePath
+        searchTerms.isBlank() -> basePath + "page/$page/"
+        page <= 1 -> basePath + "?s=" + encodeQuery(searchTerms)
+        else -> basePath + "page/$page/?s=" + encodeQuery(searchTerms)
       }
     val html =
       try {
@@ -1950,7 +1958,7 @@ class AnimationApiClient(
           title = cleanTitle(title),
           pageUrl = pageUrl,
           posterUrl = poster?.takeIf { it.startsWith("http") },
-          tags = listOf("3d"),
+          tags = listOfNotNull(genreSlug?.replace('-', ' ')),
         )
       }
     }
@@ -1968,19 +1976,22 @@ class AnimationApiClient(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
+    genreSlug: String? = "3d",
   ): SourcePage {
-    if (!genre3dOnly(selected)) return SourcePage(emptyList(), 0, false)
+    if (genreSlug == "3d" && !genre3dOnly(selected)) {
+      return SourcePage(emptyList(), 0, false)
+    }
     // Genre 3D is the intersection; selected options prove
     // themselves from detail tags, never from search relevance.
     val searchTerms = query.trim()
+    val basePath = if (genreSlug == null) "$HENTAIMAMA_BASE/"
+      else "$HENTAIMAMA_BASE/genre/$genreSlug/"
     val url =
       when {
-        searchTerms.isBlank() && page <= 1 -> "$HENTAIMAMA_BASE/genre/3d/"
-        searchTerms.isBlank() -> "$HENTAIMAMA_BASE/genre/3d/page/$page/"
-        page <= 1 ->
-          "$HENTAIMAMA_BASE/genre/3d/?s=" + encodeQuery(searchTerms)
-        else ->
-          "$HENTAIMAMA_BASE/genre/3d/page/$page/?s=" + encodeQuery(searchTerms)
+        searchTerms.isBlank() && page <= 1 -> basePath
+        searchTerms.isBlank() -> basePath + "page/$page/"
+        page <= 1 -> basePath + "?s=" + encodeQuery(searchTerms)
+        else -> basePath + "page/$page/?s=" + encodeQuery(searchTerms)
       }
     val html =
       try {
@@ -2019,7 +2030,7 @@ class AnimationApiClient(
           title = cleanTitle(title),
           pageUrl = pageUrl,
           posterUrl = poster?.takeIf { it.startsWith("http") },
-          tags = listOf("3d"),
+          tags = listOfNotNull(genreSlug?.replace('-', ' ')),
         )
       }
     }
@@ -2032,6 +2043,26 @@ class AnimationApiClient(
         if (selected.any { it.key == "3d" }) setOf("3d") else emptySet(),
     )
   }
+
+  internal suspend fun hentaiWpItems(
+    source: StreamingSource, genreSlug: String?, page: Int,
+  ): List<AnimationItem> =
+    try {
+      val result =
+        when (source) {
+          StreamingSource.HENTAIGASM -> hentaigasmPage("", emptyList(), page, genreSlug)
+          StreamingSource.WATCHHENTAI -> watchHentaiPage("", emptyList(), page, genreSlug)
+          StreamingSource.HENTAIMAMA -> hentaiMamaPage("", emptyList(), page, genreSlug)
+          else -> return emptyList()
+        }
+      result.items.filter {
+        !AnimationBlacklist.isBlockedText(it.title) &&
+          !AnimationBlacklist.isBlockedTags(it.tags) }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
 
   // ------------------------------------------------------------------
   // Details + playback. Detail tags are checked here every time;
