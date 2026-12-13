@@ -584,7 +584,10 @@ class AdultResolver(
           } else {
             item
           }
+        // fix240: merge-donated alternate posters ride onto
+        // the card; the registry entry keeps the kept poster.
         registerFallback(titled.toFallbackEntry()).toAnime()
+          .copy(posterAlternates = titled.posterAlternates)
       }
     if (saveDisk && out.isNotEmpty()) saveFallbackRegistryToDisk()
     return out
