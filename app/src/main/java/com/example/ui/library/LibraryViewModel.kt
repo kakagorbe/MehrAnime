@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 enum class LibrarySortMode {
@@ -65,6 +66,25 @@ class LibraryViewModel(
   // history. Nullable so other call sites keep compiling.
   private val comicDownloadRepository: ComicDownloadRepository? = null,
 ) : ViewModel() {
+
+  init {
+    // fix228: a subscription expiring while an adults view is
+    // open re-locks it (back to the normal lists) instead of
+    // leaving adult posters/titles on screen until the user
+    // leaves the view by hand.
+    viewModelScope.launch {
+      while (true) {
+        delay(15_000L)
+        if (_adultsView.value != LibraryAdultsView.NONE &&
+          adultPasswordStore?.isUnlockedThisSession != true
+        ) {
+          _adultsView.value = LibraryAdultsView.NONE
+          pendingAdultsView = LibraryAdultsView.NONE
+          _showAdultsPasswordDialog.value = false
+        }
+      }
+    }
+  }
 
   private val _sortMode = MutableStateFlow(LibrarySortMode.RECENTLY_ADDED)
   val sortMode: StateFlow<LibrarySortMode> = _sortMode.asStateFlow()
