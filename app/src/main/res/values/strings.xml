@@ -694,6 +694,7 @@
     <string name="comic_search_hint">جستجوی کمیک…</string>
     <string name="adults_comics_load_failed">کمیک‌ها بارگذاری نشدند</string>
     <string name="animation_title">انیمیشن</string>
+    <string name="animation_newest_title">تازه‌ترین انیمیشن‌ها</string>
     <string name="adults_animation_load_failed">انیمیشن‌ها بارگذاری نشدند</string>
     <string name="animation_style_3d">سه‌بعدی</string>
     <string name="animation_style_mmd">MMD</string>
