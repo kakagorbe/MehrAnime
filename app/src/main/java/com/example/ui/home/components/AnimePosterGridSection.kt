@@ -60,7 +60,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
 import com.example.domain.model.AnimeStatus
@@ -71,6 +70,7 @@ import com.example.ui.theme.isMangaTheme
 import com.example.ui.theme.isNeonTheme
 import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.neonBadgeGlow
+import com.example.ui.components.PosterImage
 
 /**
  * Shared poster placeholder/error/fallback painter: a flat surface tone shown
@@ -378,13 +378,13 @@ fun AnimePosterGridCard(
     ) {
       Box(modifier = Modifier.fillMaxSize()) {
         val posterPlaceholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = anime.coverImageUrl,
+        // fix230: sequential candidates — a dead poster host
+        // falls to the same item's poster from the next source.
+        PosterImage(
+          candidates = anime.posterCandidates,
           contentDescription = anime.displayTitle.ifBlank { stringResource(R.string.anime_untitled) },
           contentScale = ContentScale.Crop,
           placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier = Modifier.fillMaxSize(),
         )
 
