@@ -98,7 +98,8 @@ fun ComicDetailsScreen(
   // held hostage to the answer.
   val context = LocalContext.current
   val toastState = rememberMehrToastState()
-  // fix232: manual «آپدیت» result toast.
+  // fix232/fix233: manual «آپدیت» result toast, three
+  // states — success, no update needed, error.
   LaunchedEffect(Unit) {
     viewModel.refreshResult.collect { result ->
       when {
@@ -109,9 +110,9 @@ fun ComicDetailsScreen(
               toPersianNumber(result.addedCount),
             )
           )
-        !result.complete ->
+        result.failed ->
           toastState.show(
-            context.getString(R.string.details_refresh_incomplete),
+            context.getString(R.string.details_refresh_error),
             isError = true,
           )
         else ->
@@ -340,9 +341,13 @@ fun ComicDetailsScreen(
               DetailsRefreshButton(
                 isRefreshing = uiState.isRefreshingChapters,
                 progressText =
-                  stringResource(
-                    R.string.details_refresh_checking_comic,
-                  ),
+                  if (uiState.isRefreshingChapters) {
+                    stringResource(
+                      R.string.details_refresh_checking,
+                    )
+                  } else {
+                    null
+                  },
                 onClick = { viewModel.refreshChapters() },
                 modifier =
                   Modifier.padding(
