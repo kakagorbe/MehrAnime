@@ -65,7 +65,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.remote.common.VpnDetector
 import com.example.domain.model.Anime
@@ -94,6 +93,7 @@ import com.example.ui.navigation.SectionKind
 import com.example.ui.theme.GlassBackground
 import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.glassBackdropBlur
+import com.example.ui.components.PosterImage
 
 @Composable
 fun HomeScreen(
@@ -663,13 +663,11 @@ private fun NextUpCard(
         contentAlignment = Alignment.Center,
       ) {
         val posterPlaceholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = item.coverImageUrl,
+        PosterImage(
+          candidates = listOf(item.coverImageUrl),
           contentDescription = item.animeTitle,
           contentScale = ContentScale.Crop,
           placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier = Modifier.fillMaxSize(),
         )
         Surface(
