@@ -675,6 +675,7 @@
     <!-- 1.0.35: sex-video (18+ movies) -->
     <string name="sex_video_trending">Most viewed 18+ movies</string>
     <string name="sex_video_newest">Newest 18+ movies</string>
+    <string name="sex_video_top_rated">Top rated 18+ movies</string>
     <string name="sex_video_full_video">full video 18+</string>
     <string name="sex_video_brazzers">Brazzers</string>
     <string name="adult_search_tab_hentai">Hentai</string>
