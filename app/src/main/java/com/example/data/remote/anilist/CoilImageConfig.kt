@@ -10,6 +10,7 @@ import coil.network.HttpException
 import coil.request.ErrorResult
 import coil.size.Precision
 import com.example.R
+import com.example.data.remote.adult.CHROME_USER_AGENT
 import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.NetworkModule
 import java.io.IOException
@@ -100,10 +101,21 @@ object CoilImageConfig {
                     "https://www.redtube.com/"
                   else -> null
                 }
+              // fix240: image CDNs behind Cloudflare (live:
+              // m.porn3dx.com) 403 the default OkHttp
+              // User-Agent while serving the same poster 200
+              // to a browser UA — direct and through the
+              // worker, which forwards the UA. Every http(s)
+              // image therefore carries the same browser UA
+              // the API clients already use; the per-CDN
+              // Referer rules above ride along unchanged.
               val refererRequest =
-                if (referer != null) {
+                if (imageUrl?.startsWith("http") == true) {
                   request.newBuilder()
-                    .setHeader("Referer", referer)
+                    .setHeader("User-Agent", CHROME_USER_AGENT)
+                    .apply {
+                      if (referer != null) setHeader("Referer", referer)
+                    }
                     .build()
                 } else {
                   request
