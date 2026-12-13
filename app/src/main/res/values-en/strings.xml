@@ -826,15 +826,9 @@
     <string name="assistant_section_comic">Comic</string>
     <!-- fix232: manual details refresh -->
     <string name="details_refresh_button">Update</string>
-    <string name="details_refresh_checking_filmjoo">Filmjoo…</string>
-    <string name="details_refresh_checking_animex">Animex…</string>
-    <string name="details_refresh_checking_bolbol">Bolbol Jan…</string>
-    <string name="details_refresh_checking_anivault">AniVault…</string>
-    <string name="details_refresh_checking_main">Main source…</string>
-    <string name="details_refresh_checking_others">Other sources…</string>
-    <string name="details_refresh_checking_comic">Comic source…</string>
-    <string name="details_refresh_added">%1$s new episode(s) added</string>
-    <string name="details_refresh_chapters_added">%1$s new chapter(s) added</string>
-    <string name="details_refresh_none">Nothing new found</string>
-    <string name="details_refresh_incomplete">Check did not finish; try again</string>
+    <string name="details_refresh_checking">Checking…</string>
+    <string name="details_refresh_added">Update done; %1$s new episode(s) added</string>
+    <string name="details_refresh_chapters_added">Update done; %1$s new chapter(s) added</string>
+    <string name="details_refresh_none">No update needed; everything is up to date</string>
+    <string name="details_refresh_error">Update failed; try again</string>
 </resources>
