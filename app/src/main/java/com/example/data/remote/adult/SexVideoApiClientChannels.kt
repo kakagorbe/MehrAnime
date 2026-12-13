@@ -2,6 +2,7 @@ package com.example.data.remote.adult
 
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.streaming.TitleNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -586,9 +587,18 @@ private fun SexVideoApiClient.mergeChannelPage(
           countries.any { it.lowercase() in haystack }
       queryOk && genresOk && countriesOk
     }
+  val deduped = kept.distinctBy { it.pageUrl }
   val merged =
-    kept.distinctBy { it.pageUrl }
-      .sortedByDescending { it.views }
+    if (query.isBlank()) {
+      deduped.sortedByDescending { it.views }
+    } else {
+      // fix236: typed channel search = relevance, then fresh.
+      TitleNormalizer.rankByRelevanceThenFreshness(
+        deduped.sortedByDescending { it.views },
+        score = { TitleNormalizer.score(query, it.title) },
+        dateEpochSec = { it.publishedAtUnix },
+      )
+    }
   return SexVideoPage(
     items = cheapTitles(merged, kept.map { it.title }),
     hasMore = hasMore,
