@@ -542,50 +542,44 @@ internal suspend fun AnimeRepositoryImpl.rescueDetailsFromSavedTitle(
   animeId: Int,
   originalKind: SourceIds.SourceKind,
   originalError: NetworkResult.Error,
+  // fix230: the clicked card's title, tried BEFORE the saved
+  // (DB) titles — a fresh card has no saved row, and its title
+  // is exactly what the user just saw.
+  seedTitle: String? = null,
 ): NetworkResult<Anime> {
-  val titles = legacyTitlesFor(animeId)
+  val titles =
+    (listOfNotNull(seedTitle?.takeIf { it.isNotBlank() }) +
+      legacyTitlesFor(animeId))
+      .distinct()
   if (titles.isEmpty()) return originalError
+  // fix230: sequential per source (Filmjoo -> Animex -> Bolbol
+  // Jan, own source skipped) instead of the merged parallel
+  // search: the first source that proves identity and answers
+  // details wins, and later sources are never touched.
+  // Overall budget: sequential, but never unbounded.
+  val rescued = withTimeoutOrNull(30_000L) {
   for (query in titles.take(BOLBOL_MAX_TITLE_CANDIDATES)) {
-    val hits =
-      when (val result = searchAnime(query = query, page = 1)) {
-        is NetworkResult.Success -> result.data.items
-        is NetworkResult.Error -> continue
+    for (kind in NORMAL_SOURCE_ORDER) {
+      if (kind == originalKind) continue
+      val hits = searchNormalSource(kind, query) ?: continue
+      val proven = hits.filter { hit ->
+        SourceIds.kindOf(hit.id) == kind &&
+          isProvenSameTitle(titles, null, hit)
       }
-    val proven =
-      hits.filter { hit ->
-        val hitKind = SourceIds.kindOf(hit.id)
-        hitKind != null &&
-          hitKind != originalKind &&
-          (
-            hitKind == SourceIds.SourceKind.FILMJOO ||
-              hitKind == SourceIds.SourceKind.ANIMEX ||
-              hitKind == SourceIds.SourceKind.BOLBOL_JAN
-            ) &&
-          (hit.titleCandidates + hit.displayTitle)
-            .filter { it.isNotBlank() }
-            .any { hitTitle ->
-              titles.any { saved ->
-                TitleNormalizer.isDuplicate(hitTitle, saved) &&
-                  seasonsDoNotClash(hitTitle, saved)
-              }
-            }
-      }
-    for (hit in proven) {
-      val rescued =
-        when (SourceIds.kindOf(hit.id)) {
-          SourceIds.SourceKind.FILMJOO -> filmjooDetails(hit.id)
-          SourceIds.SourceKind.ANIMEX ->
-            SourceIds.animexId(hit.id)?.let { animexDetails(it) }
-          SourceIds.SourceKind.BOLBOL_JAN -> bolbolDetails(hit.id)
-          else -> null
+      for (hit in proven) {
+        val details = normalDetailsForHit(hit)
+        if (details is NetworkResult.Success) {
+          return@withTimeoutOrNull details
         }
-      if (rescued is NetworkResult.Success) return rescued
+      }
     }
   }
-  return originalError
+  null
+  }
+  return rescued ?: originalError
 }
 
-private fun seasonsDoNotClash(first: String, second: String): Boolean {
+internal fun seasonsDoNotClash(first: String, second: String): Boolean {
   val firstSeason = TitleCleaner.extractSeasonNumber(first)
   val secondSeason = TitleCleaner.extractSeasonNumber(second)
   return firstSeason == null || secondSeason == null ||
@@ -604,19 +598,49 @@ private fun seasonsDoNotClash(first: String, second: String): Boolean {
  */
 internal suspend fun AnimeRepositoryImpl.legacyDetails(
   animeId: Int,
+  // fix230: seed (card) title before the saved titles, as in
+  // the rescue above.
+  seedTitle: String? = null,
 ): NetworkResult<Anime> {
-  val titles = legacyTitlesFor(animeId)
+  val titles =
+    (listOfNotNull(seedTitle?.takeIf { it.isNotBlank() }) +
+      legacyTitlesFor(animeId))
+      .distinct()
   if (titles.isEmpty()) return NetworkResult.Error(NetworkFailure.NotFound())
+  // fix230: identity-proven, sequential, REAL details. The old
+  // path returned the first merged search hit as-is — an
+  // unproven card (possibly another title) with no episodes.
+  // Now sources are tried in order, a hit must prove identity
+  // against a known title, and its real details are fetched;
+  // a failed details fetch falls to the next proven hit/source.
+  var anySourceAnswered = false
+  val found = withTimeoutOrNull(30_000L) {
   for (query in titles.take(BOLBOL_MAX_TITLE_CANDIDATES)) {
-    when (val result = searchAnime(query = query, page = 1)) {
-      is NetworkResult.Success -> {
-        val first = result.data.items.firstOrNull() ?: continue
-        return NetworkResult.Success(first)
+    for (kind in NORMAL_SOURCE_ORDER) {
+      val hits = searchNormalSource(kind, query) ?: continue
+      anySourceAnswered = true
+      val proven = hits.filter { hit ->
+        SourceIds.kindOf(hit.id) == kind &&
+          isProvenSameTitle(titles, null, hit)
       }
-      is NetworkResult.Error -> return result
+      for (hit in proven) {
+        val details = normalDetailsForHit(hit)
+        if (details is NetworkResult.Success) {
+          return@withTimeoutOrNull details
+        }
+      }
     }
   }
-  return NetworkResult.Error(NetworkFailure.NotFound())
+  null
+  }
+  if (found != null) return found
+  return if (anySourceAnswered) {
+    NetworkResult.Error(NetworkFailure.NotFound())
+  } else {
+    NetworkResult.Error(
+      NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+    )
+  }
 }
 
 /**
