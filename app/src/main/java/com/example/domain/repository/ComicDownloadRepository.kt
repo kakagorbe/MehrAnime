@@ -15,8 +15,8 @@ import kotlinx.coroutines.flow.Flow
  * Privacy contract matches the rest of comics: rows live in their
  * own table and page files in private storage
  * (filesDir/comic-downloads, never the public Downloads folder
- * and never the video downloads folder, so clearing video
- * downloads can never wipe comic chapters).
+ * and never the video downloads folder; the explicit
+ * clear-all action removes both kinds on purpose).
  */
 interface ComicDownloadRepository {
 
@@ -56,6 +56,13 @@ interface ComicDownloadRepository {
 
   /** Delete-completed: only COMPLETED rows (and folders) go. */
   suspend fun deleteCompletedDownloads()
+
+  /**
+   * fix228: clear-all — every row and folder goes, workers
+   * cancelled first. Backs the "all downloads" actions, which
+   * used to clear only video downloads.
+   */
+  suspend fun clearAllDownloads()
 
   /**
    * Reorder: move every selected QUEUED row one place up or down
