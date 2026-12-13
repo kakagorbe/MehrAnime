@@ -81,6 +81,50 @@ private const val MERGE_RANK_ANIMEX = 2
 private const val MERGE_RANK_BOLBOL = 1
 private const val MERGE_RANK_ANIVAULT = 0
 
+// fix239: Filmjoo cooldown. Its API host answers 404 from
+// the app route (live 2026-12-13; the v2 backend Amin's
+// phone app uses is not in this code), so every background
+// union burned a full leg of failed queries before the
+// snapshot could settle. After two consecutive failed
+// legs the background union skips Filmjoo for 30 minutes;
+// the manual refresh (forceRefresh) always tries it, a
+// success clears the cooldown at once, and expiry retries
+// on its own — never declared dead, reconnects by itself
+// if it returns. Other legs, order and ranks unchanged.
+private const val FILMJOO_COOLDOWN_MS = 30 * 60 * 1000L
+private const val FILMJOO_FAILURES_BEFORE_COOLDOWN = 2
+private val filmjooCooldownLock = Any()
+private var filmjooConsecutiveFailures = 0
+private var filmjooCooldownUntilMs = 0L
+
+private fun filmjooInCooldown(): Boolean =
+  synchronized(filmjooCooldownLock) {
+    System.currentTimeMillis() < filmjooCooldownUntilMs
+  }
+
+private fun noteFilmjooLegResult(answered: Boolean) {
+  synchronized(filmjooCooldownLock) {
+    if (answered) {
+      filmjooConsecutiveFailures = 0
+      filmjooCooldownUntilMs = 0L
+    } else {
+      filmjooConsecutiveFailures++
+      if (filmjooConsecutiveFailures >=
+        FILMJOO_FAILURES_BEFORE_COOLDOWN
+      ) {
+        filmjooCooldownUntilMs =
+          System.currentTimeMillis() + FILMJOO_COOLDOWN_MS
+        DiagLogger.log(
+          "ENRICH232",
+          "leg=filmjoo cooldown " +
+            FILMJOO_COOLDOWN_MS / 60000 + "m after " +
+            filmjooConsecutiveFailures + " failed legs",
+        )
+      }
+    }
+  }
+}
+
 /**
  * fix232: manual «آپدیت» dispatch for every section.
  * Normal anime re-runs the episode union forced and
@@ -295,9 +339,19 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
   val legs =
     mutableListOf<Pair<DetailsRefreshSource, suspend () -> Boolean>>()
   val filmjoo = filmjooApiClient
-  if (kind != SourceIds.SourceKind.FILMJOO && filmjoo != null) {
+  // fix239: background union skips a cooling-down Filmjoo
+  // (the leg is simply absent, so completeness is judged
+  // by the legs that ran); manual refresh always tries.
+  if (kind != SourceIds.SourceKind.FILMJOO && filmjoo != null &&
+    !forceRefresh && filmjooInCooldown()
+  ) {
+    DiagLogger.log("ENRICH232", "leg=filmjoo cooldown-skip")
+  }
+  if (kind != SourceIds.SourceKind.FILMJOO && filmjoo != null &&
+    (forceRefresh || !filmjooInCooldown())
+  ) {
     legs += DetailsRefreshSource.FILMJOO to suspend {
-      enrichFrom(
+      val answered = enrichFrom(
         sourceName = "filmjoo",
         queries = enrichQueries(candidates, persianFirst = true),
         candidates = candidates,
@@ -318,6 +372,8 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
           mergeAndEmit(found, MERGE_RANK_FILMJOO)
         },
       )
+      noteFilmjooLegResult(answered)
+      answered
     }
   }
   val aniVault = aniVaultApiClient
