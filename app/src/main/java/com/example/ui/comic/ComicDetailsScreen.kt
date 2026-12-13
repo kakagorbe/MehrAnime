@@ -51,7 +51,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -59,7 +58,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ComicChapter
 import com.example.domain.model.ComicChapterProgress
@@ -70,7 +68,6 @@ import com.example.ui.components.EpisodeSortButton
 import com.example.ui.components.GenreTrigger
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.components.HomeSectionHeader
-import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianDigitsString
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.theme.LocalMehrColors
@@ -174,7 +171,14 @@ fun ComicDetailsScreen(
         var newestFirst by remember(details.summary.id) { mutableStateOf(false) }
         val chapters =
           if (newestFirst) details.chapters.reversed() else details.chapters
-        val continueReading = uiState.continueReading
+        // fix230: a continue row whose chapter is not in THIS
+        // details list (cross-source substitute details, or a
+        // renumbered source) must never open a chapter id the
+        // shown list does not contain.
+        val continueReading =
+          uiState.continueReading?.takeIf { row ->
+            details.chapters.any { it.id == row.chapterId }
+          }
         // fix220: completed-download delete asks first (files go).
         var pendingDeleteDownload by remember(details.summary.id) {
           mutableStateOf<ComicDownloadItem?>(null)
@@ -404,14 +408,8 @@ private fun ComicDetailsHero(details: ComicDetails) {
           color = LocalMehrColors.current.glassBorder.copy(alpha = 0.36f),
         ),
     ) {
-      val placeholder = rememberPosterPlaceholderPainter()
-      AsyncImage(
-        model = summary.coverUrl,
-        contentDescription = summary.title,
-        contentScale = ContentScale.Crop,
-        placeholder = placeholder,
-        error = placeholder,
-        fallback = placeholder,
+      ComicCoverImage(
+        comic = summary,
         modifier = Modifier.fillMaxSize(),
       )
     }
