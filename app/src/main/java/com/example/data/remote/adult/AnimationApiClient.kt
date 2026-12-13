@@ -161,7 +161,7 @@ class AnimationApiClient(
   private val prefetching = HashSet<String>()
   private val verifySemaphore = Semaphore(VERIFY_CONCURRENCY)
 
-  private data class SourcePage(
+  internal data class SourcePage(
     val items: List<AnimationItem>,
     val rawCount: Int,
     val hasMore: Boolean,
@@ -1005,7 +1005,7 @@ class AnimationApiClient(
     return title
   }
 
-  private suspend fun capped(block: suspend () -> SourcePage): SourcePage {
+  internal suspend fun capped(block: suspend () -> SourcePage): SourcePage {
     return try {
       withTimeoutOrNull(SOURCE_TIMEOUT_MS) { block() }
         ?: SourcePage(emptyList(), 0, false, failed = true)
@@ -1024,7 +1024,7 @@ class AnimationApiClient(
    * never faked. Fuzzy tube search also has to prove the item
    * is animation at all, so real film cannot leak in.
    */
-  private suspend fun verifyCandidates(
+  internal suspend fun verifyCandidates(
     items: List<AnimationItem>,
     required: List<AnimationVocabularyOption>,
     requireAnimationProof: Boolean,
@@ -1229,11 +1229,9 @@ class AnimationApiClient(
     }
   }
 
-  // ------------------------------------------------------------------
   // Dedicated animation sources
-  // ------------------------------------------------------------------
 
-  private suspend fun rule34VideoPage(
+  internal suspend fun rule34VideoPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1352,7 +1350,7 @@ class AnimationApiClient(
     )
   }
 
-  private suspend fun porn3dxPage(
+  internal suspend fun porn3dxPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1449,7 +1447,7 @@ class AnimationApiClient(
    * Cards carry no tags and no publish date — empty/null, never
    * faked; detail tags prove styles/genres when not served.
    */
-  private suspend fun rule34TubePage(
+  internal suspend fun rule34TubePage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1571,9 +1569,7 @@ class AnimationApiClient(
     )
   }
 
-  // ------------------------------------------------------------------
   // Animation-tag feeds of the real-film sources (separate mode)
-  // ------------------------------------------------------------------
 
   private fun selectedStyle(
     selected: List<AnimationVocabularyOption>,
@@ -1589,7 +1585,7 @@ class AnimationApiClient(
    * or fuzzy search whose candidates still have to prove
    * animation + every selected option from detail tags.
    */
-  private suspend fun xVideosPage(
+  internal suspend fun xVideosPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1634,7 +1630,7 @@ class AnimationApiClient(
     )
   }
 
-  private suspend fun xHamsterPage(
+  internal suspend fun xHamsterPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1677,7 +1673,7 @@ class AnimationApiClient(
     )
   }
 
-  private suspend fun epornerPage(
+  internal suspend fun epornerPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1747,7 +1743,7 @@ class AnimationApiClient(
    * options are never claimed as served here; they prove
    * themselves from list/detail tags like the other tubes.
    */
-  private suspend fun tubeAnimationPage(
+  internal suspend fun tubeAnimationPage(
     source: SexVideoSource,
     query: String,
     selected: List<AnimationVocabularyOption>,
@@ -1818,9 +1814,7 @@ class AnimationApiClient(
       tags = tags,
     )
 
-  // ------------------------------------------------------------------
   // Genre 3D of the current hentai sources
-  // ------------------------------------------------------------------
 
   private fun genre3dOnly(
     selected: List<AnimationVocabularyOption>,
@@ -1829,7 +1823,7 @@ class AnimationApiClient(
       .filter { it.group == AnimationVocabularyGroup.STYLE }
       .all { it.key == "3d" }
 
-  private suspend fun hentaigasmPage(
+  internal suspend fun hentaigasmPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1900,7 +1894,7 @@ class AnimationApiClient(
     )
   }
 
-  private suspend fun watchHentaiPage(
+  internal suspend fun watchHentaiPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -1972,7 +1966,7 @@ class AnimationApiClient(
     )
   }
 
-  private suspend fun hentaiMamaPage(
+  internal suspend fun hentaiMamaPage(
     query: String,
     selected: List<AnimationVocabularyOption>,
     page: Int,
@@ -2064,7 +2058,6 @@ class AnimationApiClient(
       emptyList()
     }
 
-  // ------------------------------------------------------------------
   // Details + playback. Detail tags are checked here every time;
   // a blacklisted item answers NotFound, never a playable link.
   // ------------------------------------------------------------------
