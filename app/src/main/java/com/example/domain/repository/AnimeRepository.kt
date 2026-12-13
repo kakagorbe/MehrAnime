@@ -393,6 +393,10 @@ interface AnimeRepository {
   suspend fun getAnimeDetails(
     animeId: Int,
     forceRefresh: Boolean = false,
+    // fix230: the clicked card's title. On a normal-source
+    // error the rescue tries it BEFORE the saved (DB) titles;
+    // a fresh card has no saved row. Null = no seed known.
+    seedTitle: String? = null,
   ): NetworkResult<Anime>
 
   /**
@@ -407,7 +411,18 @@ interface AnimeRepository {
    * lookup, first page only, other sources only) live in the
    * sex-video resolver's borrowPoster.
    */
-  suspend fun borrowSexVideoPoster(animeId: Int): String?
+  // fix230: despite the historical name this now dispatches
+  // by kind for EVERY section: sex-video keeps its resolver
+  // path, hentai/animation heal through the adult resolver,
+  // and a normal title borrows sequentially from the next
+  // normal source. [seedTitle]/[seedYear] are the details
+  // card's known title/year (identity proof); both optional.
+  // Called only after a real poster failure.
+  suspend fun borrowSexVideoPoster(
+    animeId: Int,
+    seedTitle: String? = null,
+    seedYear: Int? = null,
+  ): String?
 
   /**
    * fix209 workB: details enrich for a sex video whose card is
