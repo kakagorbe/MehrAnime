@@ -60,7 +60,13 @@ interface ComicRepository {
   /** Live autocomplete suggestions for the vocabulary long tail. */
   suspend fun suggestVocabulary(query: String): List<ComicGenreOption>
 
-  suspend fun getDetails(comicId: String): NetworkResult<ComicDetails>
+  // fix232: [forceRefresh] (the details «آپدیت» button)
+  // bypasses the cross-source fallback cache; the own
+  // source is always fetched fresh either way.
+  suspend fun getDetails(
+    comicId: String,
+    forceRefresh: Boolean = false,
+  ): NetworkResult<ComicDetails>
 
   suspend fun getChapter(
     comicId: String,
