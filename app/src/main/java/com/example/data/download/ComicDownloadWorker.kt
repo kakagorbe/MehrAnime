@@ -27,6 +27,10 @@ import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.streaming.JsoupStreamingScraper
+import com.example.domain.model.ComicChapterContent
+import com.example.domain.model.ComicDetails
+import com.example.domain.model.ComicFilters
+import com.example.domain.model.ComicListPage
 import com.example.domain.model.DownloadStatus
 import java.io.File
 import java.io.FileOutputStream
@@ -45,6 +49,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -286,6 +291,7 @@ class ComicDownloadWorker(
                     imageUrl = page.imageUrl,
                     width = page.width,
                     height = page.height,
+                    thumbnailUrl = page.thumbnailUrl,
                   )
                 },
               )
@@ -295,6 +301,12 @@ class ComicDownloadWorker(
         }
       }
     }
+    // fix230: own source could not answer — the same title
+    // on the next sources, sequentially, chapter matched by
+    // exact unique number (or the single gallery). Only
+    // after that does the stored manifest win, so a fresh
+    // page list from a proven substitute beats expired URLs.
+    crossSourceManifest(entity)?.let { return it }
     if (stored != null &&
       stored.comicId == entity.comicId &&
       stored.chapterId == entity.chapterId
@@ -306,19 +318,220 @@ class ComicDownloadWorker(
     )
   }
 
-  /** Best effort: the cover makes offline details/library honest. */
+  /**
+   * Best effort: the cover makes offline details/library
+   * honest. fix230: candidates sequentially — the row cover
+   * first, then the same item's covers on the next sources
+   * remembered at enqueue — each only after the previous
+   * one failed, so a healthy cover is still one fetch.
+   */
   private suspend fun downloadCoverIfNeeded(entity: ComicDownloadEntity) {
-    val coverUrl = entity.coverUrl?.takeIf { it.isNotBlank() } ?: return
     val comicDir = ComicDownloadStore.comicDir(
       applicationContext.filesDir,
       entity.comicId,
     )
     if (ComicDownloadStore.existingCoverFile(comicDir) != null) return
-    runCatching {
-      comicDir.mkdirs()
-      val target = File(comicDir, "cover." + extensionOf(coverUrl))
-      fetchImageToFile(coverUrl, target)
+    val candidates =
+      (
+        listOfNotNull(entity.coverUrl?.takeIf { it.isNotBlank() }) +
+          ComicDownloadStore.readCoverCandidates(
+            applicationContext.filesDir,
+            entity.comicId,
+          )
+        ).distinct()
+    for (coverUrl in candidates) {
+      if (isStopped) throw CancellationException("stopped")
+      val done =
+        try {
+          comicDir.mkdirs()
+          val target =
+            File(comicDir, "cover." + extensionOf(coverUrl))
+          fetchImageToFile(coverUrl, target)
+          true
+        } catch (cancelled: CancellationException) {
+          throw cancelled
+        } catch (_: Exception) {
+          false
+        }
+      if (done) return
     }
+  }
+
+  /**
+   * fix230: chapter page list from a proven same-title copy
+   * on another source. Candidates come only from the
+   * clients' own filtered search/details (blacklist inside
+   * the clients, exactly like an ordinary card), must land
+   * on the same title key and the same type, and the
+   * chapter must match by id or by exact UNIQUE number —
+   * a duplicate or missing number rejects the candidate
+   * and the next source is tried, sequentially, inside one
+   * total deadline. The manifest stays under the original
+   * comic/chapter ids: the files belong to this download
+   * row whichever source served the pages.
+   */
+  private suspend fun crossSourceManifest(
+    entity: ComicDownloadEntity,
+  ): ComicDownloadStore.Manifest? {
+    val key = titleKey(entity.comicTitle)
+    if (key.isBlank()) return null
+    val ownKind = parseComicId(entity.comicId)?.first
+    val clients =
+      ComicClients.create(NetworkModule.provideStreamingOkHttpClient())
+    val deadlineMs = System.currentTimeMillis() + FALLBACK_TOTAL_MS
+    fun remainingMs(): Long =
+      (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+    // Deduped-key query first; the full title only when the
+    // key found no candidate at all.
+    val queries =
+      listOf(key, entity.comicTitle.trim())
+        .filter { it.isNotBlank() }
+        .distinct()
+    for (query in queries) {
+      if (remainingMs() <= 0L) return null
+      val filters = ComicFilters(query = query)
+      val pages =
+        coroutineScope {
+          clients
+            .filter { it.kind != ownKind && it.supports(filters) }
+            .map { client ->
+              async {
+                try {
+                  withTimeoutOrNull(
+                    minOf(FALLBACK_SEARCH_MS, remainingMs()),
+                  ) {
+                    client.search(filters, page = 1)
+                  }
+                } catch (e: CancellationException) {
+                  throw e
+                } catch (_: Exception) {
+                  null
+                }
+              }
+            }
+            .map { it.await() }
+        }
+      val candidates =
+        pages
+          .filterIsInstance<NetworkResult.Success<ComicListPage>>()
+          .flatMap { it.data.items }
+          .filter { item ->
+            item.id != entity.comicId &&
+              item.title.isNotBlank() &&
+              titleKey(item.title) == key &&
+              item.type.name == entity.comicType
+          }
+          .distinctBy { it.id }
+      if (candidates.isEmpty()) continue
+      for (candidate in candidates) {
+        if (remainingMs() <= 0L) return null
+        val client =
+          clients.firstOrNull { it.kind == candidate.source }
+            ?: continue
+        val details =
+          try {
+            withTimeoutOrNull(
+              minOf(FALLBACK_CANDIDATE_MS, remainingMs()),
+            ) {
+              client.details(candidate.sourceKey)
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            null
+          }
+        val data =
+          (details as? NetworkResult.Success<ComicDetails>)?.data
+            ?: continue
+        if (data.summary.id != candidate.id ||
+          data.summary.title.isBlank() ||
+          titleKey(data.summary.title) != key ||
+          data.summary.type.name != entity.comicType ||
+          data.chapters.isEmpty()
+        ) {
+          continue
+        }
+        val sameNumber =
+          data.chapters.filter {
+            kotlin.math.abs(it.number - entity.chapterNumber) < 0.0001
+          }
+        val chapter =
+          data.chapters.firstOrNull { it.id == entity.chapterId }
+            ?: sameNumber.singleOrNull()
+            ?: data.chapters.singleOrNull()?.takeIf {
+              candidate.chapterCount == null ||
+                candidate.chapterCount == 1
+            }
+            ?: continue
+        if (remainingMs() <= 0L) return null
+        val contentResult =
+          try {
+            withTimeoutOrNull(
+              minOf(FALLBACK_CANDIDATE_MS, remainingMs()),
+            ) {
+              client.chapter(candidate.sourceKey, chapter.id)
+            }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            null
+          }
+        val content =
+          (contentResult as? NetworkResult.Success<ComicChapterContent>)
+            ?.data
+            ?: continue
+        if (content.comicId != candidate.id ||
+          content.pages.isEmpty()
+        ) {
+          continue
+        }
+        return ComicDownloadStore.Manifest(
+          comicId = entity.comicId,
+          chapterId = entity.chapterId,
+          pages = content.pages.map { page ->
+            ComicDownloadStore.ManifestPage(
+              index = page.index,
+              fileName = ComicDownloadStore.pageFileName(
+                page.index,
+                extensionOf(page.imageUrl),
+              ),
+              imageUrl = page.imageUrl,
+              width = page.width,
+              height = page.height,
+              thumbnailUrl = page.thumbnailUrl,
+            )
+          },
+        )
+      }
+      // Candidates existed but none proved the chapter:
+      // the full-title query would only repeat them.
+      return null
+    }
+    return null
+  }
+
+  /**
+   * Same title key as the repository merge: bracketed
+   * segments and punctuation dropped, remaining words
+   * exact. Written without regex so the worker carries no
+   * second copy of the pattern.
+   */
+  private fun titleKey(title: String): String {
+    val kept = StringBuilder()
+    var depth = 0
+    for (ch in title) {
+      when {
+        ch == '[' || ch == '(' -> depth++
+        ch == ']' || ch == ')' -> if (depth > 0) depth--
+        depth > 0 -> Unit
+        ch.isLetterOrDigit() -> kept.append(ch.lowercaseChar())
+        else -> kept.append(' ')
+      }
+    }
+    return kept.toString()
+      .split(' ')
+      .filter { it.isNotBlank() }
+      .joinToString(" ")
   }
 
   private suspend fun downloadPageWithRetry(
@@ -326,17 +539,26 @@ class ComicDownloadWorker(
     chapterDir: File,
   ): Long {
     var lastError: Exception? = null
-    repeat(MAX_PAGE_ATTEMPTS) { attempt ->
-      if (isStopped) throw CancellationException("stopped")
-      try {
-        val target = File(chapterDir, page.fileName)
-        return fetchImageToFile(page.imageUrl, target)
-      } catch (cancelled: CancellationException) {
-        throw cancelled
-      } catch (e: Exception) {
-        lastError = e
-        if (attempt < MAX_PAGE_ATTEMPTS - 1) {
-          delay(PAGE_RETRY_DELAY_MS * (attempt + 1))
+    // fix230: full image first (with its retries), the same
+    // page's thumbnail only after the image is exhausted.
+    val urls =
+      listOfNotNull(
+        page.imageUrl.takeIf { it.isNotBlank() },
+        page.thumbnailUrl?.takeIf { it.isNotBlank() },
+      ).distinct()
+    for (url in urls) {
+      repeat(MAX_PAGE_ATTEMPTS) { attempt ->
+        if (isStopped) throw CancellationException("stopped")
+        try {
+          val target = File(chapterDir, page.fileName)
+          return fetchImageToFile(url, target)
+        } catch (cancelled: CancellationException) {
+          throw cancelled
+        } catch (e: Exception) {
+          lastError = e
+          if (attempt < MAX_PAGE_ATTEMPTS - 1) {
+            delay(PAGE_RETRY_DELAY_MS * (attempt + 1))
+          }
         }
       }
     }
@@ -585,6 +807,11 @@ class ComicDownloadWorker(
     private const val CHANNEL_ID = "mehr_anime_downloads"
     private const val MAX_PARALLEL_PAGES = 3
     private const val MAX_PAGE_ATTEMPTS = 3
+    // fix230: cross-source chapter resolve budget (worker
+    // background lane, so longer than the reader's).
+    private const val FALLBACK_TOTAL_MS = 60_000L
+    private const val FALLBACK_SEARCH_MS = 15_000L
+    private const val FALLBACK_CANDIDATE_MS = 10_000L
     private const val PAGE_RETRY_DELAY_MS = 1_500L
   }
 }
