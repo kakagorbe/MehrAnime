@@ -825,17 +825,12 @@
     <string name="assistant_section_sex_video">فیلم ۱۸+</string>
     <string name="assistant_section_animation">انیمیشن</string>
     <string name="assistant_section_comic">کمیک</string>
-    <!-- fix232: manual details refresh -->
+    <!-- fix232/fix233: manual details refresh; progress never
+         names a source, result is success / up-to-date / error -->
     <string name="details_refresh_button">آپدیت</string>
-    <string name="details_refresh_checking_filmjoo">فیلمجو…</string>
-    <string name="details_refresh_checking_animex">انیمکس…</string>
-    <string name="details_refresh_checking_bolbol">بلبل جان…</string>
-    <string name="details_refresh_checking_anivault">انی‌والت…</string>
-    <string name="details_refresh_checking_main">منبع اصلی…</string>
-    <string name="details_refresh_checking_others">منبع‌های دیگه…</string>
-    <string name="details_refresh_checking_comic">منبع کمیک…</string>
-    <string name="details_refresh_added">%1$s قسمت تازه اضافه شد</string>
-    <string name="details_refresh_chapters_added">%1$s فصل تازه اضافه شد</string>
-    <string name="details_refresh_none">تازه‌ای پیدا نشد</string>
-    <string name="details_refresh_incomplete">بررسی کامل نشد؛ دوباره امتحان کن</string>
+    <string name="details_refresh_checking">در حال بررسی…</string>
+    <string name="details_refresh_added">آپدیت با موفقیت انجام شد؛ %1$s قسمت تازه اضافه شد</string>
+    <string name="details_refresh_chapters_added">آپدیت با موفقیت انجام شد؛ %1$s فصل تازه اضافه شد</string>
+    <string name="details_refresh_none">نیازی به آپدیت نیست؛ همه‌چیز به‌روزه</string>
+    <string name="details_refresh_error">آپدیت ارور خورد؛ دوباره امتحان کن</string>
 </resources>
