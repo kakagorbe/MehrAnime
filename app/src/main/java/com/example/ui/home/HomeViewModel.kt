@@ -107,6 +107,7 @@ class HomeViewModel(
           adultsNewest = emptyList(),
           sexVideoTrending = emptyList(),
           sexVideoNewest = emptyList(),
+          sexVideoTopRated = emptyList(),
           sexVideoFullVideo = emptyList(),
           sexVideoBrazzers = emptyList(),
           adultsAnimation = emptyList(),
@@ -441,7 +442,8 @@ class HomeViewModel(
     // there exactly like the film and animation rows.
     val ids =
       (state.adultsTrending + state.adultsNewest +
-          state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo +
+          state.sexVideoTrending + state.sexVideoNewest +
+          state.sexVideoTopRated + state.sexVideoFullVideo +
           state.sexVideoBrazzers + state.adultsAnimation +
           state.adultsAnimationNewest)
         .map { it.id }
@@ -458,6 +460,7 @@ class HomeViewModel(
           adultsNewest = s.adultsNewest.patchRegistryCards(cards),
           sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
           sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
+          sexVideoTopRated = s.sexVideoTopRated.patchRegistryCards(cards),
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
           sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
           adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
@@ -482,7 +485,9 @@ class HomeViewModel(
   private fun refreshDeadVideos() {
     val state = _uiState.value
     val ids =
-      (state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo + state.sexVideoBrazzers)
+      (state.sexVideoTrending + state.sexVideoNewest +
+        state.sexVideoTopRated + state.sexVideoFullVideo +
+        state.sexVideoBrazzers)
         .map { it.id }
         .distinct()
     if (ids.isEmpty()) return
@@ -494,6 +499,7 @@ class HomeViewModel(
         s.copy(
           sexVideoTrending = s.sexVideoTrending.filter { it.id !in dead },
           sexVideoNewest = s.sexVideoNewest.filter { it.id !in dead },
+          sexVideoTopRated = s.sexVideoTopRated.filter { it.id !in dead },
           sexVideoFullVideo = s.sexVideoFullVideo.filter { it.id !in dead },
           sexVideoBrazzers = s.sexVideoBrazzers.filter { it.id !in dead },
         )
@@ -625,6 +631,7 @@ class HomeViewModel(
           adultsNewest = s.adultsNewest.patchRegistryCards(cards),
           sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
           sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
+          sexVideoTopRated = s.sexVideoTopRated.patchRegistryCards(cards),
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
           sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
           adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
@@ -696,6 +703,7 @@ class HomeViewModel(
               val sexReady =
                 partial.sexVideoTrending.isNotEmpty() ||
                   partial.sexVideoNewest.isNotEmpty() ||
+                  partial.sexVideoTopRated.isNotEmpty() ||
                   partial.sexVideoFullVideo.isNotEmpty() ||
                   partial.sexVideoBrazzers.isNotEmpty() ||
                   partial.sexVideoFailed
@@ -729,6 +737,13 @@ class HomeViewModel(
                       .distinctBy { anime -> anime.id }
                   } else {
                     s.sexVideoNewest
+                  },
+                sexVideoTopRated =
+                  if (sexReady) {
+                    partial.sexVideoTopRated
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.sexVideoTopRated
                   },
                 sexVideoFullVideo =
                   if (sexReady) {
@@ -811,6 +826,10 @@ class HomeViewModel(
               sexVideoNewest = keepStrongerTitles(
                 result.data.sexVideoNewest.distinctBy { anime -> anime.id },
                 it.sexVideoNewest,
+              ),
+              sexVideoTopRated = keepStrongerTitles(
+                result.data.sexVideoTopRated.distinctBy { anime -> anime.id },
+                it.sexVideoTopRated,
               ),
               sexVideoFullVideo = keepStrongerTitles(
                 result.data.sexVideoFullVideo.distinctBy { anime -> anime.id },
