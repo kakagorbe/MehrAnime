@@ -9,7 +9,10 @@ import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.URL
 import java.net.UnknownHostException
+import com.example.data.remote.common.DiagLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -180,6 +183,10 @@ class AniVaultApiClient(
     // candidates; identity is always proven against the FULL
     // titleCandidates, never against a shortened query.
     searchQueries: List<String> = titleCandidates,
+    // fix232: cleaned identity forms (colon prefix, Persian
+    // season suffix stripped), proven only behind the
+    // season guard in bestPassingResult.
+    cleanedCandidates: List<String> = emptyList(),
     afterEpisode: () -> Int,
     maxProbe: Int,
     onProven: (Int) -> Unit,
@@ -187,6 +194,10 @@ class AniVaultApiClient(
     return try {
       val candidates =
         titleCandidates.map { it.trim() }.filter { it.isNotBlank() }
+          .distinct()
+      val cleaned =
+        cleanedCandidates.map { it.trim() }
+          .filter { it.isNotBlank() && it !in candidates }
           .distinct()
       val queries =
         searchQueries.map { it.trim() }.filter { it.isNotBlank() }
@@ -196,36 +207,115 @@ class AniVaultApiClient(
       }
       var pick: AniVaultPick? = null
       for (query in queries) {
-        val result = searchByTitle(query)
+        // fix232: one retry on a transient search failure —
+        // a single dropped request used to end the probe
+        // before identity was even tried.
+        var result = searchByTitle(query)
+        if (result is NetworkResult.Error &&
+          isTransient(result.failure)
+        ) {
+          delay(TRANSIENT_RETRY_DELAY_MS)
+          result = searchByTitle(query)
+        }
         if (result is NetworkResult.Success) {
           pick =
             bestPassingResult(
               candidates, result.data, seasonYear,
               strictIdentity = true,
+              cleanedCandidates = cleaned,
             )
           if (pick != null) break
         }
       }
-      val chosen = pick ?: return emptyList()
+      val chosen = pick ?: run {
+        DiagLogger.log(
+          "ENRICH232",
+          "anivault identity-unproven queries=${queries.size}",
+        )
+        return emptyList()
+      }
       val proven = mutableListOf<Int>()
       var attempts = 0
       var next = afterEpisode() + 1
       while (attempts < maxProbe && next > 0) {
+        // fix232: episodes already proven this process are
+        // re-emitted from cache — leaving and reopening the
+        // page no longer re-burns slow watch calls (and a
+        // transient failure cannot un-prove them).
+        val cachedMax = cachedProvenMax(chosen.result.anilistId)
+        if (cachedMax != null && next <= cachedMax) {
+          proven.add(next)
+          onProven(next)
+          next = maxOf(next + 1, afterEpisode() + 1)
+          continue
+        }
         attempts++
-        when (fetchWatch(chosen.result.anilistId, next)) {
+        var watch = fetchWatch(chosen.result.anilistId, next)
+        if (watch is NetworkResult.Error &&
+          isTransient(watch.failure)
+        ) {
+          // fix232: retry a transient failure once instead
+          // of stopping the probe at the first dropped
+          // request. NotFound still stops at once: that
+          // episode really is not there.
+          delay(TRANSIENT_RETRY_DELAY_MS)
+          watch = fetchWatch(chosen.result.anilistId, next)
+        }
+        when (watch) {
           is NetworkResult.Success -> {
             proven.add(next)
+            rememberProven(chosen.result.anilistId, next)
             onProven(next)
           }
           is NetworkResult.Error -> break
         }
         next = maxOf(next + 1, afterEpisode() + 1)
       }
+      DiagLogger.log(
+        "ENRICH232",
+        "anivault proven=${proven.size} attempts=$attempts",
+      )
       proven
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
       emptyList()
+    }
+  }
+
+  /** Transient = worth one retry; NotFound/parsing never. */
+  private fun isTransient(failure: NetworkFailure): Boolean =
+    when (failure) {
+      is NetworkFailure.Timeout,
+      is NetworkFailure.NoInternet,
+      is NetworkFailure.RateLimited,
+      is NetworkFailure.SourceUnavailable,
+      is NetworkFailure.Unknown -> true
+      is NetworkFailure.HttpError -> failure.code >= 500
+      else -> false
+    }
+
+  private fun cachedProvenMax(anilistId: Int): Int? =
+    synchronized(provenCache) {
+      val entry = provenCache[anilistId] ?: return@synchronized null
+      if (System.currentTimeMillis() - entry.first >
+        PROVEN_CACHE_TTL_MS
+      ) {
+        provenCache.remove(anilistId)
+        null
+      } else {
+        entry.second
+      }
+    }
+
+  private fun rememberProven(anilistId: Int, episode: Int) {
+    synchronized(provenCache) {
+      val current = provenCache[anilistId]?.second ?: 0
+      provenCache[anilistId] =
+        System.currentTimeMillis() to maxOf(current, episode)
+      while (provenCache.size > PROVEN_CACHE_MAX_ENTRIES) {
+        provenCache.remove(provenCache.keys.first())
+      }
     }
   }
 
@@ -425,40 +515,66 @@ class AniVaultApiClient(
   private fun bestPassingResult(
     candidates: List<String>,
     results: List<AniVaultSearchResult>,
-    // fix213: when non-null (episode-union probe), a result whose
-    // own year is known and different is rejected outright.
+    // fix213/fix232: when non-null (episode-union probe), a
+    // result whose own year is known and differs by more
+    // than one year is rejected, unless the title match is
+    // exact — sources disagree on a season's year often.
     seasonYear: Int? = null,
     // fix213: episode-union probe also requires TitleMatcher's
     // token/season gate, even when the year is unknown.
     strictIdentity: Boolean = false,
+    // fix232: cleaned identity forms, season-guarded below.
+    cleanedCandidates: List<String> = emptyList(),
   ): AniVaultPick? {
     var best: AniVaultPick? = null
     for (result in results) {
-      if (seasonYear != null && result.year != null &&
-        result.year != seasonYear
-      ) {
-        continue
-      }
-      var bestScore = 0.0
-      var bestCandidate: String? = null
-      for (candidate in candidates) {
-        val score =
-          maxOf(
-            TitleNormalizer.score(candidate, result.title),
-            TitleNormalizer.score(result.title, candidate),
-          )
-        if (score > bestScore) {
-          bestScore = score
-          bestCandidate = candidate
+      // fix232: identity over EVERY title form the result
+      // carries (romaji/English/native/synonyms), not only
+      // the headline title — a romaji headline used to fail
+      // the proof against an English candidate even when
+      // the payload itself carried that English form.
+      fun bestScoreOver(forms: List<String>): Double {
+        var score = 0.0
+        for (candidate in forms) {
+          for (title in result.titles) {
+            score = maxOf(
+              score,
+              TitleNormalizer.score(candidate, title),
+              TitleNormalizer.score(title, candidate),
+            )
+          }
         }
+        return score
       }
-      val candidate = bestCandidate ?: continue
-      if (!TitleNormalizer.isDuplicate(candidate, result.title)) continue
-      // fix213: the union probe must also pass TitleMatcher's
-      // token/season gate — playback keeps its existing gate
-      // unchanged.
-      if (strictIdentity &&
-        TitleMatcher.findBestMatch(candidates, result.titles) == null
+      fun duplicateOver(forms: List<String>): Boolean =
+        forms.any { candidate ->
+          result.titles.any { title ->
+            TitleNormalizer.isDuplicate(candidate, title)
+          }
+        }
+      var bestScore = bestScoreOver(candidates)
+      var proven = duplicateOver(candidates)
+      var matcherProven =
+        !strictIdentity ||
+          TitleMatcher.findBestMatch(candidates, result.titles) != null
+      if ((!proven || !matcherProven) &&
+        cleanedCandidates.isNotEmpty() &&
+        cleanedSeasonGuardPasses(candidates, result.titles)
+      ) {
+        // Cleaned forms may only ADD a proof the full forms
+        // missed, and only behind the season guard.
+        if (!proven) proven = duplicateOver(cleanedCandidates)
+        if (!matcherProven) {
+          matcherProven =
+            TitleMatcher.findBestMatch(
+              cleanedCandidates, result.titles,
+            ) != null
+        }
+        bestScore = maxOf(bestScore, bestScoreOver(cleanedCandidates))
+      }
+      if (!proven || !matcherProven) continue
+      if (seasonYear != null && result.year != null &&
+        abs(seasonYear - result.year) > 1 && bestScore < 0.99
       ) {
         continue
       }
@@ -467,6 +583,54 @@ class AniVaultApiClient(
       }
     }
     return best
+  }
+
+  /**
+   * fix232 season guard for cleaned forms: when the full
+   * candidates state season N > 1, a cleaned form (which
+   * dropped that marker) may only match a result that
+   * itself states season N — never the season-1 entry
+   * carrying the bare title.
+   */
+  private fun cleanedSeasonGuardPasses(
+    candidates: List<String>,
+    resultTitles: List<String>,
+  ): Boolean {
+    val baseSeason = seasonNumberOf(candidates) ?: return true
+    if (baseSeason <= 1) return true
+    return resultTitles.any {
+      TitleMatcher.extractSeasonKey(it) == "s" + baseSeason
+    }
+  }
+
+  /** Season number stated by any candidate, or null. */
+  private fun seasonNumberOf(candidates: List<String>): Int? {
+    val persianOrdinals =
+      mapOf(
+        "اول" to 1, "دوم" to 2, "سوم" to 3, "چهارم" to 4,
+        "پنجم" to 5, "ششم" to 6, "هفتم" to 7, "هشتم" to 8,
+        "نهم" to 9, "دهم" to 10,
+      )
+    for (title in candidates) {
+      TitleMatcher.extractSeasonKey(title)
+        ?.takeIf { it.startsWith("s") }
+        ?.drop(1)?.toIntOrNull()
+        ?.let { return it }
+      val words = title.trim().split(' ').filter { it.isNotBlank() }
+      val seasonIndex = words.indexOf("فصل")
+      if (seasonIndex >= 0 && seasonIndex + 1 < words.size) {
+        val next = words[seasonIndex + 1]
+        persianOrdinals[next]?.let { return it }
+        next.map { ch ->
+          when (ch) {
+            in '۰'..'۹' -> '0' + (ch - '۰')
+            in '٠'..'٩' -> '0' + (ch - '٠')
+            else -> ch
+          }
+        }.joinToString("").toIntOrNull()?.let { return it }
+      }
+    }
+    return null
   }
 
   private suspend fun fetchText(url: String): String {
@@ -505,6 +669,15 @@ class AniVaultApiClient(
   private companion object {
     /** At most 3 search attempts (title candidates, in order). */
     const val MAX_SEARCH_ATTEMPTS = 3
+
+    // fix232: proven-episode cache (anilistId -> proven
+    // max episode), process-wide so reopening details
+    // re-emits proven rows without new watch calls.
+    val provenCache =
+      LinkedHashMap<Int, Pair<Long, Int>>()
+    const val PROVEN_CACHE_TTL_MS = 30 * 60 * 1000L
+    const val PROVEN_CACHE_MAX_ENTRIES = 64
+    const val TRANSIENT_RETRY_DELAY_MS = 1_500L
 
     val RESOLUTION_REGEX = Regex("RESOLUTION=(\\d+)x(\\d+)")
   }
