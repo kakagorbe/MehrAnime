@@ -529,14 +529,20 @@ class ComicDownloadWorker(
     percent: Int,
   ): Notification {
     ensureChannel()
-    val text = entity.chapterTitle.ifBlank { entity.comicTitle } +
-      " • " + applicationContext.getString(
-        R.string.percent_format,
-        percent.toString(),
-      )
+    // fix227: adult content — the notification never carries the
+    // comic or chapter title (lock screen included); only the
+    // generic title and the percent.
+    val text = applicationContext.getString(
+      R.string.percent_format,
+      percent.toString(),
+    )
     return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle(entity.comicTitle)
+      .setContentTitle(
+        applicationContext.getString(
+          R.string.comic_download_notification_title
+        )
+      )
       .setContentText(text)
       .setProgress(100, percent, false)
       .setOngoing(true)
@@ -556,7 +562,11 @@ class ComicDownloadWorker(
       ensureChannel()
       val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
-        .setContentTitle(entity.comicTitle)
+        .setContentTitle(
+          applicationContext.getString(
+            R.string.comic_download_notification_title
+          )
+        )
         .setContentText(
           applicationContext.getString(R.string.comic_download_completed_msg)
         )
