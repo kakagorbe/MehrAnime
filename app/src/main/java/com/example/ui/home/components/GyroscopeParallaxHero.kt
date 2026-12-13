@@ -60,7 +60,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
 import com.example.ui.theme.CutCornerShape
@@ -74,6 +73,7 @@ import com.example.ui.theme.neonBadgeGlow
 import com.example.ui.theme.primaryButtonGlow
 import com.example.ui.theme.primaryButtonShape
 import com.example.ui.theme.withNeonTitleGlow
+import com.example.ui.components.PosterImage
 
 @Composable
 fun GyroscopeParallaxHero(
@@ -202,13 +202,13 @@ private fun HeroGlassCard(
   ) {
     val posterPlaceholder = rememberPosterPlaceholderPainter()
     // Layer 1 (Slowest): Atmospheric blurred/tinted backdrop + ambient light behind card
-    AsyncImage(
-      model = anime.bannerImageUrl ?: anime.coverImageUrl,
+    PosterImage(
+      candidates =
+        listOf(anime.bannerImageUrl, anime.coverImageUrl) +
+          anime.posterAlternates,
       contentDescription = null,
       contentScale = ContentScale.Crop,
       placeholder = posterPlaceholder,
-      error = posterPlaceholder,
-      fallback = posterPlaceholder,
       modifier =
         Modifier.fillMaxSize()
           .graphicsLayer {
@@ -254,13 +254,11 @@ private fun HeroGlassCard(
       ) {
         val posterShape =
           if (isNeon) CutCornerShape(10.dp) else RoundedCornerShape(18.dp)
-        AsyncImage(
-          model = anime.coverImageUrl,
+        PosterImage(
+          candidates = anime.posterCandidates,
           contentDescription = anime.displayTitle,
           contentScale = ContentScale.Crop,
           placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier =
             Modifier.fillMaxHeight()
               .aspectRatio(2f / 3f, matchHeightConstraintsFirst = true)
