@@ -751,6 +751,25 @@ class AdultResolver(
     entry: HentaiFallbackEntry,
   ): Anime = entry.toAnime()
 
+  internal val animationClient: AnimationApiClient? get() = animation
+  internal val watchHentaiClient: WatchHentaiApiClient get() = watchHentai
+  internal val hentaiMamaClient: HentaiMamaApiClient? get() = hentaiMama
+
+  internal fun registerHentaiWpItems(items: List<AnimationItem>): List<Anime> {
+    val out = items.filter { it.title.isNotBlank() && it.pageUrl.isNotBlank() }
+      .distinctBy { it.pageUrl }.map { item ->
+        registerFallback(HentaiFallbackEntry(
+          domainId = SourceIds.hentaiFallbackDomainId(item.source, item.pageUrl),
+          source = item.source, displayTitle = item.title,
+          episodeNumber = item.episodeNumber.coerceAtLeast(1),
+          pageUrl = item.pageUrl, posterUrl = item.posterUrl, rawId = item.rawId,
+          durationSeconds = item.durationSeconds, views = item.views,
+          tags = item.tags, publishedAtUnix = item.publishedAtUnix,
+          description = item.description)).toAnime() }
+    if (out.isNotEmpty()) saveFallbackRegistryToDisk()
+    return out
+  }
+
   private suspend fun fetchAnimationDetails(
     entry: HentaiFallbackEntry,
   ): NetworkResult<Anime> {
@@ -758,30 +777,32 @@ class AdultResolver(
       ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
     return when (val result = client.fetchDetails(entry.toAnimationItem())) {
       is NetworkResult.Success -> {
-        val enriched =
-          entry.copy(
-            displayTitle =
-              result.data.item.title.ifBlank { entry.displayTitle },
-            posterUrl = result.data.item.posterUrl ?: entry.posterUrl,
-            rawId = result.data.item.rawId.ifBlank { entry.rawId },
-            durationSeconds =
-              result.data.item.durationSeconds ?: entry.durationSeconds,
-            views = maxOf(entry.views, result.data.item.views),
-            tags = result.data.item.tags,
-            publishedAtUnix =
-              result.data.item.publishedAtUnix ?: entry.publishedAtUnix,
-            description = result.data.item.description ?: entry.description,
-            episodePageUrls =
-              result.data.episodePageUrls.ifEmpty { entry.episodePageUrls },
-            episodeTitles =
-              result.data.episodeTitles.ifEmpty { entry.episodeTitles },
-            detailsEnriched = true,
-          )
+        val item = result.data.item
+        val enriched = entry.copy(
+          displayTitle = item.title.ifBlank { entry.displayTitle },
+          posterUrl = item.posterUrl ?: entry.posterUrl,
+          rawId = item.rawId.ifBlank { entry.rawId },
+          durationSeconds = item.durationSeconds ?: entry.durationSeconds,
+          views = maxOf(entry.views, item.views), tags = item.tags,
+          publishedAtUnix = item.publishedAtUnix ?: entry.publishedAtUnix,
+          description = item.description ?: entry.description,
+          episodePageUrls = result.data.episodePageUrls.ifEmpty { entry.episodePageUrls },
+          episodeTitles = result.data.episodeTitles.ifEmpty { entry.episodeTitles },
+          detailsEnriched = true)
         val effective = registerFallback(enriched)
         saveFallbackRegistryToDisk()
         NetworkResult.Success(effective.toAnime())
       }
-      is NetworkResult.Error -> NetworkResult.Error(result.failure)
+      is NetworkResult.Error ->
+        // fix228: registry card; NotFound/blocked stays error.
+        if (result.failure is NetworkFailure.NotFound ||
+          AnimationBlacklist.isBlockedText(entry.displayTitle) ||
+          AnimationBlacklist.isBlockedTags(entry.tags)
+        ) {
+          NetworkResult.Error(result.failure)
+        } else {
+          NetworkResult.Success(entry.toAnime())
+        }
     }
   }
 
@@ -794,7 +815,10 @@ class AdultResolver(
           if (forceRefresh) hanime.fetchCatalogManual()
           else hanime.fetchCatalog()
       ) {
-        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+        is NetworkResult.Error ->
+          wpFallbackFeeds(limit = 20)
+            ?.let { NetworkResult.Success(it) }
+            ?: NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = result.data
           val trending =
@@ -831,7 +855,10 @@ class AdultResolver(
           if (forceRefresh) hanime.fetchCatalogManual()
           else hanime.fetchCatalog()
       ) {
-        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+        is NetworkResult.Error ->
+          wpFallbackFeeds(limit = null)
+            ?.let { NetworkResult.Success(it) }
+            ?: NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = result.data
           val trending =
@@ -1156,7 +1183,9 @@ class AdultResolver(
           return NetworkResult.Error(NetworkFailure.NotFound())
         }
         if (entry.isAnimation) return fetchAnimationDetails(entry)
-        return NetworkResult.Success(entry.toAnime())
+        return NetworkResult.Success(
+          enrichSeriesEpisodes(entry).toAnime(),
+        )
       }
       val rawId =
         SourceIds.hanimeId(animeId)
@@ -1342,7 +1371,11 @@ class AdultResolver(
             if (forceRefresh) hanime.fetchCatalogManual()
             else hanime.fetchCatalog()
         ) {
-          is NetworkResult.Error -> return NetworkResult.Error(result.failure)
+          // fix228: WP fills blank/genre; typed query errors to UI search.
+          is NetworkResult.Error ->
+            return wpCatalogFallback(query, genres, brands, studios)
+              ?.let { NetworkResult.Success(it) }
+              ?: NetworkResult.Error(result.failure)
           is NetworkResult.Success -> result.data
         }
       val genreCounts =
@@ -1916,31 +1949,40 @@ class AdultResolver(
       ) {
         val entry = lookupFallback(anime.id)
         if (entry?.isAnimation == true) {
-          if (entry.source in excludedSources) {
-            return NetworkResult.Error(NetworkFailure.SourceUnavailable())
-          }
           val client = animation
             ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
           val episodePageUrl =
             entry.episodePageUrls.getOrNull(episodeNumber - 1)
-          return when (
-            val result =
+          val ownResult =
+            if (entry.source in excludedSources) {
+              NetworkResult.Error(NetworkFailure.SourceUnavailable())
+            } else {
               client.resolveStreams(
                 item = entry.toAnimationItem(),
                 episodeNumber = episodeNumber,
                 episodePageUrl = episodePageUrl,
               )
-          ) {
-            is NetworkResult.Success ->
-              NetworkResult.Success(
-                ResolvedStreamsResult(
-                  links = result.data,
-                  activeSource = entry.source,
-                  attemptedSources = listOf(entry.source),
-                ),
-              )
-            is NetworkResult.Error -> NetworkResult.Error(result.failure)
+            }
+          if (ownResult is NetworkResult.Success) {
+            return NetworkResult.Success(
+              ResolvedStreamsResult(
+                links = ownResult.data,
+                activeSource = entry.source,
+                attemptedSources = listOf(entry.source),
+              ),
+            )
           }
+          // fix228: cross-source chain; NotFound never crosses.
+          val ownFailure =
+            (ownResult as NetworkResult.Error).failure
+          if (ownFailure !is NetworkFailure.NotFound) {
+            client.resolveCrossSource(
+              item = entry.toAnimationItem(),
+              episodeNumber = episodeNumber,
+              excludedSources = excludedSources,
+            )?.let { return it }
+          }
+          return NetworkResult.Error(ownFailure)
         }
       }
       // Adult entries carry no season data (grouped titles have
@@ -1971,7 +2013,20 @@ class AdultResolver(
       }
       val rawId = SourceIds.hanimeId(anime.id)
       val baseItem = rawId?.let { findItem(it) }
-        ?: return NetworkResult.Error(NetworkFailure.NotFound())
+      if (baseItem == null) {
+        // fix228: known title enters fallback chain directly.
+        if (anime.displayTitle.isBlank()) {
+          return NetworkResult.Error(NetworkFailure.NotFound())
+        }
+        return resolveViaFallbackChain(
+          anime,
+          episodeNumber,
+          excludedSources,
+        )
+          ?: NetworkResult.Error(
+            NetworkFailure.NotAvailableInAnySource(),
+          )
+      }
       // 1.0.29: a grouped title plays the EPISODE's own catalog item,
       // not the item the details page was opened from — the Hanime
       // handshake is by slug, and each episode has its own slug. A
