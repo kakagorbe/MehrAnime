@@ -883,7 +883,7 @@ class AnimeRepositoryImpl(
       (genres.orEmpty() + listOfNotNull(genre?.takeIf { it.isNotBlank() }))
         .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     val searchCacheKey =
-      trimmedQuery.lowercase() + "|" + (seasonYear?.toString() ?: "") +
+      trimmedQuery.lowercase() + "|rank236|" + (seasonYear?.toString() ?: "") +
         "|" + includedGenres.map(::normalizeGenreName).sorted().joinToString(",")
     if (!forceRefresh) {
       freshCached(searchResultCache, searchCacheKey)?.let { cached ->
@@ -951,18 +951,25 @@ class AnimeRepositoryImpl(
     // stable, so equal scores keep the priority order. No extra I/O:
     // Anime.titleCandidates is a pure computed property.
     val normalizedQuery = TitleNormalizer.normalizeSearchText(trimmedQuery)
+    // fix236: relevance band first, then freshness (season
+    // year; a year-less card takes its band median for
+    // ordering only), then exact score, then source priority.
     val ranked =
-      merged.sortedByDescending { anime ->
-        anime.titleCandidates.maxOfOrNull { candidate ->
-          TitleNormalizer.scoreNormalized(
-            normalizedQuery,
-            TitleNormalizer.normalizeSearchText(candidate),
-            trimmedQuery,
-            candidate,
-          )
-        }
-          ?: 0.0
-      }
+      TitleNormalizer.rankByRelevanceThenFreshness(
+        merged,
+        score = { anime ->
+          anime.titleCandidates.maxOfOrNull { candidate ->
+            TitleNormalizer.scoreNormalized(
+              normalizedQuery,
+              TitleNormalizer.normalizeSearchText(candidate),
+              trimmedQuery,
+              candidate,
+            )
+          }
+            ?: 0.0
+        },
+        dateEpochSec = { it.seasonYear?.toLong() },
+      )
     // fix215: genres = hard AND after ranking; unknown dropped.
     val yearFiltered =
       if (seasonYear == null) ranked
