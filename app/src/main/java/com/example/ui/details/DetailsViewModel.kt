@@ -434,10 +434,20 @@ class DetailsViewModel(
   }
 
   // fix213: merge one progressive union snapshot into the page.
-  // Union with the CURRENT list (never replace): rows another
+  // Union with the CURRENT list (never remove): rows another
   // partial already added stay, current metadata wins, order is
-  // (season, episode) as everywhere else.
+  // (season, episode) as everywhere else. fix234: the one
+  // exception is a bare existence placeholder row (an ahead
+  // episode AniVault proved early, carrying no metadata at
+  // all) — a richer entry for the SAME season and episode
+  // (e.g. the Filmjoo Persian-sub entry) upgrades it in
+  // place. A row with any real metadata is never replaced,
+  // and keys never cross seasons.
   private fun applyEnrichedEpisodes(animeId: Int, enriched: Anime) {
+    fun Episode.isBareExistenceEntry(): Boolean =
+      title.isBlank() && thumbnailUrl == null &&
+        airingAtEpochSec == null && externalSiteUrl == null &&
+        fileSizeBytes == null
     _uiState.update { current ->
       if (current is DetailsUiState.Success &&
         current.anime.id == animeId
@@ -452,10 +462,21 @@ class DetailsViewModel(
         }
         enriched.episodes.forEach { episode ->
           if (episode.episodeNumber > 0) {
-            merged.putIfAbsent(
-              (episode.seasonNumber ?: 1) to episode.episodeNumber,
-              episode,
-            )
+            val key =
+              (episode.seasonNumber ?: 1) to
+                episode.episodeNumber
+            val existing = merged[key]
+            if (existing == null) {
+              merged[key] = episode
+            } else if (existing.isBareExistenceEntry() &&
+              !episode.isBareExistenceEntry()
+            ) {
+              merged[key] = episode.copy(
+                animeId = existing.animeId,
+                seasonNumber = episode.seasonNumber
+                  ?: existing.seasonNumber,
+              )
+            }
           }
         }
         val episodes =
@@ -526,8 +547,10 @@ class DetailsViewModel(
   /**
    * fix232: the manual «آپدیت» button — every section.
    * Normal anime: own source re-fetched fresh first, then
-   * the forced sequential union (Filmjoo, Animex, Bolbol,
-   * AniVault). Adult sections: the repository refresh
+   * the forced sequential union (Filmjoo, AniVault, Animex,
+   * Bolbol — fix234 checks AniVault early so a proven ahead
+   * episode lands sooner; playback priority is unchanged).
+   * Adult sections: the repository refresh
    * re-asks their sources forced (catalog manual / guards
    * bypassed / episode union). The current list stays on
    * screen the whole time; fresh rows land progressively
