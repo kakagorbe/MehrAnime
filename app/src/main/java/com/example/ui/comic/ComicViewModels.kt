@@ -395,10 +395,10 @@ data class ComicDetailsUiState(
   val isRefreshingChapters: Boolean = false,
 )
 
-/** fix232: one finished comic chapter refresh. */
+/** fix232/fix233: one finished comic chapter refresh. */
 data class ComicRefreshResult(
   val addedCount: Int,
-  val complete: Boolean,
+  val failed: Boolean,
 )
 
 class ComicDetailsViewModel(
@@ -602,7 +602,7 @@ class ComicDetailsViewModel(
         _refreshResult.emit(
           ComicRefreshResult(
             addedCount = (afterIds - beforeIds).size,
-            complete = complete,
+            failed = !complete,
           )
         )
       }
