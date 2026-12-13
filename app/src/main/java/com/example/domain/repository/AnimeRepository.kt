@@ -461,15 +461,13 @@ interface AnimeRepository {
    * order, bypassing the enrich/catalog/once-per-session
    * guards and caches, and unions whatever episodes/info
    * they prove into the page — nothing already shown is
-   * removed. [onProgress] fires before each source leg so
-   * the button can name the source being checked;
-   * [onPartial] fires with a growing snapshot as each leg
-   * lands. The outcome's anime is the merged snapshot (null
-   * when no leg produced one) and `complete` is false when
-   * at least one leg failed/timed out, so the UI can say
-   * the check did not finish instead of claiming the list
-   * is current. Default keeps other implementations
-   * compiling (incomplete, nothing merged).
+   * removed. [onProgress] fires before each source leg;
+   * the UI must never name the source being checked
+   * (fix233: source names stay hidden). [onPartial] fires
+   * with a growing snapshot as each leg lands. The
+   * outcome's anime is the merged snapshot (null when no
+   * leg produced one). Default keeps other
+   * implementations compiling (nothing merged, failed).
    */
   suspend fun refreshDetails(
     anime: Anime,
@@ -622,8 +620,16 @@ enum class DetailsRefreshSource {
   ANIMATION_SOURCES,
 }
 
-/** fix232: merged snapshot (if any) + whether every leg answered. */
+/**
+ * fix232/fix233: merged snapshot (if any), whether every
+ * leg answered ([complete]), and whether at least one leg
+ * answered at all ([anyAnswered]). The UI says «error»
+ * only when nothing answered; some legs sleeping while
+ * the shown list is already current is «no update
+ * needed», never an error (Black Clover, 2026-12-13).
+ */
 data class DetailsRefreshOutcome(
   val anime: Anime?,
   val complete: Boolean,
+  val anyAnswered: Boolean = complete,
 )
