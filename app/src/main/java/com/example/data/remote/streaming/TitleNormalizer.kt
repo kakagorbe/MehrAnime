@@ -153,4 +153,61 @@ object TitleNormalizer {
     matches(firstTitle, secondTitle) || matches(secondTitle, firstTitle)
 
   private const val MATCH_THRESHOLD = 0.80
+
+  /** fix236: relevance band of a [score] (exact/contains/tokens/fuzzy). */
+  fun relevanceBucket(score: Double): Int = when {
+    score >= 0.999 -> 4
+    score >= 0.90 -> 3
+    score >= 0.85 -> 2
+    score >= 0.80 -> 1
+    else -> 0
+  }
+
+  /**
+   * fix236: search order for every section — relevance band
+   * first, freshness inside the band, exact score next, input
+   * order last (stable). A dateless card takes the median date
+   * of its own band for ORDERING ONLY (never written on the
+   * card), so sources that print no date are not exiled to
+   * the end; a fresher dated card rises, an older one sinks,
+   * a dateless one stays in the middle. No network, no field
+   * is invented.
+   */
+  fun <T> rankByRelevanceThenFreshness(
+    items: List<T>,
+    score: (T) -> Double,
+    dateEpochSec: (T) -> Long?,
+  ): List<T> {
+    if (items.size < 2) return items
+    val nowSec = System.currentTimeMillis() / 1000L
+    data class Row(
+      val item: T,
+      val bucket: Int,
+      val score: Double,
+      val date: Long?,
+      val index: Int,
+    )
+    val rows = items.mapIndexed { index, item ->
+      val s = score(item)
+      Row(
+        item, relevanceBucket(s), s,
+        dateEpochSec(item)?.takeIf { it in 1..nowSec + 86_400L },
+        index,
+      )
+    }
+    val medianByBucket =
+      rows.filter { it.date != null }
+        .groupBy { it.bucket }
+        .mapValues { (_, r) ->
+          r.map { it.date!! }.sorted().let { it[it.size / 2] }
+        }
+    return rows.sortedWith(
+      compareByDescending<Row> { it.bucket }
+        .thenByDescending {
+          it.date ?: medianByBucket[it.bucket] ?: Long.MIN_VALUE
+        }
+        .thenByDescending { it.score }
+        .thenBy { it.index },
+    ).map { it.item }
+  }
 }
