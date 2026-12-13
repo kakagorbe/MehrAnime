@@ -223,7 +223,7 @@ class AdultResolver(
   // 1.0.35: sex-video resolver (Pornhub -> RedTube -> Eporner ->
   // XVideos -> XNXX -> xHamster). Nullable like the others: without
   // it the sex-video functions return SourceUnavailable/NotFound.
-  private val sexVideo: SexVideoResolver? = null,
+  internal val sexVideo: SexVideoResolver? = null,
   // 1.0.59: where the hentai fallback registry persists
   // (hentai_fallback_registry.json). Null keeps the registry
   // memory-only (callers without a cache dir).
