@@ -164,6 +164,9 @@ data class HomeUiState(
   // gate, same manual-only loading as the hentai rows.
   val sexVideoTrending: List<Anime> = emptyList(),
   val sexVideoNewest: List<Anime> = emptyList(),
+  // fix235: top-rated sex-video row — same gate, same
+  // manual-only loading as the other sex-video rows.
+  val sexVideoTopRated: List<Anime> = emptyList(),
   // 1.0.40: "full video 18+" row — FreePornVideos ONLY, its latest
   // feed filtered to the site's own "Full Video" cards.
   val sexVideoFullVideo: List<Anime> = emptyList(),
