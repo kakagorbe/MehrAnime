@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
@@ -47,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +68,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
@@ -92,6 +97,7 @@ import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.glassBackdropBlur
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -103,6 +109,11 @@ fun DownloadsScreen(
   // (offline, at its saved page).
   onOpenComicReader: (comicId: String, chapterId: String, page: Int) -> Unit =
     { _, _, _ -> },
+  // fix227: live adults-gate check. Comic downloads are adult
+  // content: while the gate is locked their titles/covers never
+  // render here and the reader never opens from this tab. Video
+  // downloads are untouched. Default locked (safe).
+  isAdultUnlocked: () -> Boolean = { false },
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -123,6 +134,26 @@ fun DownloadsScreen(
   var showDeleteCompletedDialog by remember { mutableStateOf(false) }
   var pendingDeleteItem by remember { mutableStateOf<DownloadItem?>(null) }
   var missingFileItem by remember { mutableStateOf<DownloadItem?>(null) }
+  // fix227: gate state refreshed on return (ON_RESUME) and while
+  // the tab stays open (subscription expiry mid-page re-locks the
+  // comic section without leaving the tab).
+  var adultGateOpen by remember { mutableStateOf(isAdultUnlocked()) }
+  val downloadsLifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(downloadsLifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        adultGateOpen = isAdultUnlocked()
+      }
+    }
+    downloadsLifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { downloadsLifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+  LaunchedEffect(Unit) {
+    while (true) {
+      delay(15_000L)
+      adultGateOpen = isAdultUnlocked()
+    }
+  }
 
   // 1.0.18: "Save to phone" outcomes arrive here as one-shot events and
   // show as toasts — saved (with the file name) or a short reason.
@@ -597,10 +628,55 @@ fun DownloadsScreen(
 
         // fix220: comic chapter downloads — own section, own
         // queue and bulk actions, under the video downloads.
+        // fix227: adult content — locked gate shows only a generic
+        // locked row (no title, no cover, no actions); opening the
+        // reader re-checks the gate live at tap time.
+        if (uiState.comicDownloads.isNotEmpty() && !adultGateOpen) {
+          item(key = "comic_downloads_locked") {
+            Surface(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+              shape = RoundedCornerShape(18.dp),
+              color = MaterialTheme.colorScheme.surfaceContainer,
+              border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+              ),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Lock,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(22.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = stringResource(R.string.adults_locked_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                  Text(
+                    text = stringResource(R.string.adults_locked_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+          }
+        } else if (adultGateOpen) {
         comicDownloadItems(
           items = uiState.comicDownloads,
           onOpenReader = { item ->
-            viewModel.openComicDownload(item, onOpenComicReader)
+            if (isAdultUnlocked()) {
+              viewModel.openComicDownload(item, onOpenComicReader)
+            } else {
+              adultGateOpen = false
+            }
           },
           onPause = viewModel::pauseComicDownload,
           onResume = viewModel::resumeComicDownload,
@@ -610,6 +686,7 @@ fun DownloadsScreen(
           onResumeAll = viewModel::resumeAllComicDownloads,
           onDeleteCompleted = viewModel::deleteCompletedComicDownloads,
         )
+        }
       }
     }
 
