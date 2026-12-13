@@ -42,6 +42,8 @@ enum class SectionKind {
   // 1.0.35: sex-video "see all" pages (same Adults gate).
   SEXVIDEO_TRENDING,
   SEXVIDEO_NEWEST,
+  // fix235: top-rated sex-video see-all page (same Adults gate).
+  SEXVIDEO_TOP_RATED,
   // 1.0.40: "full video 18+" see-all page (FreePornVideos only).
   SEXVIDEO_FULL_VIDEO,
   // 1.0.42: "Brazzers" studio see-all page (FreePornVideos only).
