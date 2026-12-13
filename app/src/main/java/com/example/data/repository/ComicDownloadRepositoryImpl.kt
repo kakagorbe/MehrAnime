@@ -49,6 +49,16 @@ class ComicDownloadRepositoryImpl(
     details: ComicDetails,
     chapter: ComicChapter,
   ): String {
+    // fix230: remember every cover candidate (own cover
+    // first, next-source covers after) beside the download,
+    // even on the already-completed no-op path below — the
+    // worker and the download card both read this list.
+    ComicDownloadStore.writeCoverCandidates(
+      appContext.filesDir,
+      details.summary.id,
+      listOf(details.summary.coverUrl) +
+        details.summary.coverFallbackUrls,
+    )
     val downloadId = ComicDownloadStore.downloadIdOf(details.summary.id, chapter.id)
     // Never throws (same contract as video enqueue): a Room or
     // WorkManager failure marks the row FAILED with a retry in
@@ -99,7 +109,9 @@ class ComicDownloadRepositoryImpl(
       comicTitle = details.summary.title,
       chapterTitle = chapter.title,
       chapterNumber = chapter.number,
-      coverUrl = details.summary.coverUrl,
+      coverUrl =
+        details.summary.coverUrl?.takeIf { it.isNotBlank() }
+          ?: details.summary.coverFallbackUrls.firstOrNull(),
       comicType = details.summary.type.name,
       comicCountry = details.summary.country.name,
       comicStatus = details.summary.status.name,
@@ -410,6 +422,14 @@ class ComicDownloadRepositoryImpl(
       errorMessage = errorMessage,
       createdAtEpochMs = createdAtEpochMs,
       updatedAtEpochMs = updatedAtEpochMs,
+      // fix230: card cover order — stored file, row URL,
+      // then the next-source covers remembered at enqueue.
+      localCoverUrl =
+        ComicDownloadStore.localCoverUri(appContext.filesDir, comicId),
+      coverFallbackUrls =
+        ComicDownloadStore
+          .readCoverCandidates(appContext.filesDir, comicId)
+          .filter { it != coverUrl },
     )
 
   private companion object {
