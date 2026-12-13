@@ -495,6 +495,9 @@ class AdultResolver(
       episodes = episodeList,
       durationSeconds = durationSeconds,
       views = views,
+      // fix236: carry the real date onto the card so search
+      // freshness ordering can see it.
+      publishedAtUnix = publishedAtUnix,
     )
   }
 
@@ -765,6 +768,9 @@ class AdultResolver(
   internal val hentaiMamaClient: HentaiMamaApiClient? get() = hentaiMama
   // fix234: newest-pool bridges for AdultCrossFallback.
   internal val hentaiPlayClient: HentaiPlayApiClient? get() = hentaiPlay
+  // fix236: bridge for the episode-only details adapter.
+  internal val hStreamClient: HStreamApiClient? get() = hStream
+  internal val oppaiClient: OppaiStreamApiClient? get() = oppaiStream
   internal val hentaiNewestPoolLock = Any()
   internal var hentaiNewestPoolCache: HentaiNewestPool? = null
   internal var hentaiNewestPoolCachedAtMs = 0L
@@ -1436,8 +1442,11 @@ class AdultResolver(
         if (normalizedQuery.isBlank()) {
           matched.sortedByDescending { it.views }
         } else {
-          matched.sortedWith(
-            compareByDescending<HanimeItem> { item ->
+          // fix236: relevance band, then release freshness;
+          // views only break exact ties via input order.
+          TitleNormalizer.rankByRelevanceThenFreshness(
+            matched,
+            score = { item ->
               listOf(item.name, item.searchTitles)
                 .filter { it.isNotBlank() }
                 .maxOfOrNull { title ->
@@ -1448,7 +1457,8 @@ class AdultResolver(
                     rawTitle = title,
                   )
                 } ?: 0.0
-            }.thenByDescending { it.views },
+            },
+            dateEpochSec = { it.releasedAtUnix.takeIf { d -> d > 0L } },
           )
         }
       NetworkResult.Success(
@@ -3007,6 +3017,9 @@ class AdultResolver(
       countryOfOrigin = null,
       // 1.0.38: `cover_url` is the dedicated 268x394 portrait key art;
       coverImageUrl = coverUrl.ifBlank { posterUrl }.takeIf { it.isNotBlank() },
+      views = views,
+      // fix236: real release date on the card (search order).
+      publishedAtUnix = releasedAtUnix.takeIf { it > 0L },
       episodes =
         listOf(
           Episode(
