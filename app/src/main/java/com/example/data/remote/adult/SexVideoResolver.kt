@@ -23,6 +23,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -431,7 +432,23 @@ class SexVideoResolver(
       ) {
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
-          val homeFeeds = registerFeeds(result.data, saveDisk = true)
+          var homeFeeds = registerFeeds(result.data, saveDisk = true)
+          // fix228: the two single-source rows fill from
+          // the other sources when their source slept.
+          if (homeFeeds.fullVideo.isEmpty()) {
+            studioFallbackPage(
+              "full video", 1, brazzers = false, onTitlesUpdated,
+            )?.let {
+              homeFeeds = homeFeeds.copy(fullVideo = it.items)
+            }
+          }
+          if (homeFeeds.brazzers.isEmpty()) {
+            studioFallbackPage(
+              "brazzers", 1, brazzers = true, onTitlesUpdated,
+            )?.let {
+              homeFeeds = homeFeeds.copy(brazzers = it.items)
+            }
+          }
           if (homeFeeds.trending.isNotEmpty() ||
             homeFeeds.newest.isNotEmpty()
           ) {
@@ -691,6 +708,69 @@ class SexVideoResolver(
   }
 
   /**
+   * fix228: fill a single-source studio row from the
+   * other sources when its own source is down/empty.
+   * Same parallel search as the search tab, own source
+   * excluded; a row only keeps videos that prove they
+   * belong (studio name in title/tags/uploader, or a
+   * real full-length duration / full-video marker).
+   * Null when nothing proven answered.
+   */
+  private suspend fun studioFallbackPage(
+    query: String,
+    page: Int,
+    brazzers: Boolean,
+    onTitlesUpdated: ((List<Anime>) -> Unit)?,
+  ): SexVideoFeedPage? {
+    val result =
+      try {
+        apiClient.searchSexVideos(
+          query = query,
+          genres = emptySet(),
+          countries = emptySet(),
+          page = page,
+          sources =
+            SexVideoSource.entries
+              .filter { it != SexVideoSource.FREEPORNVIDEOS }
+              .toSet(),
+          onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        return null
+      }
+    val items =
+      when (result) {
+        is NetworkResult.Success -> result.data.items
+        is NetworkResult.Error -> return null
+      }.filter { item ->
+        if (brazzers) {
+          val haystack =
+            (listOf(item.title, item.uploader.orEmpty()) + item.tags)
+              .joinToString(" ")
+              .lowercase()
+          "brazzers" in haystack
+        } else {
+          item.isFullVideo ||
+            (item.durationSeconds ?: 0) >= 20 * 60 ||
+            "full video" in item.title.lowercase() ||
+            item.tags.any { "full video" in it.lowercase() }
+        }
+      }
+    if (items.isEmpty()) return null
+    val animes =
+      registerAll(items).map { it.toAnime() }
+        .also { rememberAnime(it) }
+    if (animes.isEmpty()) return null
+    return SexVideoFeedPage(
+      items = animes,
+      hasMore =
+        (result as NetworkResult.Success).data.hasMore,
+    )
+  }
+
+  /**
    * 1.0.40: one "full video 18+" page for its «مشاهده همه» section
    * page — FreePornVideos ONLY, latest feed filtered to the site's
    * own "Full Video" cards. Pages endlessly like the other
@@ -726,23 +806,49 @@ class SexVideoResolver(
       )
     }
     return try {
-      when (
-        val result =
+      // fix228: own source capped at 20 s; on error/empty
+      // the other sources fill the row (short cache, so
+      // the own source returns as soon as it recovers).
+      val capped =
+        withTimeoutOrNull(20_000L) {
           apiClient.fetchFullVideoFeedPage(
             page = page,
             onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
           )
+        }
+      when (
+        val result = capped
+          ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
       ) {
-        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+        is NetworkResult.Error ->
+          studioFallbackPage(
+            "full video", page, brazzers = false, onTitlesUpdated,
+          )?.also { storePage(cacheKey, it, complete = false) }
+            ?.let { NetworkResult.Success(it) }
+            ?: NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = registerAll(result.data.items)
           val animes = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(animes)
           val feedPage =
-            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
-          if (animes.isNotEmpty()) {
-            storePage(cacheKey, feedPage, result.data.complete)
+            if (animes.isEmpty()) {
+              studioFallbackPage(
+                "full video", page, brazzers = false, onTitlesUpdated,
+              ) ?: SexVideoFeedPage(
+                items = animes, hasMore = result.data.hasMore,
+              )
+            } else {
+              SexVideoFeedPage(
+                items = animes, hasMore = result.data.hasMore,
+              )
+            }
+          if (feedPage.items.isNotEmpty()) {
+            storePage(
+              cacheKey,
+              feedPage,
+              result.data.complete && animes.isNotEmpty(),
+            )
           }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
@@ -792,23 +898,46 @@ class SexVideoResolver(
       )
     }
     return try {
-      when (
-        val result =
+      val capped =
+        withTimeoutOrNull(20_000L) {
           apiClient.fetchBrazzersFeedPage(
             page = page,
             onTitlesUpdated = titleUpdateSink(onTitlesUpdated),
           )
+        }
+      when (
+        val result = capped
+          ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
       ) {
-        is NetworkResult.Error -> NetworkResult.Error(result.failure)
+        is NetworkResult.Error ->
+          studioFallbackPage(
+            "brazzers", page, brazzers = true, onTitlesUpdated,
+          )?.also { storePage(cacheKey, it, complete = false) }
+            ?.let { NetworkResult.Success(it) }
+            ?: NetworkResult.Error(result.failure)
         is NetworkResult.Success -> {
           val items = registerAll(result.data.items)
           val animes = items.map { it.toAnime() }
           // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
           rememberAnime(animes)
           val feedPage =
-            SexVideoFeedPage(items = animes, hasMore = result.data.hasMore)
-          if (animes.isNotEmpty()) {
-            storePage(cacheKey, feedPage, result.data.complete)
+            if (animes.isEmpty()) {
+              studioFallbackPage(
+                "brazzers", page, brazzers = true, onTitlesUpdated,
+              ) ?: SexVideoFeedPage(
+                items = animes, hasMore = result.data.hasMore,
+              )
+            } else {
+              SexVideoFeedPage(
+                items = animes, hasMore = result.data.hasMore,
+              )
+            }
+          if (feedPage.items.isNotEmpty()) {
+            storePage(
+              cacheKey,
+              feedPage,
+              result.data.complete && animes.isNotEmpty(),
+            )
           }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
@@ -1059,7 +1188,12 @@ class SexVideoResolver(
         val streamingSource = source.toStreamingSource()
         if (streamingSource in excludedSources) continue
         attempted.add(streamingSource)
-        val (candidates, searchFailed) = apiClient.searchSourceOutcome(source, anime.displayTitle)
+        // fix228: 20 s per source in the chain; a timeout
+        // is transient, exactly like a failed search.
+        val (candidates, searchFailed) =
+          withTimeoutOrNull(20_000L) {
+            apiClient.searchSourceOutcome(source, anime.displayTitle)
+          } ?: (emptyList<SexVideoItem>() to true)
         if (searchFailed) {
           // A failed search is transient — it proves nothing about
           // this video, and it blocks the dead marking below.
@@ -1150,7 +1284,14 @@ class SexVideoResolver(
     attempted: List<StreamingSource>,
   ): LinkAttempt {
     return try {
-      when (val result = apiClient.fetchVideoLinks(item)) {
+      val capped =
+        withTimeoutOrNull(20_000L) {
+          apiClient.fetchVideoLinks(item)
+        }
+          ?: return LinkAttempt.Transient(
+            NetworkFailure.SourceUnavailable(),
+          )
+      when (val result = capped) {
         is NetworkResult.Error ->
           when (result.failure) {
             is NetworkFailure.NotFound -> LinkAttempt.NoLinks(notFound = true)
