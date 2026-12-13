@@ -407,6 +407,11 @@ class NhentaiComicClient(
       status = ComicStatus.COMPLETED,
       pageCount = obj.optInt("num_pages").takeIf { it > 0 },
       favorites = obj.optLong("num_favorites").takeIf { it > 0 },
+      // fix234: the real upload date when the search payload
+      // carries it (the details payload does); absent reads
+      // as no date, never a guessed one.
+      updatedAtEpochSec =
+        obj.optLong("upload_date").takeIf { it > 0 },
     )
   }
 
