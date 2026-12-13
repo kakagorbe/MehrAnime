@@ -7,6 +7,7 @@ import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.common.fetchTextCancellable
 import com.example.data.remote.common.fetchTextPartialCancellable
+import com.example.data.remote.streaming.TitleNormalizer
 import com.example.data.remote.streaming.normalizeQualityLabel
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -1000,7 +1001,14 @@ class SexVideoApiClient(
         perSource.flatten().distinctBy { it.pageUrl }
           .sortedByDescending { it.views }
       } else {
-        roundRobinMerge(perSource)
+        // fix236: relevance band first, freshness inside it;
+        // the round-robin order stays the stable tiebreak so
+        // source diversity survives exact ties.
+        TitleNormalizer.rankByRelevanceThenFreshness(
+          roundRobinMerge(perSource),
+          score = { TitleNormalizer.score(trimmedQuery, it.title) },
+          dateEpochSec = { it.publishedAtUnix },
+        )
       }
     return SexVideoPage(
       items = cheapTitles(merged, perSource.flatten().map { it.title }),
