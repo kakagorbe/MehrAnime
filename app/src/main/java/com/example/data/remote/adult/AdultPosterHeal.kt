@@ -58,8 +58,8 @@ private val crossDetailsAttemptedStore = HashSet<Int>()
 
 /** True only for the first cross-details attempt per id/session. */
 internal fun AdultResolver.markCrossDetailsAttempted(domainId: Int): Boolean =
-  synchronized(crossDetailsAttempted) {
-    crossDetailsAttempted.add(domainId)
+  synchronized(crossDetailsAttemptedStore) {
+    crossDetailsAttemptedStore.add(domainId)
   }
 
 /**
