@@ -89,6 +89,15 @@ class ComicRepositoryImpl(
   private val proofCacheLock = Any()
   private val proofCache =
     LinkedHashMap<String, Boolean>(16, 0.75f, true)
+  // fix228: last-seen cards, so a dead source's details
+  // can be looked up by its known title on other sources.
+  private val knownSummariesLock = Any()
+  private val knownSummaries =
+    LinkedHashMap<String, ComicSummary>()
+  // fix228: proven cross-source substitute per original
+  // id (same title key), remembered for the chapter open.
+  private val fallbackByOriginalId =
+    LinkedHashMap<String, ComicSummary>()
   private var genreOptionsCache: List<ComicGenreOption>? = null
   private var genreOptionsCacheAtMs: Long = 0L
   private var vocabularyRefreshing = false
@@ -360,6 +369,7 @@ class ComicRepositoryImpl(
     // candidates caches only briefly (the incomplete TTL), so
     // the next load retries them instead of serving the short
     // page for the full complete-page TTL.
+    rememberSummaries(merged)
     storePage(
       cacheKey,
       resultPage,
@@ -894,13 +904,145 @@ class ComicRepositoryImpl(
     )
   }
 
+  private fun rememberSummaries(items: List<ComicSummary>) {
+    synchronized(knownSummariesLock) {
+      for (item in items) knownSummaries[item.id] = item
+      while (knownSummaries.size > 2_000) {
+        knownSummaries.remove(knownSummaries.keys.first())
+      }
+    }
+  }
+
+  /** Known title for [comicId]: card, history, downloads. */
+  private suspend fun knownTitle(comicId: String): String? {
+    synchronized(knownSummariesLock) {
+      knownSummaries[comicId]?.title
+        ?.takeIf { it.isNotBlank() }
+        ?.let { return it }
+    }
+    synchronized(pageCacheLock) {
+      for ((_, page) in pageCache.values) {
+        page.items.firstOrNull { it.id == comicId }
+          ?.title?.takeIf { it.isNotBlank() }
+          ?.let { return it }
+      }
+    }
+    runCatching {
+      continueReadingDao.getForComic(comicId)?.title
+    }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
+    return localDetails(comicId)?.summary?.title
+      ?.takeIf { it.isNotBlank() }
+  }
+
+  /**
+   * fix228: same-title candidates on the OTHER sources.
+   * The title key is the merge dedupe key (brackets and
+   * punctuation dropped, remaining words exact) — a
+   * candidate must land on the very same key. Search and
+   * details go through the clients' own filtered paths,
+   * exactly like an ordinary card.
+   */
+  private suspend fun crossSourceCandidates(
+    comicId: String,
+    ownKind: ComicSourceKind,
+  ): List<ComicSummary> {
+    val title = knownTitle(comicId) ?: return emptyList()
+    val key = titleDedupeKey(title)
+    if (key.isBlank()) return emptyList()
+    val filters = ComicFilters(query = key)
+    val pages =
+      coroutineScope {
+        clients
+          .filter { it.kind != ownKind && it.supports(filters) }
+          .map { client ->
+            async {
+              try {
+                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+                  client.search(filters, page = 1)
+                }
+              } catch (e: CancellationException) {
+                throw e
+              } catch (_: Exception) {
+                null
+              }
+            }
+          }
+          .map { it.await() }
+      }
+    return pages
+      .filterIsInstance<NetworkResult.Success<ComicListPage>>()
+      .flatMap { it.data.items }
+      .filter {
+        it.id != comicId &&
+          !it.coverUrl.isNullOrBlank() &&
+          titleDedupeKey(it.title) == key
+      }
+      .distinctBy { it.id }
+      .also { rememberSummaries(it) }
+  }
+
+  /**
+   * fix228: details of a proven same-title copy on
+   * another source, under ITS OWN id (never rendered
+   * under the original card's id). Null when no copy
+   * proves itself.
+   */
+  private suspend fun crossSourceDetails(
+    comicId: String,
+    ownKind: ComicSourceKind,
+  ): ComicDetails? {
+    for (candidate in crossSourceCandidates(comicId, ownKind)
+      .take(3)) {
+      val client =
+        clients.firstOrNull { it.kind == candidate.source }
+          ?: continue
+      val result =
+        try {
+          withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+            client.details(candidate.sourceKey)
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        }
+      val data =
+        (result as? NetworkResult.Success<ComicDetails>)?.data
+          ?: continue
+      if (data.summary.id != candidate.id) continue
+      if (titleDedupeKey(data.summary.title) !=
+        titleDedupeKey(candidate.title)
+      ) {
+        continue
+      }
+      synchronized(knownSummariesLock) {
+        fallbackByOriginalId[comicId] = data.summary
+      }
+      rememberSummaries(listOf(data.summary))
+      return data
+    }
+    return null
+  }
+
   override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
     val (kind, sourceKey) =
       parseComicId(comicId) ?: return NetworkResult.Error(NetworkFailure.NotFound())
     val client =
       clients.firstOrNull { it.kind == kind }
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    val result = client.details(sourceKey)
+    // fix228: 20 s cap on the own source, so a hung
+    // source reaches the fallback instead of the call
+    // timeout. A timeout reads as its failure.
+    val result =
+      try {
+        withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+          client.details(sourceKey)
+        } ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        NetworkResult.Error(NetworkFailure.Unknown(e))
+      }
     // Identity guard: a details payload whose own id is not the
     // requested comic id must never render under this card.
     if (
@@ -916,8 +1058,18 @@ class ComicRepositoryImpl(
     // stay reachable and readable with no connection at all.
     if (result is NetworkResult.Error) {
       localDetails(comicId)?.let { return NetworkResult.Success(it) }
+      // fix228: own source down — a proven same-title
+      // copy on another source opens instead.
+      crossSourceDetails(comicId, kind)
+        ?.let { return NetworkResult.Success(it) }
       return result
     }
+    rememberSummaries(
+      listOf(
+        (result as NetworkResult.Success<ComicDetails>)
+          .data.summary,
+      ),
+    )
     // fix220: a downloaded chapter the source no longer lists
     // (removed/renumbered) must not vanish from details while
     // its files are on the phone; append it after the live list.
@@ -959,12 +1111,85 @@ class ComicRepositoryImpl(
     val client =
       clients.firstOrNull { it.kind == kind }
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    val result = client.chapter(sourceKey, chapterId)
+    val result =
+      try {
+        withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+          client.chapter(sourceKey, chapterId)
+        } ?: NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        NetworkResult.Error(NetworkFailure.Unknown(e))
+      }
     if (
       result is NetworkResult.Success &&
         result.data.comicId != comicId
     ) {
       return NetworkResult.Error(NetworkFailure.NotFound())
+    }
+    if (result is NetworkResult.Error) {
+      // fix228: cross-source chapter, ONLY for a proven
+      // single-gallery copy (one chapter in its details)
+      // of a title not known to be multi-chapter — chapter
+      // numbering is never mapped across sources.
+      val knownCount =
+        synchronized(knownSummariesLock) {
+          knownSummaries[comicId]?.chapterCount
+        }
+      if (knownCount == null || knownCount == 1) {
+        val substitute =
+          synchronized(knownSummariesLock) {
+            fallbackByOriginalId[comicId]
+          }
+        val details =
+          if (substitute != null) {
+            val subClient =
+              clients.firstOrNull { it.kind == substitute.source }
+            try {
+              subClient?.let {
+                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+                  it.details(substitute.sourceKey)
+                }
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              null
+            }?.let {
+              (it as? NetworkResult.Success<ComicDetails>)?.data
+            }
+          } else {
+            crossSourceDetails(comicId, kind)
+          }
+        val onlyChapter = details?.chapters?.singleOrNull()
+        if (details != null && onlyChapter != null) {
+          val subClient =
+            clients.firstOrNull {
+              it.kind == details.summary.source
+            }
+          val content =
+            try {
+              subClient?.let {
+                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
+                  it.chapter(
+                    details.summary.sourceKey,
+                    onlyChapter.id,
+                  )
+                }
+              }
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              null
+            }
+          if (content is NetworkResult.Success &&
+            content.data.comicId == details.summary.id &&
+            content.data.pages.isNotEmpty()
+          ) {
+            return content
+          }
+        }
+      }
     }
     return result
   }
@@ -1041,10 +1266,50 @@ class ComicRepositoryImpl(
     pageIndex: Int,
     pageCount: Int,
   ) {
+    saveProgressRows(
+      comicId = details.summary.id,
+      title = details.summary.title,
+      coverUrl = details.summary.coverUrl,
+      chapterId = chapterId,
+      chapterTitle = chapterTitle,
+      pageIndex = pageIndex,
+      pageCount = pageCount,
+    )
+  }
+
+  override suspend fun saveProgressOffline(
+    comicId: String,
+    title: String,
+    coverUrl: String?,
+    chapterId: String,
+    chapterTitle: String,
+    pageIndex: Int,
+    pageCount: Int,
+  ) {
+    saveProgressRows(
+      comicId = comicId,
+      title = title,
+      coverUrl = coverUrl,
+      chapterId = chapterId,
+      chapterTitle = chapterTitle,
+      pageIndex = pageIndex,
+      pageCount = pageCount,
+    )
+  }
+
+  private suspend fun saveProgressRows(
+    comicId: String,
+    title: String,
+    coverUrl: String?,
+    chapterId: String,
+    chapterTitle: String,
+    pageIndex: Int,
+    pageCount: Int,
+  ) {
     val now = System.currentTimeMillis()
     chapterProgressDao.upsert(
       ComicChapterProgressEntity(
-        comicId = details.summary.id,
+        comicId = comicId,
         chapterId = chapterId,
         pageIndex = pageIndex,
         pageCount = pageCount,
@@ -1053,9 +1318,9 @@ class ComicRepositoryImpl(
     )
     continueReadingDao.upsert(
       ComicContinueReadingEntity(
-        comicId = details.summary.id,
-        title = details.summary.title,
-        coverUrl = details.summary.coverUrl,
+        comicId = comicId,
+        title = title,
+        coverUrl = coverUrl,
         chapterId = chapterId,
         chapterTitle = chapterTitle,
         pageIndex = pageIndex,
