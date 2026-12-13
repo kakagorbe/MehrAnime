@@ -295,10 +295,13 @@ class HostRotator(
     }
   }
 
+  // fix227: 403/404 also rotate — a host that blocks this IP (403)
+  // or no longer serves the path (404) must not stop the mirror
+  // host from being tried.
   private fun isRetryable(e: Throwable): Boolean =
     when (e) {
       is IOException -> true
-      is HttpStatusException -> e.code >= 500
+      is HttpStatusException -> e.code >= 500 || e.code == 403 || e.code == 404
       else -> false
     }
 
