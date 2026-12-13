@@ -435,8 +435,12 @@ class HomeViewModel(
    */
   private fun refreshAdultCardMetadata() {
     val state = _uiState.value
+    // fix230: the hentai home rows patch too — a healed
+    // poster / enriched registry card must show on return
+    // there exactly like the film and animation rows.
     val ids =
-      (state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo +
+      (state.adultsTrending + state.adultsNewest +
+          state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo +
           state.sexVideoBrazzers + state.adultsAnimation)
         .map { it.id }
         .distinct()
@@ -448,6 +452,8 @@ class HomeViewModel(
       if (cards.isEmpty()) return@launch
       _uiState.update { s ->
         s.copy(
+          adultsTrending = s.adultsTrending.patchRegistryCards(cards),
+          adultsNewest = s.adultsNewest.patchRegistryCards(cards),
           sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
           sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
@@ -611,6 +617,8 @@ class HomeViewModel(
     viewModelScope.launch {
       _uiState.update { s ->
         s.copy(
+          adultsTrending = s.adultsTrending.patchRegistryCards(cards),
+          adultsNewest = s.adultsNewest.patchRegistryCards(cards),
           sexVideoTrending = s.sexVideoTrending.patchRegistryCards(cards),
           sexVideoNewest = s.sexVideoNewest.patchRegistryCards(cards),
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
