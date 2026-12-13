@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.PasswordCheckOutcome
+import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.VpnDetector
@@ -252,6 +253,19 @@ class HomeViewModel(
             lastFeedsLoadedAtMs = System.currentTimeMillis()
           }
           is NetworkResult.Error -> {
+            // fix227: home feed failures were invisible in the
+            // diag log (vc119 log had only VPN/WORKER lines), so
+            // the cause could not be read from it. Log the failure
+            // kind + the VPN-check state that phrases the message.
+            DiagLogger.log(
+              "HOME",
+              "feed FAIL failure=" +
+                result.failure::class.simpleName +
+                " online=" + isDeviceOnline() +
+                " country=" + VpnDetector.countryCodeFlow.value +
+                " vpnCheckFailed=" +
+                VpnDetector.checkFailedFlow.value,
+            )
             val hasAnyContent =
               previous.trendingItems.isNotEmpty() ||
                 previous.latestItems.isNotEmpty() ||
@@ -802,6 +816,15 @@ class HomeViewModel(
             }
           }
           is NetworkResult.Error -> {
+            DiagLogger.log(
+              "HOME",
+              "genre FAIL failure=" +
+                result.failure::class.simpleName +
+                " genre=" + genreName +
+                " country=" + VpnDetector.countryCodeFlow.value +
+                " vpnCheckFailed=" +
+                VpnDetector.checkFailedFlow.value,
+            )
             // Keep the previously loaded genre items: only the error is set.
             _uiState.update {
               it.copy(
