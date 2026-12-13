@@ -1900,15 +1900,15 @@ class AnimationApiClient(
         AnimationItem(
           source = StreamingSource.WATCHHENTAI,
           views = meta?.views ?: 0L,
-          publishedAtUnix = meta?.publishedAtUnix,
+          // fix237: one publishedAtUnix only (duplicate arg
+          // broke the build); card meta first, then the
+          // container card date, never guessed.
+          publishedAtUnix =
+            meta?.publishedAtUnix ?: cardPublishedAtUnix(container),
           rawId = pageUrl.trimEnd('/').substringAfterLast('/'),
           title = cleanTitle(title),
           pageUrl = pageUrl,
           posterUrl = poster?.takeIf { it.startsWith("http") },
-          // fix234: a real card date when the card carries one
-          // (data-timestamp / time[datetime] / relative text);
-          // null otherwise — never guessed.
-          publishedAtUnix = cardPublishedAtUnix(container),
           tags = listOfNotNull(genreSlug?.replace('-', ' ')),
         )
       }
