@@ -1095,10 +1095,11 @@ class AdultResolver(
 
   /**
    * 1.0.36: one sex-video feed page for a «مشاهده همه» section
-   * page — [trending] picks most-viewed, otherwise newest-first.
+   * page — [kind] picks most-viewed, newest-first or (fix235)
+   * top-rated.
    */
   suspend fun fetchSexVideoFeedPage(
-    trending: Boolean,
+    kind: SexVideoFeedKind,
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
@@ -1108,7 +1109,7 @@ class AdultResolver(
       val resolver = sexVideo
         ?: return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       resolver.fetchFeedPage(
-        trending, page, onPartial, onTitlesUpdated, forceRefresh,
+        kind, page, onPartial, onTitlesUpdated, forceRefresh,
       )
     } catch (e: CancellationException) {
       throw e
