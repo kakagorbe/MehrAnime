@@ -399,28 +399,75 @@ class ComicDetailsViewModel(
   private val _uiState = MutableStateFlow(ComicDetailsUiState())
   val uiState: StateFlow<ComicDetailsUiState> = _uiState.asStateFlow()
 
+  // fix230: progress / continue / downloads bind to the
+  // REAL details id. When the own source is down and the
+  // details come from a proven same-title copy, that copy's
+  // id is the one chapters download and progress saves
+  // under — observing the route id showed empty ticks and
+  // hid the downloads the page itself had queued.
+  private var boundComicId: String? = null
+  private var progressJob: Job? = null
+  private var continueJob: Job? = null
+  private var downloadsJob: Job? = null
+
   init {
+    bindObservations(comicId)
     load()
-    viewModelScope.launch {
-      comicRepository.observeChapterProgress(comicId).collect { rows ->
-        _uiState.update {
-          it.copy(progressByChapter = rows.associateBy { row -> row.chapterId })
-        }
-      }
+  }
+
+  private fun bindObservations(id: String) {
+    if (boundComicId == id) return
+    boundComicId = id
+    progressJob?.cancel()
+    continueJob?.cancel()
+    downloadsJob?.cancel()
+    // Rows of the previous id must not flash under the new
+    // details while its own rows load.
+    _uiState.update {
+      it.copy(
+        progressByChapter = emptyMap(),
+        continueReading = null,
+        downloadsByChapter = emptyMap(),
+      )
     }
-    viewModelScope.launch {
-      val continueReading = comicRepository.getContinueReading(comicId)
-      _uiState.update { it.copy(continueReading = continueReading) }
-    }
-    val downloads = comicDownloadRepository
-    if (downloads != null) {
+    progressJob =
       viewModelScope.launch {
-        downloads.observeForComic(comicId).collect { rows ->
+        comicRepository.observeChapterProgress(id).collect { rows ->
           _uiState.update {
-            it.copy(downloadsByChapter = rows.associateBy { row -> row.chapterId })
+            it.copy(
+              progressByChapter =
+                rows.associateBy { row -> row.chapterId },
+            )
           }
         }
       }
+    continueJob =
+      viewModelScope.launch {
+        val continueReading = comicRepository.getContinueReading(id)
+        _uiState.update { state ->
+          state.copy(
+            continueReading =
+              continueReading?.takeIf { row ->
+                val chapters = state.details?.chapters
+                chapters == null ||
+                  chapters.any { it.id == row.chapterId }
+              },
+          )
+        }
+      }
+    val downloads = comicDownloadRepository
+    if (downloads != null) {
+      downloadsJob =
+        viewModelScope.launch {
+          downloads.observeForComic(id).collect { rows ->
+            _uiState.update {
+              it.copy(
+                downloadsByChapter =
+                  rows.associateBy { row -> row.chapterId },
+              )
+            }
+          }
+        }
     }
   }
 
@@ -463,15 +510,25 @@ class ComicDetailsViewModel(
     }
     viewModelScope.launch {
       when (val result = comicRepository.getDetails(comicId)) {
-        is NetworkResult.Success ->
+        is NetworkResult.Success -> {
+          // fix230: rebind to the real (possibly substitute)
+          // id before the chapter list renders its ticks.
+          bindObservations(result.data.summary.id)
           _uiState.update {
             it.copy(
               details = result.data,
               isLoading = false,
               isUnreachable = false,
               isNotFound = false,
+              continueReading =
+                it.continueReading?.takeIf { row ->
+                  result.data.chapters.any { chapter ->
+                    chapter.id == row.chapterId
+                  }
+                },
             )
           }
+        }
         is NetworkResult.Error ->
           _uiState.update {
             it.copy(
@@ -545,27 +602,50 @@ class ComicReaderViewModel(
   // details arrive after the user already scrolled.
   private var lastPageIndex: Int = initialPage
 
+  // fix230: the id the open content really belongs to —
+  // the route id until details/content prove a substitute
+  // copy served them. Downloads observe THIS id.
+  private var boundComicId: String? = null
+  private var downloadsJob: Job? = null
+
   init {
+    bindDownloads(comicId)
     loadDetails()
     openChapter(initialChapterId, initialPage)
-    val downloads = comicDownloadRepository
-    if (downloads != null) {
+  }
+
+  private fun bindDownloads(id: String) {
+    if (boundComicId == id) return
+    boundComicId = id
+    downloadsJob?.cancel()
+    _uiState.update { it.copy(downloadsByChapter = emptyMap()) }
+    val downloads = comicDownloadRepository ?: return
+    downloadsJob =
       viewModelScope.launch {
-        downloads.observeForComic(comicId).collect { rows ->
+        downloads.observeForComic(id).collect { rows ->
           _uiState.update {
-            it.copy(downloadsByChapter = rows.associateBy { row -> row.chapterId })
+            it.copy(
+              downloadsByChapter =
+                rows.associateBy { row -> row.chapterId },
+            )
           }
         }
       }
-    }
   }
 
   /** fix220: queue the open chapter for offline reading. */
   fun downloadCurrentChapter() {
     val details = _uiState.value.details ?: return
-    val chapter = _uiState.value.content?.chapter ?: return
+    val content = _uiState.value.content ?: return
+    // fix230: never queue a chapter under a details id the
+    // content does not belong to (substitute chapter under
+    // the original id, or the reverse) — the row would
+    // resolve against the wrong source forever.
+    if (details.summary.id != content.comicId) return
     val downloads = comicDownloadRepository ?: return
-    viewModelScope.launch { downloads.enqueueChapter(details, chapter) }
+    viewModelScope.launch {
+      downloads.enqueueChapter(details, content.chapter)
+    }
   }
 
   fun pauseCurrentChapterDownload() {
@@ -604,8 +684,29 @@ class ComicReaderViewModel(
     }
     loadJob =
       viewModelScope.launch {
-        when (val result = comicRepository.getChapter(comicId, chapterId)) {
+        // fix230: once a substitute proved itself, later
+        // chapters open under its real id directly instead
+        // of re-running the cross-source search per chapter.
+        val loadedDetails = _uiState.value.details
+        val requestComicId =
+          when {
+            // Picked from the shown chapter list: that
+            // list's own id owns the chapter id.
+            loadedDetails != null &&
+              loadedDetails.chapters.any { it.id == chapterId } ->
+              loadedDetails.summary.id
+            // Next/previous from the open content: the
+            // content's real id owns its neighbour ids.
+            boundComicId != null && boundComicId != comicId ->
+              boundComicId!!
+            else -> comicId
+          }
+        when (
+          val result =
+            comicRepository.getChapter(requestComicId, chapterId)
+        ) {
           is NetworkResult.Success -> {
+            bindDownloads(result.data.comicId)
             _uiState.update {
               it.copy(
                 content = result.data,
@@ -646,9 +747,29 @@ class ComicReaderViewModel(
     if (content.pages.isEmpty()) return
     val page = pageIndex.coerceIn(0, content.pages.size - 1)
     val details = _uiState.value.details
-    if (details != null) {
+    // fix230: progress saves under the CONTENT's real id,
+    // and the details payload is only used when it is that
+    // same comic — substitute details must never absorb
+    // the original chapter's progress (or the reverse).
+    if (details != null && details.summary.id == content.comicId) {
       comicRepository.saveProgress(
         details = details,
+        chapterId = content.chapter.id,
+        chapterTitle = content.chapter.title,
+        pageIndex = page,
+        pageCount = content.pages.size,
+      )
+      return
+    }
+    if (details != null) {
+      // Same proven work, different id: title/cover are
+      // honest for the content id, the chapter is its own.
+      comicRepository.saveProgressOffline(
+        comicId = content.comicId,
+        title = details.summary.title,
+        coverUrl =
+          details.summary.coverUrl?.takeIf { it.isNotBlank() }
+            ?: details.summary.coverFallbackUrls.firstOrNull(),
         chapterId = content.chapter.id,
         chapterTitle = content.chapter.title,
         pageIndex = page,
@@ -660,11 +781,13 @@ class ComicReaderViewModel(
     // chapter is downloaded — save from the download row's
     // title/cover instead of dropping the progress.
     val download =
-      _uiState.value.downloadsByChapter[content.chapter.id] ?: return
+      _uiState.value.downloadsByChapter[content.chapter.id]
+        ?.takeIf { it.comicId == content.comicId }
+        ?: return
     comicRepository.saveProgressOffline(
-      comicId = comicId,
+      comicId = content.comicId,
       title = download.comicTitle,
-      coverUrl = download.coverUrl,
+      coverUrl = download.localCoverUrl ?: download.coverUrl,
       chapterId = content.chapter.id,
       chapterTitle = content.chapter.title,
       pageIndex = page,
@@ -687,6 +810,12 @@ class ComicReaderViewModel(
     viewModelScope.launch {
       when (val result = comicRepository.getDetails(comicId)) {
         is NetworkResult.Success -> {
+          // fix230: downloads follow the real details id;
+          // the content bind (when it lands) wins if the
+          // two ever disagree.
+          if (_uiState.value.content == null) {
+            bindDownloads(result.data.summary.id)
+          }
           _uiState.update { it.copy(details = result.data) }
           // The chapter may have loaded first; record the resting
           // position now that the details (title/cover) exist.
