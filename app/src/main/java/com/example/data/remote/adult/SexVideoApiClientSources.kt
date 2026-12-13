@@ -197,6 +197,16 @@ internal suspend fun SexVideoApiClient.xHamsterNewest(page: Int = 1): List<SexVi
   return parseXHamsterObjects(fetchText(url))
 }
 
+internal suspend fun SexVideoApiClient.xHamsterMostViewed(page: Int = 1): List<SexVideoItem> {
+  // fix235: /most-viewed + /most-viewed/<1-based> — verified
+  // live 2026-12-13 (pageLinkTemplate `/most-viewed/{#}`, same
+  // videoThumbProps objects as /newest).
+  val url =
+    if (page <= 1) "https://xhamster.com/most-viewed"
+    else "https://xhamster.com/most-viewed/${page.coerceAtLeast(1)}"
+  return parseXHamsterObjects(fetchText(url))
+}
+
 /**
  * The pages embed video objects (`videoThumbProps` array on search;
  * the same object shape on /newest). Preferred path: extract the
@@ -355,19 +365,59 @@ internal suspend fun SexVideoApiClient.pornTrexSearch(
   return parsePornTrexCards(fetchText(url))
 }
 
-internal suspend fun SexVideoApiClient.pornTrexFeed(page: Int = 1): List<SexVideoItem> {
+internal suspend fun SexVideoApiClient.pornTrexFeed(page: Int = 1): List<SexVideoItem> =
   // 1.0.58: `/latest-updates/` (85/page, verified 2026-12-04;
   // p1 vs p2 share 2 sticky cards, deduped by pageUrl in the
-  // merge). One listing serves both merges, like RedTube's
-  // single feed: trending sorts it by views, newest keeps the
-  // site's own newest-first order (cards carry no publish date).
+  // merge). fix235: newest only — trending / top-rated have
+  // their own real listings below.
+  pornTrexListing("latest-updates", page)
+
+internal suspend fun SexVideoApiClient.pornTrexMostPopular(page: Int = 1): List<SexVideoItem> =
+  // fix235: `/most-popular/` — verified live 2026-12-13 (200,
+  // same cards, views order).
+  pornTrexListing("most-popular", page)
+
+internal suspend fun SexVideoApiClient.pornTrexTopRated(page: Int = 1): List<SexVideoItem> =
+  // fix235: `/top-rated/` — verified live 2026-12-13 (200,
+  // same cards, rating order).
+  pornTrexListing("top-rated", page)
+
+private suspend fun SexVideoApiClient.pornTrexListing(
+  segment: String,
+  page: Int,
+): List<SexVideoItem> {
   val url =
     if (page <= 1) {
-      "https://www.porntrex.com/latest-updates/"
+      "https://www.porntrex.com/$segment/"
     } else {
-      "https://www.porntrex.com/latest-updates/${page.coerceAtLeast(1)}/"
+      "https://www.porntrex.com/$segment/${page.coerceAtLeast(1)}/"
     }
   return parsePornTrexCards(fetchText(url))
+}
+
+/**
+ * fix235: card age ("32 seconds ago" .. "5 years ago", verified
+ * live 2026-12-13 on latest-updates) -> publish time. The LAST
+ * match in the card text wins: the age sits after the title in
+ * the card, so a title that itself says "3 days ago" cannot
+ * shadow the real age. Month = 30 days, year = 365 days (the
+ * site's own rounding is coarser than that anyway).
+ */
+private fun pornTrexPublishedAtUnix(cardText: String, nowUnix: Long): Long? {
+  val match = Regex("(\\d+)\\s+(second|minute|hour|day|week|month|year)s?\\s+ago", RegexOption.IGNORE_CASE).findAll(cardText).lastOrNull() ?: return null
+  val amount = match.groupValues[1].toLongOrNull() ?: return null
+  val unitSeconds =
+    when (match.groupValues[2].lowercase()) {
+      "second" -> 1L
+      "minute" -> 60L
+      "hour" -> 3_600L
+      "day" -> 86_400L
+      "week" -> 604_800L
+      "month" -> 2_592_000L
+      "year" -> 31_536_000L
+      else -> return null
+    }
+  return nowUnix - amount * unitSeconds
 }
 
 /**
@@ -375,11 +425,12 @@ internal suspend fun SexVideoApiClient.pornTrexFeed(page: Int = 1): List<SexVide
  * `a.thumb > img.cover[data-src]` (thumb), `div.viewsthumb`
  * ("11 130 views" — the space is the thousands separator),
  * `div.durations` ("8:10"), `p.inf > a` (title attr) and the
- * rating % in the `ul.list-unstyled` ("100%"). The age ("5 years
- * ago") is relative text, never parsed into a date.
+ * rating % in the `ul.list-unstyled` ("100%") and the relative
+ * age ("32 seconds ago"), parsed into publishedAtUnix (fix235).
  */
 internal fun SexVideoApiClient.parsePornTrexCards(html: String): List<SexVideoItem> {
   val doc = Jsoup.parse(html)
+  val nowUnix = System.currentTimeMillis() / 1000L
   val byUrl = LinkedHashMap<String, SexVideoItem>()
   for (block in doc.select("div.video-preview-screen")) {
     val link = block.selectFirst("a[href^=\"https://www.porntrex.com/video/\"]") ?: continue
@@ -423,7 +474,7 @@ internal fun SexVideoApiClient.parsePornTrexCards(html: String): List<SexVideoIt
         durationSeconds = parseDuration(durationText),
         views = parseCompactCount(viewsText),
         ratingPercent = rating,
-        publishedAtUnix = null,
+        publishedAtUnix = pornTrexPublishedAtUnix(block.text(), nowUnix),
         tags = emptyList(),
       )
     }
@@ -544,14 +595,22 @@ internal suspend fun SexVideoApiClient.youJizzSearch(
 internal suspend fun SexVideoApiClient.youJizzFeed(page: Int = 1): List<SexVideoItem> {
   // 1.0.58: the homepage IS the most-popular listing; page 2+
   // is `/most-popular/<N>.html` (verified live 2026-12-04: 24
-  // cards). One listing serves both merges, like RedTube's
-  // single feed (cards carry no publish date).
+  // cards). fix235: it is NOT a newest listing (no newest URL
+  // found live 2026-12-13), so it serves trending only and is
+  // out of the newest merge; search keeps using search.
   val url =
     if (page <= 1) {
       "https://www.youjizz.com/"
     } else {
       "https://www.youjizz.com/most-popular/${page.coerceAtLeast(1)}.html"
     }
+  return parseYouJizzCards(fetchText(url))
+}
+
+internal suspend fun SexVideoApiClient.youJizzTopRated(page: Int = 1): List<SexVideoItem> {
+  // fix235: `/top-rated/<1-based>.html` — verified live
+  // 2026-12-13 (200, same cards, rating order).
+  val url = "https://www.youjizz.com/top-rated/${page.coerceAtLeast(1)}.html"
   return parseYouJizzCards(fetchText(url))
 }
 
