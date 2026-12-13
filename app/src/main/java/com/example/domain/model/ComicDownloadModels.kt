@@ -35,6 +35,13 @@ data class ComicDownloadItem(
   val errorMessage: String? = null,
   val createdAtEpochMs: Long = System.currentTimeMillis(),
   val updatedAtEpochMs: Long = System.currentTimeMillis(),
+  /**
+   * fix230: stored cover file (file URI) when present — the
+   * download card tries it before [coverUrl].
+   */
+  val localCoverUrl: String? = null,
+  /** fix230: next-source covers, tried after [coverUrl]. */
+  val coverFallbackUrls: List<String> = emptyList(),
 ) {
   val isComplete: Boolean
     get() = status == DownloadStatus.COMPLETED
