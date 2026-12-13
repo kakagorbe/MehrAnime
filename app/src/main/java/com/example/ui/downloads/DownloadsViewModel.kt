@@ -256,7 +256,12 @@ class DownloadsViewModel(
   }
 
   fun clearAllDownloads() {
-    viewModelScope.launch { downloadRepository.clearAllDownloads() }
+    // fix228: "all downloads" means all — comic chapters too,
+    // not only video (the storage total already counted both).
+    viewModelScope.launch {
+      downloadRepository.clearAllDownloads()
+      comicDownloadRepository?.clearAllDownloads()
+    }
   }
 
   /** 1.0.69: pause-all — active + waiting rows become PAUSED. */
@@ -269,9 +274,16 @@ class DownloadsViewModel(
     viewModelScope.launch { downloadRepository.resumeAllDownloads() }
   }
 
-  /** 1.0.69: delete-completed — only COMPLETED rows (and files) go. */
+  /**
+   * 1.0.69: delete-completed — only COMPLETED rows (and files)
+   * go. fix228: completed comic chapters go too (the comic
+   * section keeps its own button for comic-only cleanup).
+   */
   fun deleteCompletedDownloads() {
-    viewModelScope.launch { downloadRepository.deleteCompletedDownloads() }
+    viewModelScope.launch {
+      downloadRepository.deleteCompletedDownloads()
+      comicDownloadRepository?.deleteCompletedDownloads()
+    }
   }
 
   /**
