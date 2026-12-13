@@ -64,7 +64,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
 import com.example.domain.model.ComicContinueReading
@@ -74,6 +73,7 @@ import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
 import com.example.domain.repository.EpisodeProgress
+import com.example.ui.comic.ComicCoverImage
 import com.example.ui.components.MehrLottieEmptyState
 import com.example.ui.components.ScrollToTopOnCriteriaChange
 import com.example.ui.components.rememberStableLazyListState
@@ -89,12 +89,14 @@ import com.example.ui.navigation.LibraryTab
 import com.example.ui.theme.GlassBackground
 import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.glassBackdropBlur
+import com.example.ui.components.PosterImage
 
 @Composable
 fun LibraryScreen(
   viewModel: LibraryViewModel,
   initialTab: LibraryTab = LibraryTab.WATCHLIST,
-  onOpenAnimeDetails: (Int, String) -> Unit,
+  // fix230: (id, sharedKey, seedTitle, seedPosterUrl)
+  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
   onDiscoverAnimeClick: () -> Unit = {},
   // 1.0.50: "رمز رو بلد نیستم" in the adults password dialog — same
   // Telegram link as the home Adults section and the adults search.
@@ -394,7 +396,14 @@ fun LibraryScreen(
                       sharedKey = sharedKey,
                       sharedTransitionScope = sharedTransitionScope,
                       animatedVisibilityScope = animatedVisibilityScope,
-                      onClick = { onOpenAnimeDetails(item.animeId, sharedKey) },
+                      onClick = {
+                        onOpenAnimeDetails(
+                          item.animeId,
+                          sharedKey,
+                          item.title,
+                          item.coverImageUrl,
+                        )
+                      },
                       onLongClick = { pendingRemovalId = item.animeId },
                       onRemoveClick = { pendingRemovalId = item.animeId },
                       // 1.0.20: progress ring — watched/total episodes,
@@ -510,7 +519,14 @@ fun LibraryScreen(
                       watchedCompleted = episodeProgressCounts[progress.animeId],
                       totalEpisodes = totalEpisodesById[progress.animeId],
                     ),
-                  onClick = { onOpenAnimeDetails(progress.animeId, sharedKey) },
+                  onClick = {
+                    onOpenAnimeDetails(
+                      progress.animeId,
+                      sharedKey,
+                      progress.animeTitle,
+                      progress.coverImageUrl,
+                    )
+                  },
                   onRemove = { viewModel.removeFromHistory(progress.animeId) },
                 )
               }
@@ -846,13 +862,12 @@ private fun LibraryHistoryCard(
         contentAlignment = Alignment.Center,
       ) {
         val posterPlaceholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = progress.coverImageUrl,
+        // fix230: repaired host + sequential fallback.
+        PosterImage(
+          candidates = listOf(progress.coverImageUrl),
           contentDescription = progress.animeTitle,
           contentScale = ContentScale.Crop,
           placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier = Modifier.fillMaxSize(),
         )
         Surface(
@@ -1281,13 +1296,13 @@ private fun ComicHistoryCard(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
       ) {
         val placeholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = item.coverUrl,
+        ComicCoverImage(
+          candidates =
+            listOf(item.localCoverUrl, item.coverUrl) +
+              item.coverFallbackUrls,
           contentDescription = item.title,
           contentScale = ContentScale.Crop,
           placeholder = placeholder,
-          error = placeholder,
-          fallback = placeholder,
           modifier = Modifier.fillMaxSize(),
         )
       }
@@ -1373,13 +1388,13 @@ private fun ComicDownloadHistoryCard(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
       ) {
         val placeholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = item.coverUrl,
+        ComicCoverImage(
+          candidates =
+            listOf(item.localCoverUrl, item.coverUrl) +
+              item.coverFallbackUrls,
           contentDescription = item.comicTitle,
           contentScale = ContentScale.Crop,
           placeholder = placeholder,
-          error = placeholder,
-          fallback = placeholder,
           modifier = Modifier.fillMaxSize(),
         )
       }
