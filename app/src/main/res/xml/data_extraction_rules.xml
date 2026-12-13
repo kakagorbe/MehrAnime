@@ -5,10 +5,13 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- fix228: same rule as backup_rules.xml — no adults
+             history/watchlist (database) and no downloaded
+             adult files in cloud backup. Device-to-device
+             transfer below keeps the platform default. -->
+        <exclude domain="database" path="."/>
+        <exclude domain="file" path="downloads/"/>
+        <exclude domain="file" path="comic-downloads/"/>
     </cloud-backup>
     <!--
     <device-transfer>
