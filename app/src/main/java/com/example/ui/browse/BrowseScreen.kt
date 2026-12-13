@@ -71,7 +71,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
 import com.example.ui.components.MehrLottieEmptyState
@@ -101,6 +100,7 @@ import com.example.ui.theme.GlassBackground
 import com.example.ui.theme.LocalMehrColors
 import com.example.ui.theme.glassBackdropBlur
 import kotlinx.coroutines.flow.distinctUntilChanged
+import com.example.ui.components.PosterImage
 
 @Composable
 fun BrowseScreen(
@@ -861,13 +861,11 @@ private fun BrowseAnimeListCard(
       horizontalArrangement = Arrangement.spacedBy(12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      AsyncImage(
-        model = anime.coverImageUrl,
+      PosterImage(
+        candidates = anime.posterCandidates,
         contentDescription = anime.displayTitle,
         contentScale = ContentScale.Crop,
         placeholder = posterPlaceholder,
-        error = posterPlaceholder,
-        fallback = posterPlaceholder,
         modifier =
           Modifier.fillMaxHeight()
             .aspectRatio(2f / 3f, matchHeightConstraintsFirst = true)
