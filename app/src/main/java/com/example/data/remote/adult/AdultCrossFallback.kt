@@ -141,17 +141,325 @@ private fun wpTitleStem(title: String): String =
     TitleNormalizer.stripTrailingNumber(title),
   )
 
+// ------------------------------------------------------------------
+// fix234: hentai newest pool — HentaiPlay + the three
+// WordPress sources, fetched in parallel with a per-source
+// cap, each row keeping its OWN title / poster / episode /
+// date / views. Trending never uses this pool while the
+// catalog is alive (Hanime views only); when the catalog is
+// down, trending is this pool sorted by real card views and
+// newest is the same pool sorted by real card dates — the
+// two rows are never the same list by construction, and a
+// row with no printed views never enters trending.
+// ------------------------------------------------------------------
+
+private const val NEWEST_SOURCE_TIMEOUT_MS = 8_000L
+private const val NEWEST_POOL_TTL_MS = 5L * 60L * 1000L
+private const val NEWEST_POOL_INCOMPLETE_TTL_MS = 60_000L
+
+/**
+ * One newest candidate. [stemKey] is the series identity
+ * (exact series slug, or episode slug stem); [episodeNumber]
+ * is null for a series row. Fields always belong to [anime]
+ * itself — merging only orders and dedupes whole rows.
+ */
+internal data class HentaiDatedRow(
+  val anime: Anime,
+  val publishedAtUnix: Long?,
+  val views: Long,
+  val sourceOrder: Int,
+  val rank: Int,
+  val stemKey: String,
+  val episodeNumber: Int?,
+)
+
+internal data class HentaiNewestPool(
+  val rows: List<HentaiDatedRow>,
+  val fromCache: Boolean,
+  val complete: Boolean,
+)
+
+/** Catalog rows as newest candidates, identity intact. */
+internal fun AdultResolver.hanimeDatedRows(
+  items: List<HanimeItem>,
+): List<HentaiDatedRow> =
+  items.mapIndexed { index, item ->
+    HentaiDatedRow(
+      anime = item.toAnime(),
+      publishedAtUnix = item.releasedAtUnix.takeIf { it > 0L },
+      views = item.views,
+      sourceOrder = 0,
+      rank = index,
+      stemKey = hentaiUrlSlugStem(item.slug),
+      episodeNumber = parseEpisodeNumber(item.slug),
+    )
+  }
+
+private fun AdultResolver.datedRowOf(
+  item: AnimationItem,
+  anime: Anime,
+  sourceOrder: Int,
+  rank: Int,
+): HentaiDatedRow {
+  val seriesSlug =
+    when {
+      "/series/" in item.pageUrl ->
+        item.pageUrl.substringAfter("/series/").trim('/')
+      "/tvshows/" in item.pageUrl ->
+        item.pageUrl.substringAfter("/tvshows/").trim('/')
+      else -> null
+    }
+  return HentaiDatedRow(
+    anime = anime,
+    publishedAtUnix = item.publishedAtUnix,
+    views = item.views,
+    sourceOrder = sourceOrder,
+    rank = rank,
+    stemKey =
+      seriesSlug?.lowercase()?.takeIf { it.isNotBlank() }
+        ?: hentaiUrlSlugStem(item.pageUrl),
+    episodeNumber =
+      if (seriesSlug != null) null
+      else item.episodeNumber.coerceAtLeast(1),
+  )
+}
+
+/**
+ * The pool, cached 5 min when every source answered (60 s
+ * when one was cut/empty, never cached empty). Sources run
+ * in parallel, each capped at [NEWEST_SOURCE_TIMEOUT_MS];
+ * a timed-out or failing source contributes nothing and
+ * never stalls or fails the row.
+ */
+internal suspend fun AdultResolver.hentaiNewestPool(
+  forceRefresh: Boolean,
+): HentaiNewestPool {
+  if (!forceRefresh) {
+    synchronized(hentaiNewestPoolLock) {
+      val cached = hentaiNewestPoolCache
+      if (cached != null &&
+        System.currentTimeMillis() - hentaiNewestPoolCachedAtMs <
+        hentaiNewestPoolTtlMs
+      ) {
+        return cached.copy(fromCache = true)
+      }
+    }
+  }
+  val perSource: List<Pair<List<HentaiDatedRow>, Boolean>> =
+    try {
+      coroutineScope {
+        val jobs =
+          WP_HENTAI_SOURCES.mapIndexed { index, source ->
+            async {
+              val items =
+                try {
+                  withTimeoutOrNull(NEWEST_SOURCE_TIMEOUT_MS) {
+                    animationClient?.hentaiWpItems(source, null, 1)
+                  }
+                } catch (e: CancellationException) {
+                  throw e
+                } catch (_: Exception) {
+                  null
+                }
+              if (items.isNullOrEmpty()) {
+                emptyList<HentaiDatedRow>() to false
+              } else {
+                registerHentaiWpItemPairs(items, saveDisk = false)
+                  .mapIndexed { rank, (item, anime) ->
+                    datedRowOf(item, anime, index + 1, rank)
+                  } to true
+              }
+            }
+          } + async {
+            val episodes =
+              try {
+                withTimeoutOrNull(NEWEST_SOURCE_TIMEOUT_MS) {
+                  when (
+                    val result = hentaiPlayClient?.fetchLatestEpisodes(1)
+                  ) {
+                    is NetworkResult.Success -> result.data
+                    else -> null
+                  }
+                }
+              } catch (e: CancellationException) {
+                throw e
+              } catch (_: Exception) {
+                null
+              }
+            val clean =
+              episodes.orEmpty().filter {
+                !AnimationBlacklist.isBlockedText(it.title)
+              }
+            if (clean.isEmpty()) {
+              emptyList<HentaiDatedRow>() to false
+            } else {
+              val items =
+                clean.map { episode ->
+                  AnimationItem(
+                    source = StreamingSource.HENTAIPLAY,
+                    rawId =
+                      episode.url.trimEnd('/').substringAfterLast('/'),
+                    title = episode.title,
+                    pageUrl = episode.url,
+                    posterUrl = episode.thumbUrl,
+                    views = episode.views,
+                    publishedAtUnix = episode.publishedAtUnix,
+                    episodeNumber = episode.episodeNumber,
+                  )
+                }
+              registerHentaiWpItemPairs(items, saveDisk = false)
+                .mapIndexed { rank, (item, anime) ->
+                  datedRowOf(item, anime, WP_HENTAI_SOURCES.size + 1, rank)
+                } to true
+            }
+          }
+        jobs.awaitAll()
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      emptyList()
+    }
+  val rows = perSource.flatMap { it.first }
+  // One disk save for the whole pool, not one per source.
+  if (rows.isNotEmpty()) saveFallbackRegistry()
+  val complete =
+    perSource.size == WP_HENTAI_SOURCES.size + 1 &&
+      perSource.all { it.second }
+  val pool =
+    HentaiNewestPool(rows = rows, fromCache = false, complete = complete)
+  DiagLogger.log(
+    "FEED",
+    "hentai newest pool n=${rows.size} " +
+      "dated=${rows.count { it.publishedAtUnix != null }} " +
+      "views=${rows.count { it.views > 0L }} complete=$complete",
+  )
+  if (rows.isNotEmpty()) {
+    synchronized(hentaiNewestPoolLock) {
+      hentaiNewestPoolCache = pool
+      hentaiNewestPoolCachedAtMs = System.currentTimeMillis()
+      hentaiNewestPoolTtlMs =
+        if (complete) NEWEST_POOL_TTL_MS
+        else NEWEST_POOL_INCOMPLETE_TTL_MS
+    }
+  }
+  return pool
+}
+
+/**
+ * True when [candidate] is the same release slot as a kept
+ * row: same series stem and either side is the series row
+ * itself, or both are the same episode number. Different
+ * episodes of one series are different releases and both
+ * may stay; a sequel stem differs and never collapses.
+ */
+private fun hentaiRowConflicts(
+  kept: List<HentaiDatedRow>,
+  candidate: HentaiDatedRow,
+): Boolean =
+  candidate.stemKey.isNotBlank() && kept.any { other ->
+    other.stemKey == candidate.stemKey &&
+      (other.episodeNumber == null ||
+        candidate.episodeNumber == null ||
+        other.episodeNumber == candidate.episodeNumber)
+  }
+
+/**
+ * Dedupe whole rows in the given (already sorted) order —
+ * the first, best-ranked copy of a release stays exactly as
+ * its own source served it; nothing is borrowed from the
+ * dropped copy. Then, for a capped row, at most two cards
+ * per series in the first pass, backfilled in order so the
+ * row never shrinks below the available results.
+ */
+private fun selectHentaiRows(
+  sorted: List<HentaiDatedRow>,
+  limit: Int?,
+): List<Anime> {
+  val kept = ArrayList<HentaiDatedRow>()
+  val seenIds = HashSet<Int>()
+  for (row in sorted) {
+    if (!seenIds.add(row.anime.id)) continue
+    if (hentaiRowConflicts(kept, row)) continue
+    kept.add(row)
+  }
+  if (limit == null) return kept.map { it.anime }
+  val picked = ArrayList<HentaiDatedRow>()
+  val perStem = HashMap<String, Int>()
+  for (row in kept) {
+    if (picked.size >= limit) break
+    val count = perStem[row.stemKey] ?: 0
+    if (row.stemKey.isNotBlank() && count >= 2) continue
+    perStem[row.stemKey] = count + 1
+    picked.add(row)
+  }
+  if (picked.size < limit) {
+    val pickedIds = picked.map { it.anime.id }.toSet()
+    for (row in kept) {
+      if (picked.size >= limit) break
+      if (row.anime.id !in pickedIds) picked.add(row)
+    }
+  }
+  return picked.map { it.anime }
+}
+
+/**
+ * Newest = real publish date desc across every source.
+ * Rows whose card printed no date sort after every dated
+ * row, interleaved by their own listing rank (each source
+ * lists newest-first), never block-concatenated by source
+ * and never assigned an invented date.
+ */
+internal fun mergeHentaiNewest(
+  hanimeRows: List<HentaiDatedRow>,
+  pool: HentaiNewestPool,
+  limit: Int?,
+): List<Anime> {
+  val sorted =
+    (hanimeRows + pool.rows).sortedWith(
+      compareByDescending<HentaiDatedRow> {
+        it.publishedAtUnix ?: Long.MIN_VALUE
+      }.thenBy { it.rank }
+        .thenBy { it.sourceOrder },
+    )
+  return selectHentaiRows(sorted, limit)
+}
+
+/**
+ * Fallback trending = real card views desc, only rows that
+ * printed views. No views anywhere means an empty row,
+ * honestly — never the newest list relabelled popular.
+ */
+private fun hentaiPoolTrending(
+  pool: HentaiNewestPool,
+  limit: Int?,
+): List<Anime> {
+  val sorted =
+    pool.rows.filter { it.views > 0L }.sortedWith(
+      compareByDescending<HentaiDatedRow> { it.views }
+        .thenByDescending { it.publishedAtUnix ?: Long.MIN_VALUE }
+        .thenBy { it.rank }
+        .thenBy { it.sourceOrder },
+    )
+  return selectHentaiRows(sorted, limit)
+}
+
+/** Home/see-all feeds from the pool alone, or null. */
+internal fun hentaiPoolFeeds(
+  pool: HentaiNewestPool,
+  limit: Int?,
+): AdultFeeds? {
+  if (pool.rows.isEmpty()) return null
+  return AdultFeeds(
+    trending = hentaiPoolTrending(pool, limit),
+    newest = mergeHentaiNewest(emptyList(), pool, limit),
+  )
+}
+
 /** Home/see-all feeds from the WordPress sources, or null. */
 internal suspend fun AdultResolver.wpFallbackFeeds(
   limit: Int?,
-): AdultFeeds? {
-  val rows = wpFallbackRows(emptySet(), pages = if (limit == null) 3 else 1)
-  if (rows.isEmpty()) return null
-  val capped = if (limit == null) rows else rows.take(limit)
-  // No view counts on these listings: trending and newest
-  // carry the same real rows, nothing invented.
-  return AdultFeeds(trending = capped, newest = capped)
-}
+): AdultFeeds? = hentaiPoolFeeds(hentaiNewestPool(false), limit)
 
 /**
  * Blank/genre search outcome from the WordPress sources,
