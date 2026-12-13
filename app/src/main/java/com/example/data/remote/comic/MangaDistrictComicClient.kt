@@ -273,6 +273,10 @@ class MangaDistrictComicClient(
               ?.takeIf { it > 0 },
           rating =
             SCORE_REGEX.find(block)?.groupValues?.getOrNull(1)?.toDoubleOrNull(),
+          // fix234: the latest chapter's stated age on the
+          // card itself ("3 hours ago" in the timediff of the
+          // first chapter row); no stated age, no date.
+          updatedAtEpochSec = parseCardAge(block),
         )
       )
     }
@@ -422,6 +426,33 @@ class MangaDistrictComicClient(
     return "Chapter $label"
   }
 
+  /**
+   * fix234: latest-chapter age stated on a list card, as epoch
+   * seconds. Anchored inside the card's own chapter list so a
+   * neighbouring card's or a widget's age can never be read
+   * as this card's. Relative ages are coarse by nature (the
+   * site states whole hours/days), which is still a real
+   * freshness signal for the merged newest order.
+   */
+  private fun parseCardAge(block: String): Long? {
+    val match = CARD_AGE_REGEX.find(block) ?: return null
+    val amount = match.groupValues[1].toLongOrNull() ?: return null
+    if (amount < 0L) return null
+    val unitSec =
+      when (match.groupValues[2].lowercase()) {
+        "second", "seconds", "sec", "secs" -> 1L
+        "minute", "minutes", "min", "mins" -> 60L
+        "hour", "hours", "hr", "hrs" -> 3_600L
+        "day", "days" -> 86_400L
+        "week", "weeks" -> 604_800L
+        "month", "months" -> 2_592_000L
+        "year", "years" -> 31_536_000L
+        else -> return null
+      }
+    val nowSec = System.currentTimeMillis() / 1000L
+    return (nowSec - amount * unitSec).takeIf { it > 0L }
+  }
+
   /** "2026-12-07" -> epoch seconds (UTC). */
   private fun parseDate(value: String): Long? {
     val clean = value.trim()
@@ -472,6 +503,15 @@ class MangaDistrictComicClient(
       Regex("class=\"score[^\"]*\">([0-9.]+)<")
     private val CHAPTER_LINK_REGEX =
       Regex("/chapter-(\\d+(?:-\\d+)?)/\"")
+    // fix234: first chapter row's stated age, anchored
+    // inside this card's chapter list.
+    private val CARD_AGE_REGEX =
+      Regex(
+        "list-chapter.{0,600}?class=\"timediff\"><a[^>]*title=\"(\\d+)\\s+" +
+          "(seconds?|secs?|minutes?|mins?|hours?|hrs?|" +
+          "days?|weeks?|months?|years?)\\s+ago\"",
+        RegexOption.DOT_MATCHES_ALL,
+      )
     private val PAGE_LINK_REGEX =
       Regex("/page/(\\d+)/")
     private val DETAILS_TITLE_REGEX =
