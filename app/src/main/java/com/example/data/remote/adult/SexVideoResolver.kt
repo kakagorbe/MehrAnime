@@ -240,10 +240,14 @@ data class SexVideoFeedPage(
  * 1.0.42: [brazzers] is the "Brazzers" studio row — FreePornVideos
  * ONLY, its /networks/brazzers-com/ feed (see
  * [SexVideoApiClient.fetchBrazzersFeedPage]).
+ *
+ * fix235: [topRated] is the top-rated row — the same sources
+ * merged by rating (see [SexVideoApiClient.fetchFeedPage]).
  */
 data class SexVideoHomeFeeds(
   val trending: List<Anime>,
   val newest: List<Anime>,
+  val topRated: List<Anime> = emptyList(),
   val fullVideo: List<Anime> = emptyList(),
   val brazzers: List<Anime> = emptyList(),
 )
@@ -454,7 +458,8 @@ class SexVideoResolver(
             }
           }
           if (homeFeeds.trending.isNotEmpty() ||
-            homeFeeds.newest.isNotEmpty()
+            homeFeeds.newest.isNotEmpty() ||
+            homeFeeds.topRated.isNotEmpty()
           ) {
             storePage(FEEDS_CACHE_KEY, homeFeeds, result.data.complete)
           }
@@ -623,34 +628,34 @@ class SexVideoResolver(
 
   /**
    * 1.0.36: one feed page for a «مشاهده همه» section page —
-   * [trending] picks most-viewed, otherwise newest-first. Page 1
-   * is what the home rows show; later pages keep coming while
-   * [SexVideoFeedPage.hasMore] is true.
+   * [kind] picks most-viewed, newest-first or (fix235) top-rated.
+   * Page 1 is what the home rows show; later pages keep coming
+   * while [SexVideoFeedPage.hasMore] is true.
    */
   suspend fun fetchFeedPage(
-    trending: Boolean,
+    kind: SexVideoFeedKind,
     page: Int,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
     forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> =
     fetchFeedPageInternal(
-      trending, page, true, onPartial, onTitlesUpdated, forceRefresh,
+      kind, page, true, onPartial, onTitlesUpdated, forceRefresh,
     )
 
   private suspend fun fetchFeedPageInternal(
-    trending: Boolean,
+    kind: SexVideoFeedKind,
     page: Int,
     prefetchNext: Boolean,
     onPartial: ((SexVideoFeedPage) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
     forceRefresh: Boolean = false,
   ): NetworkResult<SexVideoFeedPage> {
-    val cacheKey = "feed|" + trending + "|" + page
+    val cacheKey = "feed|" + kind.name + "|" + page
     if (!forceRefresh) cachedPage<SexVideoFeedPage>(cacheKey)?.let { cached ->
       if (prefetchNext && cached.hasMore) {
         prefetch(cacheKey + "|next") {
-          fetchFeedPageInternal(trending, page + 1, false)
+          fetchFeedPageInternal(kind, page + 1, false)
         }
       }
       return NetworkResult.Success(
@@ -664,7 +669,7 @@ class SexVideoResolver(
       when (
         val result =
           apiClient.fetchFeedPage(
-            trending = trending,
+            kind = kind,
             page = page,
             onPartial =
               if (onPartial == null) {
@@ -698,7 +703,7 @@ class SexVideoResolver(
           }
           if (prefetchNext && feedPage.hasMore) {
             prefetch(cacheKey + "|next") {
-              fetchFeedPageInternal(trending, page + 1, false)
+              fetchFeedPageInternal(kind, page + 1, false)
             }
           }
           NetworkResult.Success(feedPage)
@@ -1610,11 +1615,12 @@ class SexVideoResolver(
       SexVideoHomeFeeds(
         trending = refreshedTitles(feeds.trending),
         newest = refreshedTitles(feeds.newest),
+        topRated = refreshedTitles(feeds.topRated),
         fullVideo = refreshedTitles(feeds.fullVideo),
         brazzers = refreshedTitles(feeds.brazzers),
       )
     strengthenWeakInBackground(
-      refreshed.trending + refreshed.newest +
+      refreshed.trending + refreshed.newest + refreshed.topRated +
         refreshed.fullVideo + refreshed.brazzers,
       onTitlesUpdated,
     )
@@ -1644,7 +1650,7 @@ class SexVideoResolver(
     }
   }
 
-  /** Register all four home rows (staged snapshots skip disk). */
+  /** Register all five home rows (staged snapshots skip disk). */
   private fun registerFeeds(
     feeds: SexVideoFeeds,
     saveDisk: Boolean,
@@ -1655,6 +1661,8 @@ class SexVideoResolver(
           registerAll(feeds.trending, saveDisk).map { it.toAnime() },
         newest =
           registerAll(feeds.newest, saveDisk).map { it.toAnime() },
+        topRated =
+          registerAll(feeds.topRated, saveDisk).map { it.toAnime() },
         fullVideo =
           registerAll(feeds.fullVideo, saveDisk).map { it.toAnime() },
         brazzers =
@@ -1662,7 +1670,7 @@ class SexVideoResolver(
       )
     // 1.0.49: remember for the fetchDetails fallback (Fix 2a).
     rememberAnime(
-      homeFeeds.trending + homeFeeds.newest +
+      homeFeeds.trending + homeFeeds.newest + homeFeeds.topRated +
         homeFeeds.fullVideo + homeFeeds.brazzers,
     )
     return homeFeeds
