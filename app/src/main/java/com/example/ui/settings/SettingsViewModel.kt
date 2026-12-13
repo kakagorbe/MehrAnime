@@ -21,6 +21,7 @@ import com.example.domain.model.DownloadLocation
 import com.example.domain.model.NumberFormatMode
 import com.example.domain.model.UserSettings
 import com.example.domain.repository.AnimeRepository
+import com.example.domain.repository.ComicDownloadRepository
 import com.example.domain.repository.DownloadRepository
 import com.example.domain.repository.LibraryRepository
 import com.example.domain.repository.SettingsRepository
@@ -46,6 +47,9 @@ class SettingsViewModel(
   private val libraryRepository: LibraryRepository,
   private val animeRepository: AnimeRepository,
   private val downloadRepository: DownloadRepository? = null,
+  // fix228: comic chapter downloads count toward the storage
+  // total and the clear-all action, like in the downloads tab.
+  private val comicDownloadRepository: ComicDownloadRepository? = null,
 ) : ViewModel() {
 
   val settings: StateFlow<UserSettings> =
@@ -98,8 +102,14 @@ class SettingsViewModel(
     downloadRepository?.let { repo ->
       viewModelScope.launch {
         repo.observeAllDownloads().collect {
-          _downloadedStorageBytes.value =
-            withContext(Dispatchers.IO) { repo.getTotalDownloadedBytes() }
+          refreshDownloadedStorageSize()
+        }
+      }
+    }
+    comicDownloadRepository?.let { repo ->
+      viewModelScope.launch {
+        repo.observeAll().collect {
+          refreshDownloadedStorageSize()
         }
       }
     }
@@ -306,16 +316,20 @@ class SettingsViewModel(
   }
 
   fun refreshDownloadedStorageSize() {
-    val repo = downloadRepository ?: return
     viewModelScope.launch(Dispatchers.IO) {
-      _downloadedStorageBytes.value = repo.getTotalDownloadedBytes()
+      _downloadedStorageBytes.value =
+        (downloadRepository?.getTotalDownloadedBytes() ?: 0L) +
+          (comicDownloadRepository?.getTotalDownloadedBytes() ?: 0L)
     }
   }
 
   fun clearAllDownloads() {
-    val repo = downloadRepository ?: return
+    // fix228: "all downloads" includes comic chapters.
     viewModelScope.launch {
-      withContext(Dispatchers.IO) { repo.clearAllDownloads() }
+      withContext(Dispatchers.IO) {
+        downloadRepository?.clearAllDownloads()
+        comicDownloadRepository?.clearAllDownloads()
+      }
       refreshDownloadedStorageSize()
       _events.emit(appContext.getString(R.string.settings_msg_downloads_cleared))
     }
@@ -327,6 +341,7 @@ class SettingsViewModel(
     private val libraryRepository: LibraryRepository,
     private val animeRepository: AnimeRepository,
     private val downloadRepository: DownloadRepository? = null,
+    private val comicDownloadRepository: ComicDownloadRepository? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -337,6 +352,7 @@ class SettingsViewModel(
           libraryRepository,
           animeRepository,
           downloadRepository,
+          comicDownloadRepository,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
