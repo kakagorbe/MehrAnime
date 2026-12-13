@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import com.example.domain.model.repairStoredPosterUrl
 
 class DownloadRepositoryImpl(
   private val appContext: Context,
@@ -102,7 +103,12 @@ class DownloadRepositoryImpl(
         id = downloadId,
         animeId = anime.id,
         animeTitle = anime.displayTitle,
-        coverImageUrl = anime.coverImageUrl,
+        // fix230: store the repaired host; alternates back a dead cover.
+        coverImageUrl =
+          repairStoredPosterUrl(anime.coverImageUrl)
+            ?: anime.posterAlternates.firstNotNullOfOrNull {
+              repairStoredPosterUrl(it)
+            },
         episodeNumber = episode.episodeNumber,
         episodeTitle = episode.title,
         qualityLabel = streamLink.qualityLabel,
@@ -484,7 +490,8 @@ class DownloadRepositoryImpl(
       id = id,
       animeId = animeId,
       animeTitle = animeTitle,
-      coverImageUrl = coverImageUrl,
+      // fix230: heal stored Bolbol poster hosts on read.
+      coverImageUrl = repairStoredPosterUrl(coverImageUrl),
       episodeNumber = episodeNumber,
       episodeTitle = episodeTitle,
       qualityLabel = qualityLabel,
