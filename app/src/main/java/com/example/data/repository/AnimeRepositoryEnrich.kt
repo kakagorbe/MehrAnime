@@ -416,9 +416,14 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
   DiagLogger.log(
     "ENRICH232",
     "done id=${anime.id} grew=$grew complete=$complete " +
+      "answered=${answeredLegs.count { it }} " +
       "force=$forceRefresh legs=${answeredLegs.size}",
   )
-  return DetailsRefreshOutcome(snapshot, complete)
+  return DetailsRefreshOutcome(
+    snapshot,
+    complete,
+    answeredLegs.any { it },
+  )
 }
 
 /**
