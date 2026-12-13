@@ -44,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,7 +65,10 @@ import com.example.domain.model.ComicChapterProgress
 import com.example.domain.model.ComicDetails
 import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.DownloadStatus
+import com.example.ui.components.DetailsRefreshButton
 import com.example.ui.components.EpisodeSortButton
+import com.example.ui.components.MehrToastHost
+import com.example.ui.components.rememberMehrToastState
 import com.example.ui.components.GenreTrigger
 import com.example.ui.components.MehrLottieLoadingBadge
 import com.example.ui.home.components.HomeSectionHeader
@@ -93,6 +97,30 @@ fun ComicDetailsScreen(
   // completed notifications). The download itself is never
   // held hostage to the answer.
   val context = LocalContext.current
+  val toastState = rememberMehrToastState()
+  // fix232: manual «آپدیت» result toast.
+  LaunchedEffect(Unit) {
+    viewModel.refreshResult.collect { result ->
+      when {
+        result.addedCount > 0 ->
+          toastState.show(
+            context.getString(
+              R.string.details_refresh_chapters_added,
+              toPersianNumber(result.addedCount),
+            )
+          )
+        !result.complete ->
+          toastState.show(
+            context.getString(R.string.details_refresh_incomplete),
+            isError = true,
+          )
+        else ->
+          toastState.show(
+            context.getString(R.string.details_refresh_none)
+          )
+      }
+    }
+  }
   val notificationPermissionLauncher =
     rememberLauncherForActivityResult(
       ActivityResultContracts.RequestPermission()
@@ -111,8 +139,9 @@ fun ComicDetailsScreen(
       }
     }
   }
+  Box(modifier = modifier.fillMaxSize()) {
   Column(
-    modifier = modifier.fillMaxSize().statusBarsPadding(),
+    modifier = Modifier.fillMaxSize().statusBarsPadding(),
   ) {
     Row(
       modifier =
@@ -306,6 +335,20 @@ fun ComicDetailsScreen(
                   showSeeAll = false,
                 )
               }
+              // fix232: «آپدیت» capsule, even for a single
+              // chapter; the list stays while it runs.
+              DetailsRefreshButton(
+                isRefreshing = uiState.isRefreshingChapters,
+                progressText =
+                  stringResource(
+                    R.string.details_refresh_checking_comic,
+                  ),
+                onClick = { viewModel.refreshChapters() },
+                modifier =
+                  Modifier.padding(
+                    end = if (details.chapters.size > 1) 8.dp else 16.dp,
+                  ),
+              )
               if (details.chapters.size > 1) {
                 EpisodeSortButton(
                   newestFirst = newestFirst,
@@ -388,6 +431,11 @@ fun ComicDetailsScreen(
         }
       }
     }
+  }
+  MehrToastHost(
+    state = toastState,
+    modifier = Modifier.align(Alignment.TopCenter),
+  )
   }
 }
 
