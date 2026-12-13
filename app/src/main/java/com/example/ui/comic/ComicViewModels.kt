@@ -23,7 +23,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -386,6 +390,15 @@ data class ComicDetailsUiState(
   // fix220: download state per chapter id (queued/downloading/
   // paused/completed/failed), for the chapter download buttons.
   val downloadsByChapter: Map<String, ComicDownloadItem> = emptyMap(),
+  // fix232: manual «آپدیت» running; the chapter list
+  // stays exactly as shown until fresh chapters land.
+  val isRefreshingChapters: Boolean = false,
+)
+
+/** fix232: one finished comic chapter refresh. */
+data class ComicRefreshResult(
+  val addedCount: Int,
+  val complete: Boolean,
 )
 
 class ComicDetailsViewModel(
@@ -398,6 +411,13 @@ class ComicDetailsViewModel(
 
   private val _uiState = MutableStateFlow(ComicDetailsUiState())
   val uiState: StateFlow<ComicDetailsUiState> = _uiState.asStateFlow()
+
+  // fix232: one result event per manual chapter refresh.
+  private val _refreshResult =
+    MutableSharedFlow<ComicRefreshResult>(extraBufferCapacity = 1)
+  val refreshResult: SharedFlow<ComicRefreshResult> =
+    _refreshResult.asSharedFlow()
+  private var refreshJob: Job? = null
 
   // fix230: progress / continue / downloads bind to the
   // REAL details id. When the own source is down and the
@@ -502,6 +522,90 @@ class ComicDetailsViewModel(
 
   fun retry() {
     load()
+  }
+
+  /**
+   * fix232: the manual «آپدیت» button — fresh getDetails
+   * with the fallback cache bypassed. The current chapter
+   * list stays on screen while it runs; on success the
+   * fresh list replaces it only when it is at least as
+   * complete (a shorter fresh list unions by chapter id,
+   * so downloaded/known chapters never vanish), and one
+   * result event reports added chapters / completeness.
+   * Cross-source chapter union is a separate round.
+   */
+  fun refreshChapters() {
+    val current = _uiState.value
+    if (current.isRefreshingChapters) return
+    val beforeIds =
+      current.details?.chapters?.map { it.id }?.toSet()
+        ?: emptySet()
+    _uiState.update { it.copy(isRefreshingChapters = true) }
+    refreshJob =
+      viewModelScope.launch {
+        var complete = false
+        try {
+          when (
+            val result =
+              comicRepository.getDetails(comicId, forceRefresh = true)
+          ) {
+            is NetworkResult.Success -> {
+              complete = true
+              bindObservations(result.data.summary.id)
+              _uiState.update { state ->
+                val known = state.details
+                val merged =
+                  if (known == null ||
+                    known.summary.id != result.data.summary.id
+                  ) {
+                    result.data
+                  } else {
+                    val freshIds =
+                      result.data.chapters.map { it.id }.toSet()
+                    val missing =
+                      known.chapters.filter { it.id !in freshIds }
+                    if (missing.isEmpty()) {
+                      result.data
+                    } else {
+                      result.data.copy(
+                        chapters = result.data.chapters + missing,
+                      )
+                    }
+                  }
+                state.copy(
+                  details = merged,
+                  isLoading = false,
+                  isUnreachable = false,
+                  isNotFound = false,
+                  continueReading =
+                    state.continueReading?.takeIf { row ->
+                      merged.chapters.any { chapter ->
+                        chapter.id == row.chapterId
+                      }
+                    },
+                )
+              }
+            }
+            is NetworkResult.Error -> {
+              // Keep the shown list; only the result event
+              // says the check did not finish.
+            }
+          }
+        } catch (t: Throwable) {
+          if (t is CancellationException) throw t
+          complete = false
+        }
+        val afterIds =
+          _uiState.value.details?.chapters?.map { it.id }?.toSet()
+            ?: beforeIds
+        _uiState.update { it.copy(isRefreshingChapters = false) }
+        _refreshResult.emit(
+          ComicRefreshResult(
+            addedCount = (afterIds - beforeIds).size,
+            complete = complete,
+          )
+        )
+      }
   }
 
   private fun load() {
