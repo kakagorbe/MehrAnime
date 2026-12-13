@@ -187,24 +187,38 @@ class AssistantViewModel(
   }
 
   /**
-   * fix225: syncs the rendered gate state with the live session
-   * and strips adult cards from history when the gate has closed
-   * (subscription expiry / lock), so old posters never linger.
+   * fix225 + fix227: syncs the rendered gate state with the live
+   * session. Locked: adult cards stay in history but never render
+   * (the screen filters them while [AssistantUiState.adultUnlocked]
+   * is false and re-checks the gate live at tap time), and their
+   * messages are flagged locked. Unlocked again: the locked flag
+   * is cleared, so the cards and the go-button come back instead
+   * of staying hidden forever. Called on send, after a search,
+   * on ON_RESUME and periodically while the page is open
+   * (subscription expiry mid-page).
    */
-  private fun refreshAdultGate() {
+  fun refreshAdultGate() {
     val unlocked = adultUnlocked
     _uiState.update { state ->
       if (unlocked) {
-        state.copy(adultUnlocked = true)
+        state.copy(
+          adultUnlocked = true,
+          messages = state.messages.map { message ->
+            if (message.adultLocked) {
+              message.copy(adultLocked = false)
+            } else {
+              message
+            }
+          },
+        )
       } else {
         state.copy(
           adultUnlocked = false,
           messages = state.messages.map { message ->
-            if (message.cards.any { it.section.isAdult }) {
-              message.copy(
-                cards = message.cards.filter { !it.section.isAdult },
-                adultLocked = true,
-              )
+            if (message.cards.any { it.section.isAdult } &&
+              !message.adultLocked
+            ) {
+              message.copy(adultLocked = true)
             } else {
               message
             }
