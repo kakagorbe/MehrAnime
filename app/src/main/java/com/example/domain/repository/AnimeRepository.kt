@@ -456,6 +456,28 @@ interface AnimeRepository {
   ): Anime? = null
 
   /**
+   * fix232: the manual «آپدیت» button on every details page.
+   * Re-asks EVERY source of the title's section, in section
+   * order, bypassing the enrich/catalog/once-per-session
+   * guards and caches, and unions whatever episodes/info
+   * they prove into the page — nothing already shown is
+   * removed. [onProgress] fires before each source leg so
+   * the button can name the source being checked;
+   * [onPartial] fires with a growing snapshot as each leg
+   * lands. The outcome's anime is the merged snapshot (null
+   * when no leg produced one) and `complete` is false when
+   * at least one leg failed/timed out, so the UI can say
+   * the check did not finish instead of claiming the list
+   * is current. Default keeps other implementations
+   * compiling (incomplete, nothing merged).
+   */
+  suspend fun refreshDetails(
+    anime: Anime,
+    onProgress: ((DetailsRefreshSource) -> Unit)? = null,
+    onPartial: ((Anime) -> Unit)? = null,
+  ): DetailsRefreshOutcome = DetailsRefreshOutcome(null, false)
+
+  /**
    * 1.0.49 (Fix 1): current thumbs for the given sex-video domain
    * ids, read from the registry (borrowed thumbs included) — no
    * network, no refetch. The home/section lists re-map their
@@ -587,3 +609,21 @@ interface AnimeRepository {
     streamUrl: String?,
   )
 }
+
+/** fix232: one leg of a manual details refresh, in section order. */
+enum class DetailsRefreshSource {
+  FILMJOO,
+  ANIMEX,
+  BOLBOL,
+  ANIVAULT,
+  HANIME,
+  HENTAI_SOURCES,
+  SEXVIDEO_SOURCES,
+  ANIMATION_SOURCES,
+}
+
+/** fix232: merged snapshot (if any) + whether every leg answered. */
+data class DetailsRefreshOutcome(
+  val anime: Anime?,
+  val complete: Boolean,
+)
