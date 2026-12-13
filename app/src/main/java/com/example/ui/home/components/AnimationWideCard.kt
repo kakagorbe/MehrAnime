@@ -150,7 +150,7 @@ private fun AnimationThumbnail(
       // fix230: shared PosterImage — cover first, banner as
       // the next candidate when the cover fails to load.
       PosterImage(
-        candidates = listOf(anime.coverImageUrl, anime.bannerImageUrl),
+        candidates = anime.posterCandidates,
         contentDescription =
           anime.displayTitle.ifBlank {
             stringResource(R.string.anime_untitled)
