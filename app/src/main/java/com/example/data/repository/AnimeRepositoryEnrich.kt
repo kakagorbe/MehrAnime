@@ -41,6 +41,19 @@ import kotlin.math.abs
 //   order (Filmjoo, Animex, Bolbol, AniVault) with
 //   progress callbacks, and writes the fresh result back
 //   to the cache.
+//
+// fix234: AniVault is checked right after Filmjoo in the
+// episode union (Filmjoo, AniVault, Animex, Bolbol) so an
+// ahead episode it proves lands without waiting for the
+// Animex/Bolbol legs. Nothing else moves: section order,
+// home/search ordering (popular/latest), titles, details
+// metadata and playback resolution are unchanged — AniVault
+// stays the last-resort playback source and dub still never
+// plays. Merge ranks (main > Filmjoo > Animex > Bolbol >
+// AniVault placeholder) decide which entry owns a
+// (season, episode) key, so the Filmjoo Persian-sub entry
+// wins its key even when the AniVault placeholder arrived
+// first; keys never cross seasons and nothing is removed.
 
 private const val FILMJOO_ENRICH_TIMEOUT_MS = 45_000L
 private const val ENRICH_SOURCE_TIMEOUT_MS = 30_000L
@@ -57,6 +70,16 @@ private const val MAX_FILMJO0_SEASONS = 10
 private const val FILMJO0_MEDIA_ID_TIMEOUT_MS = 5_000L
 private const val MAX_FILMJO0_CACHED_HITS = 64
 private const val MAX_AIRED_GAP_FILL = 12
+
+// fix234: episode-union merge ranks. Higher wins the same
+// (season, episode) key; main metadata is never replaced and
+// an AniVault existence placeholder loses to every real
+// source entry, Filmjoo (Persian sub) above all.
+private const val MERGE_RANK_MAIN = 4
+private const val MERGE_RANK_FILMJOO = 3
+private const val MERGE_RANK_ANIMEX = 2
+private const val MERGE_RANK_BOLBOL = 1
+private const val MERGE_RANK_ANIVAULT = 0
 
 /**
  * fix232: manual «آپدیت» dispatch for every section.
@@ -173,11 +196,16 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
       listOf((mainSeasons.maxOrNull() ?: 1) + 1))
       .distinct().filter { it in 1..MAX_FILMJO0_SEASONS }
   val merged = LinkedHashMap<Pair<Int, Int>, Episode>()
+  // fix234: which source owns each (season, episode) key.
+  // Main metadata is never replaced; a leg entry only ever
+  // replaces a strictly lower-ranked entry for the SAME key.
+  val mergedRank = HashMap<Pair<Int, Int>, Int>()
   anime.episodes.forEach { episode ->
-    merged.putIfAbsent(
-      (episode.seasonNumber ?: 1) to episode.episodeNumber,
-      episode,
-    )
+    val key =
+      (episode.seasonNumber ?: 1) to episode.episodeNumber
+    if (merged.putIfAbsent(key, episode) == null) {
+      mergedRank[key] = MERGE_RANK_MAIN
+    }
   }
   val mainCount = merged.size
   val baseMax: Pair<Int, Int>? =
@@ -200,22 +228,40 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
     )
   }
 
-  // Merge one hit's episodes; emit only on growth, so rows
-  // land progressively while later queries still run.
-  fun mergeAndEmit(episodes: List<Episode>) {
+  // Merge one hit's episodes; emit on growth or on a rank
+  // upgrade of an existing key (fix234: the Filmjoo entry
+  // replacing an AniVault placeholder for the same season
+  // and episode), so rows land progressively while later
+  // queries still run. A lower/equal rank never replaces,
+  // and no key is ever removed or moved across seasons.
+  fun mergeAndEmit(episodes: List<Episode>, rank: Int) {
     if (episodes.isEmpty()) return
     val snapshot =
       synchronized(mergedLock) {
-        val before = merged.size
+        var changed = false
         episodes.forEach { episode ->
           if (episode.episodeNumber > 0) {
-            merged.putIfAbsent(
-              (episode.seasonNumber ?: 1) to episode.episodeNumber,
-              episode,
-            )
+            val key =
+              (episode.seasonNumber ?: 1) to
+                episode.episodeNumber
+            val existingRank = mergedRank[key]
+            if (existingRank == null) {
+              merged[key] = episode
+              mergedRank[key] = rank
+              changed = true
+            } else if (rank > existingRank) {
+              val existing = merged.getValue(key)
+              merged[key] = episode.copy(
+                animeId = existing.animeId,
+                seasonNumber = episode.seasonNumber
+                  ?: existing.seasonNumber,
+              )
+              mergedRank[key] = rank
+              changed = true
+            }
           }
         }
-        if (merged.size == before) null else snapshotLocked()
+        if (changed) snapshotLocked() else null
       }
     if (snapshot != null) onPartial?.invoke(snapshot)
   }
@@ -229,7 +275,20 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
       current
     }
 
-  // One leg per other source, in section order. Each leg
+  // fix234: an ahead episode a real later leg (Animex/Bolbol)
+  // brought in — the AniVault recheck condition below.
+  fun hasLaterLegEpisodeAfter(season: Int, episode: Int): Boolean =
+    synchronized(mergedLock) {
+      mergedRank.any { (key, rank) ->
+        key.first == season && key.second > episode &&
+          (rank == MERGE_RANK_ANIMEX ||
+            rank == MERGE_RANK_BOLBOL)
+      }
+    }
+
+  // One leg per other source: Filmjoo, then AniVault
+  // (fix234: early, so a proven ahead episode is not stuck
+  // behind Animex/Bolbol), then Animex, then Bolbol. Each leg
   // answers true when its source responded at all (even
   // with nothing new); false = timeout/failure, which the
   // manual refresh reports as an incomplete check.
@@ -255,52 +314,9 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
         episodes = { hit ->
           filmjooUnionEpisodes(hit, anime.id, filmjooSeasons)
         },
-        onFound = { found -> mergeAndEmit(found) },
-      )
-    }
-  }
-  if (kind != SourceIds.SourceKind.ANIMEX &&
-    animexApiClient != null
-  ) {
-    legs += DetailsRefreshSource.ANIMEX to suspend {
-      enrichFrom(
-        sourceName = "animex",
-        queries = enrichQueries(candidates, persianFirst = false),
-        candidates = candidates,
-        cleanedCandidates = cleanedCandidates,
-        baseSeason = baseSeason,
-        anime = anime,
-        timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
-        baseMax = baseMax,
-        search = { query -> searchAnimex(query).orEmpty() },
-        titles = { hit -> hit.titleCandidates + hit.displayTitle },
-        year = { hit -> hit.seasonYear },
-        episodes = { hit -> animexUnionEpisodes(hit, anime.id) },
-        onFound = { found -> mergeAndEmit(found) },
-      )
-    }
-  }
-  // fix232: no isIndexReady gate — searchBolbol loads the
-  // index itself; a cold index used to skip this leg in
-  // silence. The per-query timeout bounds the load.
-  if (kind != SourceIds.SourceKind.BOLBOL_JAN &&
-    bolbolJanClient != null
-  ) {
-    legs += DetailsRefreshSource.BOLBOL to suspend {
-      enrichFrom(
-        sourceName = "bolbol",
-        queries = enrichQueries(candidates, persianFirst = true),
-        candidates = candidates,
-        cleanedCandidates = cleanedCandidates,
-        baseSeason = baseSeason,
-        anime = anime,
-        timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
-        baseMax = baseMax,
-        search = { query -> searchBolbol(query).orEmpty() },
-        titles = { hit -> hit.titleCandidates + hit.displayTitle },
-        year = { hit -> hit.seasonYear },
-        episodes = { hit -> bolbolUnionEpisodes(hit, anime.id) },
-        onFound = { found -> mergeAndEmit(found) },
+        onFound = { found ->
+          mergeAndEmit(found, MERGE_RANK_FILMJOO)
+        },
       )
     }
   }
@@ -310,10 +326,22 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
     anime.episodes
       .filter { (it.seasonNumber ?: 1) == singleSeason }
       .maxOfOrNull { it.episodeNumber }
+  // fix234: conditional AniVault recheck, appended after the
+  // Bolbol leg below. Checking AniVault early must not lose
+  // an episode the old last-place order could prove: when
+  // its probe hit the cap, or stopped at a missing episode
+  // that Animex/Bolbol then filled, the recheck probes again
+  // from the new contiguous end. Sequential refresh only;
+  // parallel loads keep the single early probe as before.
+  var aniVaultRecheckLeg:
+    Pair<DetailsRefreshSource, suspend () -> Boolean>? = null
   if (aniVault != null && singleSeason != null &&
     lastEpisode != null && lastEpisode > 0
   ) {
-    legs += DetailsRefreshSource.ANIVAULT to suspend {
+    var firstAnswered = false
+    var firstProven = 0
+    var firstContiguousEnd = lastEpisode
+    suspend fun runAniVaultProbe(): Pair<Boolean, Int> {
       val startMs = System.currentTimeMillis()
       var provenCount = 0
       val answered =
@@ -339,7 +367,8 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
                       title = "",
                       seasonNumber = singleSeason,
                     )
-                  )
+                  ),
+                  MERGE_RANK_ANIVAULT,
                 )
               },
             )
@@ -355,8 +384,39 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
         "leg=anivault answered=$answered proven=$provenCount " +
           "ms=${System.currentTimeMillis() - startMs}",
       )
+      return answered to provenCount
+    }
+    legs += DetailsRefreshSource.ANIVAULT to suspend {
+      val (answered, proven) = runAniVaultProbe()
+      firstAnswered = answered
+      firstProven = proven
+      firstContiguousEnd =
+        contiguousAfter(singleSeason, lastEpisode)
       answered
     }
+    aniVaultRecheckLeg =
+      DetailsRefreshSource.ANIVAULT to suspend {
+        if (!sequential || !firstAnswered) {
+          true
+        } else {
+          val contiguous =
+            contiguousAfter(singleSeason, lastEpisode)
+          val laterExtended = contiguous > firstContiguousEnd
+          val capShifted =
+            firstProven >= ANIVAULT_MAX_PROBE &&
+              hasLaterLegEpisodeAfter(singleSeason, lastEpisode)
+          if (!laterExtended && !capShifted) {
+            true
+          } else {
+            DiagLogger.log(
+              "ENRICH232",
+              "leg=anivault recheck contiguous=$contiguous " +
+                "firstProven=$firstProven",
+            )
+            runAniVaultProbe().first
+          }
+        }
+      }
   } else {
     DiagLogger.log(
       "ENRICH232",
@@ -364,6 +424,53 @@ internal suspend fun AnimeRepositoryImpl.enrichNormalEpisodesInternal(
         "seasons=${mainSeasons.size} last=$lastEpisode",
     )
   }
+  if (kind != SourceIds.SourceKind.ANIMEX &&
+    animexApiClient != null
+  ) {
+    legs += DetailsRefreshSource.ANIMEX to suspend {
+      enrichFrom(
+        sourceName = "animex",
+        queries = enrichQueries(candidates, persianFirst = false),
+        candidates = candidates,
+        cleanedCandidates = cleanedCandidates,
+        baseSeason = baseSeason,
+        anime = anime,
+        timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
+        baseMax = baseMax,
+        search = { query -> searchAnimex(query).orEmpty() },
+        titles = { hit -> hit.titleCandidates + hit.displayTitle },
+        year = { hit -> hit.seasonYear },
+        episodes = { hit -> animexUnionEpisodes(hit, anime.id) },
+        onFound = { found -> mergeAndEmit(found, MERGE_RANK_ANIMEX) },
+      )
+    }
+  }
+  // fix232: no isIndexReady gate — searchBolbol loads the
+  // index itself; a cold index used to skip this leg in
+  // silence. The per-query timeout bounds the load.
+  if (kind != SourceIds.SourceKind.BOLBOL_JAN &&
+    bolbolJanClient != null
+  ) {
+    legs += DetailsRefreshSource.BOLBOL to suspend {
+      enrichFrom(
+        sourceName = "bolbol",
+        queries = enrichQueries(candidates, persianFirst = true),
+        candidates = candidates,
+        cleanedCandidates = cleanedCandidates,
+        baseSeason = baseSeason,
+        anime = anime,
+        timeoutMs = ENRICH_SOURCE_TIMEOUT_MS,
+        baseMax = baseMax,
+        search = { query -> searchBolbol(query).orEmpty() },
+        titles = { hit -> hit.titleCandidates + hit.displayTitle },
+        year = { hit -> hit.seasonYear },
+        episodes = { hit -> bolbolUnionEpisodes(hit, anime.id) },
+        onFound = { found -> mergeAndEmit(found, MERGE_RANK_BOLBOL) },
+      )
+    }
+  }
+
+  aniVaultRecheckLeg?.let { legs += it }
 
   val answeredLegs: List<Boolean> =
     if (sequential) {
