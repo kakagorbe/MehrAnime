@@ -592,7 +592,13 @@ fun MainShell(
                 openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
               },
               onResumeWatching = { progress ->
-                openDetails(progress.animeId, "continue_poster_${progress.animeId}")
+                // fix230: continue-watching seed.
+                openDetails(
+                  progress.animeId,
+                  "continue_poster_${progress.animeId}",
+                  progress.animeTitle,
+                  progress.coverImageUrl,
+                )
               },
               onOpenComicsSection = { openComicList() },
               onOpenComicDetails = { comic -> openComicDetails(comic.id) },
@@ -804,8 +810,14 @@ fun MainShell(
               SectionScreen(
                 viewModel = sectionViewModel,
                 onBackClick = { navController.popBackStack() },
+                // fix230: normal see-all seed (was missing).
                 onOpenAnimeDetails = { anime, sharedKey ->
-                  openDetails(anime.id, sharedKey)
+                  openDetails(
+                    anime.id,
+                    sharedKey,
+                    anime.displayTitle,
+                    anime.coverImageUrl,
+                  )
                 },
                 onDontKnowPassword = {
                   val intent =
@@ -873,8 +885,19 @@ fun MainShell(
                   enableSubtitlesByDefault = settings.enableSubtitlesByDefault,
                   dataSaverEnabled = settings.dataSaverEnabled,
                   onBackClick = { navController.popBackStack() },
-                  onOpenRelatedAnime = { relatedAnimeId, relatedSharedKey ->
-                    openDetails(relatedAnimeId, relatedSharedKey)
+                  // fix230: related/similar seed.
+                  onOpenRelatedAnime = {
+                      relatedAnimeId,
+                      relatedSharedKey,
+                      seedTitle,
+                      seedPosterUrl,
+                    ->
+                    openDetails(
+                      relatedAnimeId,
+                      relatedSharedKey,
+                      seedTitle,
+                      seedPosterUrl,
+                    )
                   },
                 )
               }
@@ -901,8 +924,19 @@ fun MainShell(
                 enableSubtitlesByDefault = settings.enableSubtitlesByDefault,
                 dataSaverEnabled = settings.dataSaverEnabled,
                 onBackClick = { navController.popBackStack() },
-                onOpenRelatedAnime = { relatedAnimeId, relatedSharedKey ->
-                  openDetails(relatedAnimeId, relatedSharedKey)
+                // fix230: related/similar seed.
+                onOpenRelatedAnime = {
+                    relatedAnimeId,
+                    relatedSharedKey,
+                    seedTitle,
+                    seedPosterUrl,
+                  ->
+                  openDetails(
+                    relatedAnimeId,
+                    relatedSharedKey,
+                    seedTitle,
+                    seedPosterUrl,
+                  )
                 },
               )
             }
@@ -1067,7 +1101,9 @@ fun MainShell(
             LibraryScreen(
               viewModel = libraryViewModel,
               initialTab = initialTab,
-              onOpenAnimeDetails = { animeId, sharedKey -> openDetails(animeId, sharedKey) },
+              onOpenAnimeDetails = { animeId, sharedKey, seedTitle, seedPosterUrl ->
+                openDetails(animeId, sharedKey, seedTitle, seedPosterUrl)
+              },
               onOpenComicReader = { comicId, chapterId, page ->
                 openComicReader(comicId, chapterId, page)
               },
@@ -1097,8 +1133,13 @@ fun MainShell(
             AssistantScreen(
               viewModel = assistantViewModel,
               onBackClick = { navController.popBackStack() },
-              onOpenAnimeDetails = { animeId, sharedKey ->
-                openDetails(animeId, sharedKey)
+              onOpenAnimeDetails = {
+                  animeId,
+                  sharedKey,
+                  seedTitle,
+                  seedPosterUrl,
+                ->
+                openDetails(animeId, sharedKey, seedTitle, seedPosterUrl)
               },
               onOpenComicDetails = { comicId -> openComicDetails(comicId) },
               onNavigate = { destination ->
