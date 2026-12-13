@@ -243,13 +243,11 @@ class AdultResolver(
     }
   }
 
-  // ------------------------------------------------------------------
   // Hentai fallback registry (1.0.59): minted-id episodes from the
   // multi-source search. Same shape as the sex-video registry
   // (memory + disk JSON, insertion-ordered, capped) — a search row
   // must still open after a restart, when only its id survives in
   // navigation / history / continue-watching.
-  // ------------------------------------------------------------------
 
   private val fallbackRegistry = LinkedHashMap<Int, HentaiFallbackEntry>()
   private var fallbackRegistryLoadedFromDisk = false
@@ -261,7 +259,7 @@ class AdultResolver(
   // use in class-init order.
   private val animationRegistryLock = Any()
 
-  private fun registerFallback(entry: HentaiFallbackEntry): HentaiFallbackEntry =
+  internal fun registerFallback(entry: HentaiFallbackEntry): HentaiFallbackEntry =
     synchronized(animationRegistryLock) { registerFallbackLocked(entry) }
 
   private fun registerFallbackLocked(entry: HentaiFallbackEntry): HentaiFallbackEntry {
@@ -357,7 +355,7 @@ class AdultResolver(
     return effective
   }
 
-  private fun lookupFallback(domainId: Int): HentaiFallbackEntry? =
+  internal fun lookupFallback(domainId: Int): HentaiFallbackEntry? =
     synchronized(animationRegistryLock) {
       fallbackRegistry[domainId]?.let { return@synchronized it }
       loadFallbackRegistryFromDisk()
@@ -412,7 +410,7 @@ class AdultResolver(
     }
   }
 
-  private fun saveFallbackRegistryToDisk() =
+  internal fun saveFallbackRegistryToDisk() =
     synchronized(animationRegistryLock) { saveFallbackRegistryToDiskLocked() }
 
   private fun saveFallbackRegistryToDiskLocked() {
@@ -792,7 +790,9 @@ class AdultResolver(
           detailsEnriched = true)
         val effective = registerFallback(enriched)
         saveFallbackRegistryToDisk()
-        NetworkResult.Success(effective.toAnime())
+        val merged =
+          crossMergeEntryDetails(effective) ?: effective
+        NetworkResult.Success(merged.toAnime())
       }
       is NetworkResult.Error ->
         // fix228: registry card; NotFound/blocked stays error.
@@ -802,7 +802,8 @@ class AdultResolver(
         ) {
           NetworkResult.Error(result.failure)
         } else {
-          NetworkResult.Success(entry.toAnime())
+          val merged = crossMergeEntryDetails(entry) ?: entry
+          NetworkResult.Success(merged.toAnime())
         }
     }
   }
@@ -1114,6 +1115,10 @@ class AdultResolver(
               entry.isAnimation == SourceIds.isAnimationId(domainId)
             }
             ?.let { out[domainId] = it.toAnime() }
+        } else if (!SourceIds.isSexVideoId(domainId)) {
+          lookupFallback(domainId)
+            ?.takeIf { !it.posterUrl.isNullOrBlank() }
+            ?.let { out[domainId] = it.toAnime() }
         }
       }
       val sexVideoIds =
@@ -1184,16 +1189,16 @@ class AdultResolver(
           return NetworkResult.Error(NetworkFailure.NotFound())
         }
         if (entry.isAnimation) return fetchAnimationDetails(entry)
-        return NetworkResult.Success(
-          enrichSeriesEpisodes(entry).toAnime(),
-        )
+        return hentaiEntryDetails(entry)
       }
       val rawId =
         SourceIds.hanimeId(animeId)
           ?: return NetworkResult.Error(NetworkFailure.NotFound())
       val item = findItem(rawId)
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-      NetworkResult.Success(groupedAnimeFor(item) ?: item.toAnime())
+      NetworkResult.Success(
+        mergeWpIntoHentaiAnime(groupedAnimeFor(item) ?: item.toAnime()),
+      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -1298,7 +1303,7 @@ class AdultResolver(
    * [searchCatalog]). Null when the catalog cannot be read — the
    * caller falls back to the single item it already has.
    */
-  private suspend fun catalogItems(): List<HanimeItem>? {
+  internal suspend fun catalogItems(): List<HanimeItem>? {
     return try {
       // fix212: through fetchCatalog, never the raw memory copy
       // — a stale catalog answers at once AND triggers the SWR
@@ -1372,7 +1377,6 @@ class AdultResolver(
             if (forceRefresh) hanime.fetchCatalogManual()
             else hanime.fetchCatalog()
         ) {
-          // fix228: WP fills blank/genre; typed query errors to UI search.
           is NetworkResult.Error ->
             return wpCatalogFallback(query, genres, brands, studios)
               ?.let { NetworkResult.Success(it) }
@@ -1990,7 +1994,6 @@ class AdultResolver(
       // several episodes, still season-less), so seasonNumber is
       // accepted for signature compatibility and ignored.
       // 1.0.22: honour the player's source exclusion — without it the
-      // source-level fallback re-resolve hands Hanime back again and the
       // player's defensive check gives up with the error card, even
       // though WatchHentai could have served the episode.
       if (StreamingSource.HANIME in excludedSources &&
@@ -2126,7 +2129,6 @@ class AdultResolver(
   ): NetworkResult<ResolvedStreamsResult>? {
     return try {
       val signature = signer?.sign() ?: return null
-      // A CSRF failure must not block the handshake: null means "omit header".
       val csrfToken = hanime.fetchCsrfToken()
       when (
         val result =
@@ -2167,14 +2169,12 @@ class AdultResolver(
           if (links.isEmpty()) {
             NetworkResult.Error(NetworkFailure.SourceUnavailable())
           } else {
-            // 1.0.22: probe the handshake links before the player opens.
             // All three qualities come from one handshake, so when one
             // m3u8 is dead (Cloudflare on this IP, expired handshake)
             // they are usually all dead — a dead list falls through to
             // WatchHentai here instead of opening the player with a
             // link already known dead.
             // 1.0.41: remember the handshake hosts BEFORE probing — a
-            // handshake can return absolute CDN hosts the static worker
             // list does not know, and the probe itself must go through
             // the adult worker (direct is filtered).
             links.forEach { AdultHosts.rememberStreamHost(it.url) }
@@ -2254,7 +2254,6 @@ class AdultResolver(
       val best =
         series.maxByOrNull { TitleNormalizer.score(searchTitle, it.title) }
           ?: return null
-      // 1.0.24: identity proof — the picked series must PROVE it is the
       // requested title: either direction scores at the streaming
       // threshold (0.80, see TitleNormalizer.isDuplicate). A sequel or
       // similar-named title must never be silently substituted; no
@@ -2290,7 +2289,6 @@ class AdultResolver(
               "User-Agent" to CHROME_USER_AGENT,
             ),
           // 1.0.24: the served title is the picked series' real
-          // title, so the player and the repository can verify what was
           // actually served instead of trusting the request.
           matchedTitle = best.title,
           downloadUrl = mp4,
@@ -3020,14 +3018,12 @@ class AdultResolver(
       genres = tags.distinct(),
       countryOfOrigin = null,
       // 1.0.38: `cover_url` is the dedicated 268x394 portrait key art;
-      // `poster_url` is a 16:9 scene frame — cover first, poster fallback.
       coverImageUrl = coverUrl.ifBlank { posterUrl }.takeIf { it.isNotBlank() },
       episodes =
         listOf(
           Episode(
             animeId = domainId,
             episodeNumber = parseEpisodeNumber(slug),
-            // Same as Animex: no per-episode title is known, so the title
             // stays blank and the UI shows the episode number instead.
             title = "",
           ),
