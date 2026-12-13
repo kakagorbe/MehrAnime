@@ -110,6 +110,7 @@ class HomeViewModel(
           sexVideoFullVideo = emptyList(),
           sexVideoBrazzers = emptyList(),
           adultsAnimation = emptyList(),
+          adultsAnimationNewest = emptyList(),
           adultsComics = emptyList(),
           adultsHanimeFailed = false,
           adultsSexVideoFailed = false,
@@ -441,7 +442,8 @@ class HomeViewModel(
     val ids =
       (state.adultsTrending + state.adultsNewest +
           state.sexVideoTrending + state.sexVideoNewest + state.sexVideoFullVideo +
-          state.sexVideoBrazzers + state.adultsAnimation)
+          state.sexVideoBrazzers + state.adultsAnimation +
+          state.adultsAnimationNewest)
         .map { it.id }
         .distinct()
     if (ids.isEmpty()) return
@@ -459,6 +461,8 @@ class HomeViewModel(
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
           sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
           adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
+          adultsAnimationNewest =
+            s.adultsAnimationNewest.patchRegistryCards(cards),
         )
       }
     }
@@ -624,6 +628,8 @@ class HomeViewModel(
           sexVideoFullVideo = s.sexVideoFullVideo.patchRegistryCards(cards),
           sexVideoBrazzers = s.sexVideoBrazzers.patchRegistryCards(cards),
           adultsAnimation = s.adultsAnimation.patchRegistryCards(cards),
+          adultsAnimationNewest =
+            s.adultsAnimationNewest.patchRegistryCards(cards),
         )
       }
     }
@@ -768,6 +774,16 @@ class HomeViewModel(
                   } else {
                     s.adultsAnimationFailed
                   },
+                adultsAnimationNewest =
+                  if (partial.animation.isNotEmpty() ||
+                    partial.animationNewest.isNotEmpty() ||
+                    partial.animationFailed
+                  ) {
+                    partial.animationNewest
+                      .distinctBy { anime -> anime.id }
+                  } else {
+                    s.adultsAnimationNewest
+                  },
                 adultsStatus = AdultsStatus.UNLOCKED,
               )
             }
@@ -811,6 +827,11 @@ class HomeViewModel(
                 it.adultsAnimation,
               ),
               adultsAnimationFailed = result.data.animationFailed,
+              adultsAnimationNewest = keepStrongerTitles(
+                result.data.animationNewest
+                  .distinctBy { anime -> anime.id },
+                it.adultsAnimationNewest,
+              ),
               adultsComics = comics,
               adultsComicsFailed = comicsFailed,
               adultsStatus = AdultsStatus.UNLOCKED,
@@ -840,6 +861,7 @@ class HomeViewModel(
                 adultsHanimeFailed = true,
                 adultsSexVideoFailed = true,
                 adultsAnimation = emptyList(),
+                adultsAnimationNewest = emptyList(),
                 adultsAnimationFailed = true,
                 adultsComics = comics,
                 adultsComicsFailed = false,
