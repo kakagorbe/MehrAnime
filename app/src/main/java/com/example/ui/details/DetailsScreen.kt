@@ -72,6 +72,8 @@ import com.example.data.remote.streaming.StreamingSource
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import com.example.domain.model.WatchlistStatus
+import com.example.domain.repository.DetailsRefreshSource
+import com.example.ui.components.DetailsRefreshButton
 import com.example.ui.components.EpisodeSortButton
 import com.example.ui.components.GenreTrigger
 import com.example.ui.components.MehrToastHost
@@ -121,6 +123,7 @@ fun DetailsScreen(
   val context = LocalContext.current
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val streamResolutionState by viewModel.streamResolutionState.collectAsStateWithLifecycle()
+  val refreshState by viewModel.refreshState.collectAsStateWithLifecycle()
   var mappingDialogTarget by remember { mutableStateOf<StreamResolutionState.Failed?>(null) }
   var pendingDownloadTarget by remember { mutableStateOf<Episode?>(null) }
   // 1.0.5: library-status dialog (same AlertDialog + radio-row pattern
@@ -191,6 +194,31 @@ fun DetailsScreen(
             "" to false
         }
       toastState.show(message, isError = isError)
+    }
+  }
+
+  // fix232: manual «آپدیت» result — added count, nothing
+  // new, or the check did not finish.
+  LaunchedEffect(Unit) {
+    viewModel.refreshResult.collect { result ->
+      when {
+        result.addedCount > 0 ->
+          toastState.show(
+            context.getString(
+              R.string.details_refresh_added,
+              toPersianNumber(result.addedCount),
+            )
+          )
+        !result.complete ->
+          toastState.show(
+            context.getString(R.string.details_refresh_incomplete),
+            isError = true,
+          )
+        else ->
+          toastState.show(
+            context.getString(R.string.details_refresh_none)
+          )
+      }
     }
   }
 
@@ -652,6 +680,47 @@ fun DetailsScreen(
                   showSeeAll = false,
                 )
               }
+              // fix232: «آپدیت» capsule — every section, even
+              // with an empty/single-episode list. Progress
+              // names the source leg being checked.
+              DetailsRefreshButton(
+                isRefreshing = refreshState.isRefreshing,
+                progressText =
+                  when (refreshState.progressSource) {
+                    DetailsRefreshSource.FILMJOO ->
+                      stringResource(
+                        R.string.details_refresh_checking_filmjoo,
+                      )
+                    DetailsRefreshSource.ANIMEX ->
+                      stringResource(
+                        R.string.details_refresh_checking_animex,
+                      )
+                    DetailsRefreshSource.BOLBOL ->
+                      stringResource(
+                        R.string.details_refresh_checking_bolbol,
+                      )
+                    DetailsRefreshSource.ANIVAULT ->
+                      stringResource(
+                        R.string.details_refresh_checking_anivault,
+                      )
+                    DetailsRefreshSource.HANIME ->
+                      stringResource(
+                        R.string.details_refresh_checking_main,
+                      )
+                    DetailsRefreshSource.HENTAI_SOURCES,
+                    DetailsRefreshSource.SEXVIDEO_SOURCES,
+                    DetailsRefreshSource.ANIMATION_SOURCES ->
+                      stringResource(
+                        R.string.details_refresh_checking_others,
+                      )
+                    null -> null
+                  },
+                onClick = { viewModel.refreshEpisodes() },
+                modifier =
+                  Modifier.padding(
+                    end = if (visibleEpisodes.size > 1) 8.dp else 16.dp,
+                  ),
+              )
               if (visibleEpisodes.size > 1) {
                 EpisodeSortButton(
                   newestFirst = episodesNewestFirst,
