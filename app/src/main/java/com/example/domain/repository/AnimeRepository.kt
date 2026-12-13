@@ -323,6 +323,29 @@ interface AnimeRepository {
   ): NetworkResult<PagedAnimeResult>
 
   /**
+   * fix228: country-filter page when the Animex WP country
+   * endpoint already errored (the caller tries Animex first, so
+   * the healthy path never reaches this). [countries] are the
+   * selected Persian country names; ANY-of normally, NONE-of when
+   * [countryExclude]. The default keeps the old behaviour for any
+   * other implementation: a plain browse without the country rule.
+   */
+  suspend fun browseCountryFallback(
+    countries: List<String>,
+    countryExclude: Boolean,
+    genres: List<String>,
+    status: String?,
+    seasonYear: Int?,
+    page: Int,
+  ): NetworkResult<PagedAnimeResult> =
+    browseAnime(
+      status = status,
+      seasonYear = seasonYear,
+      genres = genres,
+      page = page,
+    )
+
+  /**
    * 1.0.10: parallel Filmjoo + Animex + Bolbol Jan search, merged into ONE
    * list (dedupe by normalized title, canonical entry priority Filmjoo >
    * Animex > Bolbol, losers' titles join synonyms). Every hit is a real
