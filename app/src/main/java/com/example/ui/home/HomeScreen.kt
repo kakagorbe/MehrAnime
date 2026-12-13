@@ -118,6 +118,19 @@ fun HomeScreen(
   // wrong flag). Same detection as the 1.0.43 VPN bypass, no new
   // network call.
   val ipCountryCode by VpnDetector.countryCodeFlow.collectAsStateWithLifecycle()
+  // fix227: the anime home source drops foreign IPs, so with a VPN
+  // on the old "try again with a VPN" message was exactly backwards.
+  // Three states: known non-Iranian IP (VPN on) -> turn it off;
+  // known Iranian IP (VPN off) -> current message; check failed /
+  // country unknown (seen in Amin's vc119 diag log: the VPN check
+  // itself timed out) -> say both ways instead of guessing.
+  val vpnCheckFailed by VpnDetector.checkFailedFlow
+    .collectAsStateWithLifecycle()
+  val vpnOn =
+    !vpnCheckFailed && ipCountryCode != null && ipCountryCode != "IR"
+  val vpnUnknown = vpnCheckFailed || ipCountryCode == null
+  val vpnHomeError = stringResource(R.string.home_error_vpn_on)
+  val vpnUnknownError = stringResource(R.string.home_error_vpn_unknown)
   val trendingTitle = stringResource(R.string.section_trending)
   val latestTitle = stringResource(R.string.section_latest_episodes)
   val topRatedTitle = stringResource(R.string.section_top_rated)
@@ -262,7 +275,12 @@ fun HomeScreen(
               }
               item(key = "home_error_state") {
                 HomeErrorCard(
-                  message = uiState.feedErrorMessage.orEmpty(),
+                  message =
+                    when {
+                      vpnOn -> vpnHomeError
+                      vpnUnknown -> vpnUnknownError
+                      else -> uiState.feedErrorMessage.orEmpty()
+                    },
                   onRetry = { viewModel.loadHomeFeeds(forceRefresh = true) },
                 )
               }
@@ -329,7 +347,12 @@ fun HomeScreen(
                   uiState.genreErrorMessage != null && genreFilteredItems.isEmpty() -> {
                     item(key = "genre_error") {
                       HomeErrorCard(
-                        message = uiState.genreErrorMessage.orEmpty(),
+                        message =
+                          when {
+                            vpnOn -> vpnHomeError
+                            vpnUnknown -> vpnUnknownError
+                            else -> uiState.genreErrorMessage.orEmpty()
+                          },
                         onRetry = {
                           viewModel.selectGenre(uiState.selectedGenre, forceRefresh = true)
                         },
