@@ -994,9 +994,9 @@ class AnimationApiClient(
       } catch (_: Exception) {
         null
       }
-    if (cacheKey != null) {
+    if (cacheKey != null && title != null) {
       synchronized(titleCacheLock) {
-        titleCache[cacheKey] = title.orEmpty()
+        titleCache[cacheKey] = title
         while (titleCache.size > MAX_CACHED_TITLES) {
           titleCache.remove(titleCache.keys.first())
         }
