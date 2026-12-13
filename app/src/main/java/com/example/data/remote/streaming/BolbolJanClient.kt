@@ -81,6 +81,12 @@ data class BolbolIndexEntry(
   val year: Int? = null,
   val imdbRate: Double? = null,
   val genres: List<String> = emptyList(),
+  // fix228: the index JSON always carried these; they were just
+  // never parsed. [countries] backs the country-filter fallback and
+  // [postDate] ("yyyy-MM-dd HH:mm:ss", the post's own date — a larger
+  // postId is NOT newer, probed 2026-12-13) backs freshness sorts.
+  val countries: List<String> = emptyList(),
+  val postDate: String? = null,
 )
 
 /** 1.0.10: one post's details page, for the repository's details dispatch. */
@@ -129,6 +135,28 @@ class BolbolJanClient(
   fun isIndexReady(): Boolean =
     indexEntries != null &&
       System.currentTimeMillis() - indexLoadedAtMs < INDEX_CACHE_TTL_MS
+
+  /**
+   * fix228: the whole parsed index, for the repository's home /
+   * browse fallback rows (the index is the whole Bolbol catalog;
+   * the caller slices the anime entries out of it). Same
+   * [ensureIndex] as search — disk-cached 7 days, stale disk copy
+   * served when a refresh dies. Never throws (except parent
+   * cancellation, which propagates): no index and no network is an
+   * empty list and the caller keeps its original source error.
+   * The returned list is the shared cache — callers must copy
+   * before sorting (sortedWith, never in-place sort).
+   */
+  suspend fun loadIndexEntries(): List<BolbolIndexEntry> =
+    withContext(Dispatchers.IO) {
+      try {
+        ensureIndex()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        emptyList()
+      }
+    }
   // 1.0.3: guards ensureIndex — without it, concurrent resolves each
   // downloaded the 28 MB index while the first download was still in flight.
   private val indexMutex = Mutex()
@@ -488,6 +516,8 @@ class BolbolJanClient(
         var year: Int? = null
         var imdbRate: Double? = null
         var genres: List<String> = emptyList()
+        var countries: List<String> = emptyList()
+        var postDate: String? = null
         reader.beginObject()
         while (reader.hasNext()) {
           when (reader.nextName()) {
@@ -505,6 +535,11 @@ class BolbolJanClient(
             "year" -> year = reader.nextIntOrZero().takeIf { it > 0 }
             "imdb_rate" -> imdbRate = reader.nextDoubleOrZero().takeIf { it > 0.0 }
             "genres" -> genres = reader.nextStringList()
+            "countries" -> countries = reader.nextStringList()
+            "post_date" ->
+              postDate =
+                reader.nextStringOrEmpty().trim()
+                  .takeIf { it.isNotBlank() && !it.startsWith("0000") }
             else -> reader.skipValue()
           }
         }
@@ -538,6 +573,8 @@ class BolbolJanClient(
               year = year,
               imdbRate = imdbRate,
               genres = genres,
+              countries = countries,
+              postDate = postDate,
             )
           )
         }
