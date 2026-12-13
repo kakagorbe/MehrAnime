@@ -18,6 +18,7 @@ import com.example.domain.model.ComicDetails
 import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicListPage
+import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicSourceKind
 import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
@@ -47,10 +48,19 @@ import org.json.JSONObject
  * 1.0.71: merged comics catalogue + local reading progress.
  *
  * The merge is deliberately simple and honest: every source the
- * filters allow is asked for the same page in parallel, and the
- * results interleave (newest-first feeds stay newest-first-ish
- * without pretending two catalogues share one clock). A source
- * that fails or runs out stops contributing; the page is an error
+ * filters allow is asked for the same page in parallel. fix234
+ * separates the two priorities the old round-robin interleave
+ * mixed together: title dedupe keeps the copy from the
+ * highest-priority source in the chain, while display order on
+ * a newest-first browse (home row / see-all / genre newest) is
+ * the work's real date where a card carries one. Cards with no
+ * date are placed by a position-calibrated estimate (see
+ * orderMerged) so a dateless source is never exiled from the
+ * home row, and no estimate is ever written into a summary.
+ * Popular order and typed-query order keep the old interleave
+ * exactly — popular stays popular, search stays relevance-led.
+ * A source that fails or runs out stops contributing; the page
+ * is an error
  * only when every allowed source failed. Adding a source later is
  * one client in [clients] — this file does not change (1.0.72
  * added four that way; only the genre merge learned their keys).
@@ -328,26 +338,53 @@ class ComicRepositoryImpl(
           ?: NetworkFailure.Unknown()
       return NetworkResult.Error(failure)
     }
+    // fix234: keep each candidate's three separate ranks —
+    // chain priority (dedupe winner), position inside its own
+    // source page (freshness evidence for dateless cards) and
+    // round-robin display index (the old order, kept for
+    // popular / typed-query pages and as the final tiebreak).
+    val perSource =
+      successPages.map { (client, archive, pageData) ->
+        // fix218: a card with no cover or no title is a black
+        // card — drop it here, once, for every source, before
+        // dedupe (so a covered same-title copy from another
+        // source survives). hasMore below still comes from the
+        // raw pages, so paging never stalls on a dropped card.
+        pageData.items
+          .filter { !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() }
+          .mapIndexed { position, item ->
+            ComicCandidate(
+              item = item,
+              client = client,
+              provenByConstruction =
+                archive || client.kind == ComicSourceKind.MANHWA18,
+              priority = clients.indexOf(client),
+              sourcePosition = position,
+              displayIndex = Int.MAX_VALUE,
+            )
+          }
+      }
+    val displayIndexById =
+      interleave(perSource)
+        .distinctBy { it.item.id }
+        .mapIndexed { index, candidate -> candidate.item.id to index }
+        .toMap()
+    // Chain order from here on: grouping, multi-genre proof
+    // attempts and dedupe all meet the highest-priority copy
+    // of a work first. Display order is decided at the end.
     val candidates =
-      interleave(
-        successPages.map { (client, archive, pageData) ->
-          // fix218: a card with no cover or no title is a black
-          // card — drop it here, once, for every source, before
-          // dedupe (so a covered same-title copy from another
-          // source survives). hasMore below still comes from the
-          // raw pages, so paging never stalls on a dropped card.
-          pageData.items
-            .filter { !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() }
-            .map { item ->
-              ComicCandidate(
-                item = item,
-                client = client,
-                provenByConstruction =
-                  archive || client.kind == ComicSourceKind.MANHWA18,
-              )
-            }
+      perSource.flatten()
+        .map { candidate ->
+          candidate.copy(
+            displayIndex =
+              displayIndexById[candidate.item.id] ?: Int.MAX_VALUE
+          )
         }
-      ).distinctBy { it.item.id }
+        .distinctBy { it.item.id }
+        .sortedWith(
+          compareBy<ComicCandidate> { it.priority }
+            .thenBy { it.sourcePosition }
+        )
     // fix215: verify the multi-genre AND before title dedupe, so
     // a same-title group keeps its first PROVEN copy instead of
     // whichever copy happened to merge first.
@@ -355,7 +392,7 @@ class ComicRepositoryImpl(
       if (multiGenre) {
         verifyMultiGenre(candidates, filters)
       } else {
-        ComicVerification(candidates.map { it.item }, incomplete = false)
+        null
       }
     // fix230: every verified candidate is remembered BEFORE
     // dedupe, so a copy the merge hides can still be looked
@@ -367,28 +404,22 @@ class ComicRepositoryImpl(
     // doujin archives) carry the same galleries under different
     // ids, so id-dedupe alone shows the same work several times
     // in one merged page. A second pass on the normalised title
-    // keeps the first copy. Titles that normalise to nothing
+    // keeps the highest-priority copy (fix234). Titles that
+    // normalise to nothing
     // are never merged away. fix230: the hidden copies are no
     // longer thrown away whole — their covers ride on the
     // winner as sequential fallbacks, in client-priority
     // order, at zero extra requests. Multi-genre pages
     // already collapsed each group inside verification,
     // where only cheaply-proven copies donate covers.
-    val merged =
-      if (multiGenre) {
-        verification.items
-      } else {
-        val priorityById =
-          candidates.associate { candidate ->
-            candidate.item.id to clients.indexOf(candidate.client)
-          }
-        dedupeWithCoverFallbacks(verification.items, priorityById)
-      }
+    val mergedResult =
+      verification ?: dedupeWithCoverFallbacks(candidates)
+    val merged = orderMerged(mergedResult, candidates, filters)
     val resultPage =
       ComicListPage(
         items = merged,
         hasMore = successPages.any { it.third.hasMore },
-        incomplete = verification.incomplete,
+        incomplete = mergedResult.incomplete,
       )
     // fix215: a page whose verification dropped unchecked
     // candidates caches only briefly (the incomplete TTL), so
@@ -398,7 +429,7 @@ class ComicRepositoryImpl(
     storePage(
       cacheKey,
       resultPage,
-      successPages.size == results.size && !verification.incomplete,
+      successPages.size == results.size && !mergedResult.incomplete,
     )
     if (prefetchNext && resultPage.hasMore) {
       prefetchNextPage(filters, page)
@@ -412,12 +443,153 @@ class ComicRepositoryImpl(
     val client: ComicSourceClient,
     /** Archive-intersection / manhwa18: AND already proven. */
     val provenByConstruction: Boolean,
+    /** fix234: index in [clients] — the dedupe priority. */
+    val priority: Int,
+    /** fix234: rank inside its own source page (0 = first). */
+    val sourcePosition: Int,
+    /** fix234: round-robin rank — the pre-fix234 display order. */
+    val displayIndex: Int,
+  )
+
+  /**
+   * fix234: ordering evidence for one deduped work, kept apart
+   * from the summary itself so no other copy's date or rank is
+   * ever written into the winner's shown fields. [dateEpochSec]
+   * is the newest sane card date among the copies that may
+   * speak for the work; [bestSourcePosition] / [displayIndex]
+   * are the best ranks among those same copies.
+   */
+  private data class ComicOrderKey(
+    val dateEpochSec: Long?,
+    val bestSourcePosition: Int,
+    val displayIndex: Int,
   )
 
   private data class ComicVerification(
     val items: List<ComicSummary>,
     val incomplete: Boolean,
+    /** fix234: ordering evidence by winner id. */
+    val orderKeys: Map<String, ComicOrderKey> = emptyMap(),
   )
+
+  /** Sane card date: positive, not more than a day ahead. */
+  private fun saneDateEpochSec(value: Long?): Long? {
+    val date = value ?: return null
+    val nowSec = System.currentTimeMillis() / 1000L
+    if (date <= 0L || date > nowSec + 86_400L) return null
+    return minOf(date, nowSec)
+  }
+
+  private fun orderKeyOf(
+    copies: List<ComicCandidate>,
+  ): ComicOrderKey =
+    ComicOrderKey(
+      dateEpochSec =
+        copies.mapNotNull { saneDateEpochSec(it.item.updatedAtEpochSec) }
+          .maxOrNull(),
+      bestSourcePosition =
+        copies.minOfOrNull { it.sourcePosition } ?: Int.MAX_VALUE,
+      displayIndex =
+        copies.minOfOrNull { it.displayIndex } ?: Int.MAX_VALUE,
+    )
+
+  /**
+   * fix234 display order, decided once for the merged page.
+   *
+   * Popular sort and typed queries keep the exact old
+   * round-robin order (by the group's best display index), so
+   * popular stays the sources' popular order and search stays
+   * relevance-led. A newest-first browse with no query sorts
+   * by real card date, newest first. A work whose copies carry
+   * no date gets an ordering-only estimate: the median real
+   * date of dated cards at the same source-page position on
+   * this page (nearest position with data, forced monotonic),
+   * so a fresh dateless card still lands near the top and a
+   * dated months-old card sinks below it — while no source is
+   * exiled from the home row just for not printing dates.
+   * With no dated card on the page at all, the old order
+   * stands unchanged. Ties break real-date-before-estimate,
+   * then by the old display index, so the order is stable.
+   */
+  private fun orderMerged(
+    result: ComicVerification,
+    candidates: List<ComicCandidate>,
+    filters: ComicFilters,
+  ): List<ComicSummary> {
+    fun keyOf(item: ComicSummary): ComicOrderKey =
+      result.orderKeys[item.id]
+        ?: ComicOrderKey(
+          dateEpochSec = saneDateEpochSec(item.updatedAtEpochSec),
+          bestSourcePosition = Int.MAX_VALUE,
+          displayIndex = Int.MAX_VALUE,
+        )
+    if (filters.sort != ComicSort.NEWEST ||
+      filters.query.isNotBlank()
+    ) {
+      return result.items.sortedBy { keyOf(it).displayIndex }
+    }
+    val datesByPosition =
+      candidates.groupBy { it.sourcePosition }
+        .mapValues { (_, atPosition) ->
+          atPosition
+            .mapNotNull { saneDateEpochSec(it.item.updatedAtEpochSec) }
+            .sorted()
+        }
+        .filterValues { it.isNotEmpty() }
+    if (datesByPosition.isEmpty()) {
+      return result.items.sortedBy { keyOf(it).displayIndex }
+    }
+    val maxPosition =
+      maxOf(
+        datesByPosition.keys.max(),
+        result.items.maxOfOrNull { keyOf(it).bestSourcePosition }
+          ?.takeIf { it != Int.MAX_VALUE } ?: 0,
+      )
+    // Median real date per source position (upper of the two
+    // middle values on an even count, so one slow dated source
+    // cannot drag every dateless card down with it — the old
+    // interleave also placed a dateless first card in the top
+    // round), nearest-filled, then forced
+    // non-increasing so a deeper card never estimates fresher
+    // than a shallower one.
+    val estimateByPosition = LongArray(maxPosition + 1)
+    var lastKnown: Long? = null
+    for (position in 0..maxPosition) {
+      val dates = datesByPosition[position]
+      if (dates != null) {
+        lastKnown = dates[dates.size / 2]
+      }
+      estimateByPosition[position] = lastKnown ?: Long.MAX_VALUE
+    }
+    var nextKnown: Long? = null
+    for (position in maxPosition downTo 0) {
+      if (estimateByPosition[position] == Long.MAX_VALUE) {
+        estimateByPosition[position] = nextKnown ?: 0L
+      } else {
+        nextKnown = estimateByPosition[position]
+      }
+    }
+    for (position in 1..maxPosition) {
+      if (estimateByPosition[position] >
+        estimateByPosition[position - 1]
+      ) {
+        estimateByPosition[position] =
+          estimateByPosition[position - 1]
+      }
+    }
+    fun sortDate(item: ComicSummary): Long {
+      val key = keyOf(item)
+      key.dateEpochSec?.let { return it }
+      val position =
+        key.bestSourcePosition.coerceIn(0, maxPosition)
+      return estimateByPosition[position]
+    }
+    return result.items.sortedWith(
+      compareByDescending<ComicSummary> { sortDate(it) }
+        .thenBy { if (keyOf(it).dateEpochSec != null) 0 else 1 }
+        .thenBy { keyOf(it).displayIndex }
+    )
+  }
 
   /**
    * fix215: prove the multi-genre AND for native candidates
@@ -481,9 +653,11 @@ class ComicRepositoryImpl(
           }
         }.map { it.await() }
       }
+    val winners = chosen.filterNotNull()
     return ComicVerification(
-      items = chosen.filterNotNull(),
+      items = winners.map { it.first },
       incomplete = incomplete.get(),
+      orderKeys = winners.associate { it.first.id to it.second },
     )
   }
 
@@ -494,7 +668,7 @@ class ComicRepositoryImpl(
     semaphore: Semaphore,
     checksStarted: AtomicInteger,
     incomplete: AtomicBoolean,
-  ): ComicSummary? {
+  ): Pair<ComicSummary, ComicOrderKey>? {
     // fix230: a copy proven without a details call (by
     // construction, card evidence, or a cached verdict) may
     // donate its cover to the winner. An unproven copy never
@@ -510,16 +684,30 @@ class ComicRepositoryImpl(
       }
       return cachedProof(candidate, filters, expected) == true
     }
-    fun winner(candidate: ComicCandidate): ComicSummary =
-      withCoverFallbacks(
-        candidate.item,
-        group
-          .filter {
-            it.item.id != candidate.item.id && cheapProven(it)
-          }
-          .sortedBy { clients.indexOf(it.client) }
-          .map { it.item },
-      )
+    fun winner(
+      candidate: ComicCandidate,
+    ): Pair<ComicSummary, ComicOrderKey> {
+      // fix234: only copies that may speak for this work in
+      // this genre set (the winner plus cheaply-proven copies)
+      // donate ordering evidence — an unproven same-title copy
+      // could be a different work outside the picked genres.
+      val speakers =
+        group.filter {
+          it.item.id == candidate.item.id || cheapProven(it)
+        }
+      val summary =
+        withCoverFallbacks(
+          candidate.item,
+          speakers
+            .filter { it.item.id != candidate.item.id }
+            .sortedWith(
+              compareBy<ComicCandidate> { it.priority }
+                .thenBy { it.sourcePosition }
+            )
+            .map { it.item },
+        )
+      return summary to orderKeyOf(speakers)
+    }
     // First proven copy wins: by construction, by card evidence
     // carrying every expected ref, or by a cached verdict.
     for (candidate in group) {
@@ -1046,26 +1234,41 @@ class ComicRepositoryImpl(
 
   /**
    * fix230: title dedupe that keeps the hidden copies'
-   * covers on the winner (see searchInternal).
+   * covers on the winner (see searchInternal). fix234: the
+   * winner is the highest-priority copy in the chain — never
+   * whichever copy the display order happened to surface
+   * first — and the group's ordering evidence rides along
+   * separately for orderMerged.
    */
   private fun dedupeWithCoverFallbacks(
-    items: List<ComicSummary>,
-    priorityById: Map<String, Int>,
-  ): List<ComicSummary> {
-    val groups = LinkedHashMap<String, MutableList<ComicSummary>>()
-    for (item in items) {
-      val key = titleDedupeKey(item.title)
-      val groupKey = if (key.isBlank()) item.id else "title:$key"
-      groups.getOrPut(groupKey) { ArrayList() }.add(item)
+    candidates: List<ComicCandidate>,
+  ): ComicVerification {
+    val groups =
+      LinkedHashMap<String, MutableList<ComicCandidate>>()
+    for (candidate in candidates) {
+      val key = titleDedupeKey(candidate.item.title)
+      val groupKey =
+        if (key.isBlank()) candidate.item.id else "title:$key"
+      groups.getOrPut(groupKey) { ArrayList() }.add(candidate)
     }
-    return groups.values.map { group ->
-      withCoverFallbacks(
-        group.first(),
-        group.drop(1).sortedBy {
-          priorityById[it.id] ?: Int.MAX_VALUE
-        },
-      )
-    }
+    val winners =
+      groups.values.map { group ->
+        val ordered =
+          group.sortedWith(
+            compareBy<ComicCandidate> { it.priority }
+              .thenBy { it.sourcePosition }
+          )
+        val winner = ordered.first()
+        withCoverFallbacks(
+          winner.item,
+          ordered.drop(1).map { it.item },
+        ) to orderKeyOf(group)
+      }
+    return ComicVerification(
+      items = winners.map { it.first },
+      incomplete = false,
+      orderKeys = winners.associate { it.first.id to it.second },
+    )
   }
 
   /**
