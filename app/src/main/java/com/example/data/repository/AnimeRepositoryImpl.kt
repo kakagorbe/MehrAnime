@@ -1209,6 +1209,7 @@ class AnimeRepositoryImpl(
       sexVideoFailed = sexVideoResult is NetworkResult.Error,
       animation = animationFeeds?.items ?: emptyList(),
       animationFailed = animationResult is NetworkResult.Error,
+      animationNewest = animationFeeds?.newest ?: emptyList(),
     )
   }
 
@@ -1276,11 +1277,30 @@ class AnimeRepositoryImpl(
             forceRefresh,
             onPartial = { items ->
               emitPartial {
+                val previousNewest =
+                  (animationResult as? NetworkResult.Success)
+                    ?.data?.newest ?: emptyList()
                 animationResult =
                   NetworkResult.Success(
                     com.example.data.remote.adult.SexVideoFeedPage(
                       items = items,
                       hasMore = true,
+                      newest = previousNewest,
+                    ),
+                  )
+              }
+            },
+            onNewestPartial = { newest ->
+              emitPartial {
+                val previousItems =
+                  (animationResult as? NetworkResult.Success)
+                    ?.data?.items ?: emptyList()
+                animationResult =
+                  NetworkResult.Success(
+                    com.example.data.remote.adult.SexVideoFeedPage(
+                      items = previousItems,
+                      hasMore = true,
+                      newest = newest,
                     ),
                   )
               }
