@@ -106,6 +106,22 @@ interface DownloadDao {
     updatedAt: Long = System.currentTimeMillis(),
   )
 
+  /**
+   * fix228 (mirror of comic fix225): heartbeat touch — bumps
+   * updatedAtEpochMs only while the row is still DOWNLOADING,
+   * so a slow resolve is never mistaken for a dead worker by
+   * the stale-row checks, and a paused/queued row is never
+   * resurrected by a late tick.
+   */
+  @Query(
+    "UPDATE downloads SET updatedAtEpochMs = :updatedAt " +
+      "WHERE id = :id AND status = 'DOWNLOADING'"
+  )
+  suspend fun touchIfDownloading(
+    id: String,
+    updatedAt: Long = System.currentTimeMillis(),
+  )
+
   @Query("DELETE FROM downloads WHERE id = :id")
   suspend fun deleteById(id: String)
 
