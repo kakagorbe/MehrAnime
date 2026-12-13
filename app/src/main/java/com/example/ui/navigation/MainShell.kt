@@ -86,6 +86,7 @@ import com.example.data.remote.streaming.AniVaultApiClient
 import com.example.data.remote.streaming.AnimexApiClient
 import com.example.data.remote.streaming.BolbolJanClient
 import com.example.data.remote.streaming.FilmjooApiClient
+import com.example.data.remote.streaming.SourceIds
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.comic.ComicClients
@@ -711,27 +712,80 @@ fun MainShell(
             // the adults search, so the session unlock is shared:
             // unlocking once unlocks all three for the session,
             // closing the app locks them again.
-            val sectionViewModel: SectionViewModel =
-              viewModel(
-                key = "section_vm_${kind.name}_$genre",
-                factory =
-                  SectionViewModel.Factory(
-                    kind = kind,
-                    genre = genre,
-                    animeRepository = animeRepository,
-                    adultPasswordStore = adultPasswordStore,
-                  ),
+            // fix228: adult see-all pages get the same gate
+            // wrapper as the comic routes — a subscription
+            // expiring mid-page re-locks instead of leaving the
+            // adult rows on screen. Normal sections are untouched.
+            val isAdultsSection =
+              kind == SectionKind.ADULTS_TRENDING ||
+                kind == SectionKind.ADULTS_NEWEST ||
+                kind == SectionKind.SEXVIDEO_TRENDING ||
+                kind == SectionKind.SEXVIDEO_NEWEST ||
+                kind == SectionKind.SEXVIDEO_FULL_VIDEO ||
+                kind == SectionKind.SEXVIDEO_BRAZZERS ||
+                kind == SectionKind.ANIMATION
+            if (isAdultsSection) {
+              AdultGateContent(
+                adultPasswordStore = adultPasswordStore,
+                onOpenGate = {
+                  navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                    launchSingleTop = true
+                  }
+                },
+              ) {
+                // Created inside the gate: nothing adult loads
+                // while locked (same as the comic routes).
+                val sectionViewModel: SectionViewModel =
+                  viewModel(
+                    key = "section_vm_${kind.name}_$genre",
+                    factory =
+                      SectionViewModel.Factory(
+                        kind = kind,
+                        genre = genre,
+                        animeRepository = animeRepository,
+                        adultPasswordStore = adultPasswordStore,
+                      ),
+                  )
+                SectionScreen(
+                  viewModel = sectionViewModel,
+                  onBackClick = { navController.popBackStack() },
+                  onOpenAnimeDetails = { anime, sharedKey ->
+                    openDetails(anime.id, sharedKey)
+                  },
+                  onDontKnowPassword = {
+                    val intent =
+                      Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
+                    context.startActivity(intent)
+                  },
+                  animatedVisibilityScope = this@composable,
+                )
+              }
+            } else {
+              val sectionViewModel: SectionViewModel =
+                viewModel(
+                  key = "section_vm_${kind.name}_$genre",
+                  factory =
+                    SectionViewModel.Factory(
+                      kind = kind,
+                      genre = genre,
+                      animeRepository = animeRepository,
+                      adultPasswordStore = adultPasswordStore,
+                    ),
+                )
+              SectionScreen(
+                viewModel = sectionViewModel,
+                onBackClick = { navController.popBackStack() },
+                onOpenAnimeDetails = { anime, sharedKey ->
+                  openDetails(anime.id, sharedKey)
+                },
+                onDontKnowPassword = {
+                  val intent =
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
+                  context.startActivity(intent)
+                },
+                animatedVisibilityScope = this@composable,
               )
-            SectionScreen(
-              viewModel = sectionViewModel,
-              onBackClick = { navController.popBackStack() },
-              onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
-              onDontKnowPassword = {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
-                context.startActivity(intent)
-              },
-              animatedVisibilityScope = this@composable,
-            )
+            }
           }
           composable(
             route = MehrRoutes.DETAILS,
@@ -748,30 +802,77 @@ fun MainShell(
             val sharedKey =
               backStackEntry.arguments?.getString(MehrRoutes.DETAILS_ARG_SHARED_KEY).orEmpty()
                 .ifBlank { "poster_$animeId" }
-            val detailsViewModel: DetailsViewModel =
-              viewModel(
-                key = "details_vm_$animeId",
-                factory =
-                  DetailsViewModel.Factory(
-                    animeId = animeId,
-                    animeRepository = animeRepository,
-                    libraryRepository = libraryRepository,
-                    downloadRepository = downloadRepository,
-                  ),
+            // fix228: adult details re-lock on subscription
+            // expiry mid-page (same wrapper as the comic
+            // routes); normal anime details are untouched.
+            val detailsKind = SourceIds.kindOf(animeId)
+            val isAdultDetails =
+              detailsKind == SourceIds.SourceKind.HANIME ||
+                detailsKind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+                detailsKind == SourceIds.SourceKind.ANIMATION ||
+                detailsKind == SourceIds.SourceKind.SEXVIDEO
+            if (isAdultDetails) {
+              AdultGateContent(
+                adultPasswordStore = adultPasswordStore,
+                onOpenGate = {
+                  navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                    launchSingleTop = true
+                  }
+                },
+              ) {
+                // Created inside the gate: nothing adult loads
+                // while locked (same as the comic routes).
+                val detailsViewModel: DetailsViewModel =
+                  viewModel(
+                    key = "details_vm_$animeId",
+                    factory =
+                      DetailsViewModel.Factory(
+                        animeId = animeId,
+                        animeRepository = animeRepository,
+                        libraryRepository = libraryRepository,
+                        downloadRepository = downloadRepository,
+                      ),
+                  )
+                DetailsScreen(
+                  viewModel = detailsViewModel,
+                  sharedKey = sharedKey,
+                  animatedVisibilityScope = this@composable,
+                  preferredQualityLabel = effectiveQualityLabel,
+                  autoPlayNextEpisode = settings.autoPlayNextEpisode,
+                  enableSubtitlesByDefault = settings.enableSubtitlesByDefault,
+                  dataSaverEnabled = settings.dataSaverEnabled,
+                  onBackClick = { navController.popBackStack() },
+                  onOpenRelatedAnime = { relatedAnimeId, relatedSharedKey ->
+                    openDetails(relatedAnimeId, relatedSharedKey)
+                  },
+                )
+              }
+            } else {
+              val detailsViewModel: DetailsViewModel =
+                viewModel(
+                  key = "details_vm_$animeId",
+                  factory =
+                    DetailsViewModel.Factory(
+                      animeId = animeId,
+                      animeRepository = animeRepository,
+                      libraryRepository = libraryRepository,
+                      downloadRepository = downloadRepository,
+                    ),
+                )
+              DetailsScreen(
+                viewModel = detailsViewModel,
+                sharedKey = sharedKey,
+                animatedVisibilityScope = this@composable,
+                preferredQualityLabel = effectiveQualityLabel,
+                autoPlayNextEpisode = settings.autoPlayNextEpisode,
+                enableSubtitlesByDefault = settings.enableSubtitlesByDefault,
+                dataSaverEnabled = settings.dataSaverEnabled,
+                onBackClick = { navController.popBackStack() },
+                onOpenRelatedAnime = { relatedAnimeId, relatedSharedKey ->
+                  openDetails(relatedAnimeId, relatedSharedKey)
+                },
               )
-            DetailsScreen(
-              viewModel = detailsViewModel,
-              sharedKey = sharedKey,
-              animatedVisibilityScope = this@composable,
-              preferredQualityLabel = effectiveQualityLabel,
-              autoPlayNextEpisode = settings.autoPlayNextEpisode,
-              enableSubtitlesByDefault = settings.enableSubtitlesByDefault,
-              dataSaverEnabled = settings.dataSaverEnabled,
-              onBackClick = { navController.popBackStack() },
-              onOpenRelatedAnime = { relatedAnimeId, relatedSharedKey ->
-                openDetails(relatedAnimeId, relatedSharedKey)
-              },
-            )
+            }
           }
           // 1.0.71: comics — see-all list, classic details, reader.
           // fix227: all three routes are gated here too (not only
@@ -1017,6 +1118,7 @@ fun MainShell(
                     libraryRepository = libraryRepository,
                     animeRepository = animeRepository,
                     downloadRepository = downloadRepository,
+                    comicDownloadRepository = comicDownloadRepository,
                   )
               )
             SettingsScreen(viewModel = settingsViewModel)
