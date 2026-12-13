@@ -111,7 +111,9 @@ fun DetailsScreen(
   enableSubtitlesByDefault: Boolean = true,
   dataSaverEnabled: Boolean = false,
   onBackClick: () -> Unit,
-  onOpenRelatedAnime: (Int, String) -> Unit = { _, _ -> },
+  // fix230: (id, sharedKey, seedTitle, seedPosterUrl)
+  onOpenRelatedAnime: (Int, String, String?, String?) -> Unit =
+    { _, _, _, _ -> },
   onPlayEpisode: (Anime, Episode, StreamAudioType) -> Unit = { _, _, _ -> },
   onDownloadEpisode: (Anime, Episode, StreamAudioType) -> Unit = { _, _, _ -> },
   modifier: Modifier = Modifier,
@@ -442,6 +444,10 @@ fun DetailsScreen(
               sharedTransitionScope = sharedTransitionScope,
               animatedVisibilityScope = animatedVisibilityScope,
               onBackClick = onBackClick,
+              // fix230: all hero poster candidates dead ->
+              // borrow the same title's poster from the
+              // next source.
+              onPosterAllFailed = { viewModel.onHeroPosterFailed() },
             )
           }
 
@@ -793,7 +799,12 @@ fun DetailsScreen(
                     relations = shownRelations,
                     titleRes = shownTitleRes,
                     onRelationClick = { related ->
-                      onOpenRelatedAnime(related.id, "related_poster_${related.id}")
+                      onOpenRelatedAnime(
+                        related.id,
+                        "related_poster_${related.id}",
+                        related.title,
+                        related.coverImageUrl,
+                      )
                     },
                   )
                 }
