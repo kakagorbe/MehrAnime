@@ -218,6 +218,22 @@ object AdultHosts {
       // fix218: comic cover CDNs that 403 datacenter IPs.
       "hentaifoxcd.com",
       "supercdn.site",
+      // fix238: hosts the Workers cannot serve any more
+      // (health check 2026-12-13): HentaiMama answers both
+      // Workers with a Cloudflare 403 challenge while the
+      // private proxy serves the full flow; e-hentai has a
+      // temporary IP ban on both Workers (the ban page is a
+      // 200, so worker fallback never fires) while the
+      // proxy is clean — its cover host and signed page
+      // hosts ride along so covers/pages stay on one route;
+      // HQPorner challenges every route today, the proxy
+      // chain is its best remaining chance and no worse
+      // than the Worker 403 it replaces.
+      "hentaimama.io",
+      "e-hentai.org",
+      "ehgt.org",
+      "hath.network",
+      "hqporner.com",
     )
 
   /** Sources whose dynamic stream hosts belong on the proxy route. */
@@ -227,6 +243,11 @@ object AdultHosts {
       StreamingSource.XVIDEOS,
       StreamingSource.XNXX,
       StreamingSource.XHAMSTER,
+      // fix238: their site hosts moved to the proxy route
+      // above, so unknown/rotated media CDNs of theirs must
+      // ride the same route (links can be IP-bound).
+      StreamingSource.HENTAIMAMA,
+      StreamingSource.HQPORNER,
     )
 
   private val dynamicWorkerHosts =
@@ -591,6 +612,24 @@ class AdultWorkerInterceptor : Interceptor {
           response.close()
           continue
         }
+        // fix238: a 200 can still be a dead end — one Worker
+        // serves Pornhub/Tube8/Thumbzilla as an empty shell
+        // (200, no cards) while the other serves them whole,
+        // and challenge/ban pages also arrive as 200/403.
+        // The session picks a Worker at random, so without
+        // this half the sessions saw those sources empty.
+        // Peek (never consume) and fall to the next Worker;
+        // the last Worker's answer is always returned as-is.
+        if (!last && retryableBody && !chain.call().isCanceled() &&
+          looksLikeBlockedShell(response)
+        ) {
+          DiagLogger.log(
+            "WORKER",
+            "worker shell host=${request.url.host} code=${response.code}, next worker",
+          )
+          response.close()
+          continue
+        }
         AdultWorkerManager.promote(worker)
         return unwrapResponse(response)
       } catch (e: IOException) {
@@ -603,6 +642,42 @@ class AdultWorkerInterceptor : Interceptor {
       }
     }
     throw lastError ?: IOException("Adult worker unavailable")
+  }
+
+  /**
+   * True when an HTML answer is a block page rather than the
+   * target: a Cloudflare challenge, an IP-ban page, or an
+   * empty shell (tiny body with no links at all — real list
+   * and detail pages are far larger and always link out).
+   * Only the first bytes are peeked; the body is never
+   * consumed, and non-HTML answers (media, JSON, images)
+   * are never judged here.
+   */
+  private fun looksLikeBlockedShell(response: Response): Boolean {
+    if (response.code != 200 && response.code != 403) return false
+    val body = response.body ?: return false
+    val type = body.contentType()?.toString()?.lowercase().orEmpty()
+    if ("text/html" !in type) return false
+    val text =
+      runCatching { response.peekBody(32_768).string().lowercase() }
+        .getOrDefault("")
+    if (text.isEmpty()) return response.code == 200
+    val markers =
+      listOf(
+        "challenge-platform",
+        "cf-chl",
+        "just a moment",
+        "attention required",
+        "enable javascript and cookies to continue",
+        "temporarily banned",
+        "your ip address has been banned",
+        "ip address has been temporarily banned",
+      )
+    if (markers.any { it in text }) return true
+    if (response.code != 200) return false
+    val declared = body.contentLength()
+    val tiny = declared in 0..8192 || text.length < 8192
+    return tiny && "<a " !in text && "<a>" !in text
   }
 
   private fun unwrapResponse(response: Response): Response {
