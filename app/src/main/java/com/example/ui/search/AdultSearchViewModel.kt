@@ -18,6 +18,7 @@ import com.example.data.remote.adult.PasswordCheckOutcome
 import com.example.data.remote.adult.SexVideoSource
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.streaming.TitleNormalizer
 import com.example.domain.model.Anime
 import com.example.domain.repository.AnimeRepository
 import com.example.ui.home.AdultsPasswordError
@@ -2133,7 +2134,18 @@ class AdultSearchViewModel(
                 }
               if (generation != searchGeneration) return@launch
               if (fresh.isEmpty()) return@launch
-              allResults = allResults + fresh
+              // fix236: fallback rows join by relevance band +
+              // freshness, not glued after every catalog row.
+              allResults =
+                TitleNormalizer.rankByRelevanceThenFreshness(
+                  allResults + fresh,
+                  score = { anime ->
+                    anime.titleCandidates.maxOfOrNull { candidate ->
+                      TitleNormalizer.score(state.query, candidate)
+                    } ?: 0.0
+                  },
+                  dateEpochSec = { it.publishedAtUnix },
+                )
               val visible = _uiState.value.results.size
               _uiState.update {
                 it.copy(
