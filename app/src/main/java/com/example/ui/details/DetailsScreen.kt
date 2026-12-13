@@ -72,7 +72,6 @@ import com.example.data.remote.streaming.StreamingSource
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import com.example.domain.model.WatchlistStatus
-import com.example.domain.repository.DetailsRefreshSource
 import com.example.ui.components.DetailsRefreshButton
 import com.example.ui.components.EpisodeSortButton
 import com.example.ui.components.GenreTrigger
@@ -197,8 +196,10 @@ fun DetailsScreen(
     }
   }
 
-  // fix232: manual «آپدیت» result — added count, nothing
-  // new, or the check did not finish.
+  // fix232/fix233: manual «آپدیت» result, three states —
+  // success with the added count, «no update needed» when
+  // everything was already current, error only when the
+  // check failed outright.
   LaunchedEffect(Unit) {
     viewModel.refreshResult.collect { result ->
       when {
@@ -209,9 +210,9 @@ fun DetailsScreen(
               toPersianNumber(result.addedCount),
             )
           )
-        !result.complete ->
+        result.failed ->
           toastState.show(
-            context.getString(R.string.details_refresh_incomplete),
+            context.getString(R.string.details_refresh_error),
             isError = true,
           )
         else ->
@@ -680,40 +681,19 @@ fun DetailsScreen(
                   showSeeAll = false,
                 )
               }
-              // fix232: «آپدیت» capsule — every section, even
-              // with an empty/single-episode list. Progress
-              // names the source leg being checked.
+              // fix232/fix233: «آپدیت» capsule — every
+              // section, even with an empty/single-episode
+              // list. Progress is a generic checking label;
+              // source names are never shown.
               DetailsRefreshButton(
                 isRefreshing = refreshState.isRefreshing,
                 progressText =
-                  when (refreshState.progressSource) {
-                    DetailsRefreshSource.FILMJOO ->
-                      stringResource(
-                        R.string.details_refresh_checking_filmjoo,
-                      )
-                    DetailsRefreshSource.ANIMEX ->
-                      stringResource(
-                        R.string.details_refresh_checking_animex,
-                      )
-                    DetailsRefreshSource.BOLBOL ->
-                      stringResource(
-                        R.string.details_refresh_checking_bolbol,
-                      )
-                    DetailsRefreshSource.ANIVAULT ->
-                      stringResource(
-                        R.string.details_refresh_checking_anivault,
-                      )
-                    DetailsRefreshSource.HANIME ->
-                      stringResource(
-                        R.string.details_refresh_checking_main,
-                      )
-                    DetailsRefreshSource.HENTAI_SOURCES,
-                    DetailsRefreshSource.SEXVIDEO_SOURCES,
-                    DetailsRefreshSource.ANIMATION_SOURCES ->
-                      stringResource(
-                        R.string.details_refresh_checking_others,
-                      )
-                    null -> null
+                  if (refreshState.isRefreshing) {
+                    stringResource(
+                      R.string.details_refresh_checking,
+                    )
+                  } else {
+                    null
                   },
                 onClick = { viewModel.refreshEpisodes() },
                 modifier =
