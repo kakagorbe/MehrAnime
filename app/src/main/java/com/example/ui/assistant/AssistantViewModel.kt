@@ -6,11 +6,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.ComicRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -75,6 +77,7 @@ class AssistantViewModel(
     turnJob =
       viewModelScope.launch {
         val history = _uiState.value.messages
+        try {
         when (
           val outcome =
             client.chat(
@@ -92,7 +95,24 @@ class AssistantViewModel(
               it.copy(isThinking = false, workerUnavailable = true)
             }
         }
+        } catch (cancelled: CancellationException) {
+          // fix228: user pressed cancel — keep their message,
+          // drop the spinner, deliver nothing late.
+          if (isActive) throw cancelled
+          // Only clear the spinner if no newer turn replaced us.
+          if (turnJob?.isActive != true) {
+            _uiState.update {
+              it.copy(isThinking = false, isSearching = false)
+            }
+          }
+        }
       }
+  }
+
+  /** fix228: stop the current turn without clearing the chat. */
+  fun cancelTurn() {
+    turnJob?.cancel()
+    _uiState.update { it.copy(isThinking = false, isSearching = false) }
   }
 
   private suspend fun handlePlan(plan: AssistantPlan) {
