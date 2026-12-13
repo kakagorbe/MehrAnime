@@ -98,6 +98,15 @@ class ComicRepositoryImpl(
   // id (same title key), remembered for the chapter open.
   private val fallbackByOriginalId =
     LinkedHashMap<String, ComicSummary>()
+  // fix230: proven substitute details shared between the
+  // details page and the reader (they used to fan out
+  // twice), plus a short negative cache so a dead title
+  // does not re-search every source on every open.
+  private val fallbackLock = Any()
+  private val fallbackCache =
+    LinkedHashMap<String, Pair<Long, ComicDetails?>>()
+  private val fallbackInFlight =
+    HashMap<String, Deferred<ComicDetails?>>()
   private var genreOptionsCache: List<ComicGenreOption>? = null
   private var genreOptionsCacheAtMs: Long = 0L
   private var vocabularyRefreshing = false
@@ -348,16 +357,32 @@ class ComicRepositoryImpl(
       } else {
         ComicVerification(candidates.map { it.item }, incomplete = false)
       }
-    val merged = verification.items
-      // 1.0.73: the nhentai-catalogue mirrors (and the other
-      // doujin archives) carry the same galleries under different
-      // ids, so id-dedupe alone shows the same work several times
-      // in one merged page. A second pass on the normalised title
-      // keeps the first (highest-priority source) copy. Titles
-      // that normalise to nothing are never merged away.
-      .distinctBy { item ->
-        val key = titleDedupeKey(item.title)
-        if (key.isBlank()) item.id else "title:$key"
+    // fix230: every verified candidate is remembered BEFORE
+    // dedupe, so a copy the merge hides can still be looked
+    // up by title when it is opened from downloads/library
+    // after a restart (its title was unknown before, and the
+    // cross-source fallback never even started).
+    rememberSummaries(candidates.map { it.item })
+    // 1.0.73: the nhentai-catalogue mirrors (and the other
+    // doujin archives) carry the same galleries under different
+    // ids, so id-dedupe alone shows the same work several times
+    // in one merged page. A second pass on the normalised title
+    // keeps the first copy. Titles that normalise to nothing
+    // are never merged away. fix230: the hidden copies are no
+    // longer thrown away whole — their covers ride on the
+    // winner as sequential fallbacks, in client-priority
+    // order, at zero extra requests. Multi-genre pages
+    // already collapsed each group inside verification,
+    // where only cheaply-proven copies donate covers.
+    val merged =
+      if (multiGenre) {
+        verification.items
+      } else {
+        val priorityById =
+          candidates.associate { candidate ->
+            candidate.item.id to clients.indexOf(candidate.client)
+          }
+        dedupeWithCoverFallbacks(verification.items, priorityById)
       }
     val resultPage =
       ComicListPage(
@@ -470,17 +495,42 @@ class ComicRepositoryImpl(
     checksStarted: AtomicInteger,
     incomplete: AtomicBoolean,
   ): ComicSummary? {
+    // fix230: a copy proven without a details call (by
+    // construction, card evidence, or a cached verdict) may
+    // donate its cover to the winner. An unproven copy never
+    // does — its cover could belong to a same-title work
+    // outside the picked genres.
+    fun cheapProven(candidate: ComicCandidate): Boolean {
+      if (candidate.provenByConstruction) return true
+      val expected = expectedFor(candidate.client) ?: return false
+      val cardRefs =
+        candidate.item.tagRefs?.let { normalizeTagRefs(it) }
+      if (cardRefs != null && cardRefs.containsAll(expected)) {
+        return true
+      }
+      return cachedProof(candidate, filters, expected) == true
+    }
+    fun winner(candidate: ComicCandidate): ComicSummary =
+      withCoverFallbacks(
+        candidate.item,
+        group
+          .filter {
+            it.item.id != candidate.item.id && cheapProven(it)
+          }
+          .sortedBy { clients.indexOf(it.client) }
+          .map { it.item },
+      )
     // First proven copy wins: by construction, by card evidence
     // carrying every expected ref, or by a cached verdict.
     for (candidate in group) {
-      if (candidate.provenByConstruction) return candidate.item
+      if (candidate.provenByConstruction) return winner(candidate)
       val expected = expectedFor(candidate.client) ?: continue
       val cardRefs = candidate.item.tagRefs?.let { normalizeTagRefs(it) }
       if (cardRefs != null && cardRefs.containsAll(expected)) {
-        return candidate.item
+        return winner(candidate)
       }
       if (cachedProof(candidate, filters, expected) == true) {
-        return candidate.item
+        return winner(candidate)
       }
     }
     var attempts = 0
@@ -530,7 +580,7 @@ class ComicRepositoryImpl(
       when {
         detailRefs != null && detailRefs.containsAll(expected) -> {
           storeProof(candidate, filters, expected, proven = true)
-          return candidate.item
+          return winner(candidate)
         }
         summary.tagRefsComplete && detailRefs != null -> {
           storeProof(candidate, filters, expected, proven = false)
@@ -906,27 +956,58 @@ class ComicRepositoryImpl(
 
   private fun rememberSummaries(items: List<ComicSummary>) {
     synchronized(knownSummariesLock) {
-      for (item in items) knownSummaries[item.id] = item
+      for (item in items) {
+        // fix230: merge, never downgrade — a later bare copy
+        // (details with no cover, a candidate card) must not
+        // erase the cover candidates an earlier merge knew.
+        val existing = knownSummaries[item.id]
+        knownSummaries[item.id] =
+          if (existing == null) {
+            item
+          } else {
+            val cover =
+              item.coverUrl?.takeIf { it.isNotBlank() }
+                ?: existing.coverUrl
+            item.copy(
+              coverUrl = cover,
+              coverFallbackUrls =
+                (
+                  item.coverFallbackUrls +
+                    existing.coverFallbackUrls +
+                    listOfNotNull(existing.coverUrl)
+                  ).distinct()
+                  .filter { it != cover }
+                  .take(MAX_COVER_FALLBACKS),
+              chapterCount = item.chapterCount ?: existing.chapterCount,
+              pageCount = item.pageCount ?: existing.pageCount,
+            )
+          }
+      }
       while (knownSummaries.size > 2_000) {
         knownSummaries.remove(knownSummaries.keys.first())
       }
     }
   }
 
-  /** Known title for [comicId]: card, history, downloads. */
-  private suspend fun knownTitle(comicId: String): String? {
+  /** Last-seen card for [comicId], if this process saw one. */
+  private fun knownSummary(comicId: String): ComicSummary? {
     synchronized(knownSummariesLock) {
-      knownSummaries[comicId]?.title
-        ?.takeIf { it.isNotBlank() }
-        ?.let { return it }
+      knownSummaries[comicId]?.let { return it }
     }
     synchronized(pageCacheLock) {
       for ((_, page) in pageCache.values) {
         page.items.firstOrNull { it.id == comicId }
-          ?.title?.takeIf { it.isNotBlank() }
           ?.let { return it }
       }
     }
+    return null
+  }
+
+  /** Known title for [comicId]: card, history, downloads. */
+  private suspend fun knownTitle(comicId: String): String? {
+    knownSummary(comicId)?.title
+      ?.takeIf { it.isNotBlank() }
+      ?.let { return it }
     runCatching {
       continueReadingDao.getForComic(comicId)?.title
     }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
@@ -934,87 +1015,318 @@ class ComicRepositoryImpl(
       ?.takeIf { it.isNotBlank() }
   }
 
+  /** Own cover first, then next-source covers, distinct. */
+  private fun coverCandidatesOf(summary: ComicSummary): List<String> =
+    (
+      listOfNotNull(summary.coverUrl?.takeIf { it.isNotBlank() }) +
+        summary.coverFallbackUrls
+      ).distinct()
+
   /**
-   * fix228: same-title candidates on the OTHER sources.
-   * The title key is the merge dedupe key (brackets and
-   * punctuation dropped, remaining words exact) — a
-   * candidate must land on the very same key. Search and
-   * details go through the clients' own filtered paths,
-   * exactly like an ordinary card.
+   * fix230: [winner] carrying the covers of [others] (already
+   * in client-priority order) as sequential fallbacks.
+   */
+  private fun withCoverFallbacks(
+    winner: ComicSummary,
+    others: List<ComicSummary>,
+  ): ComicSummary {
+    val fallbacks =
+      (
+        winner.coverFallbackUrls +
+          others.flatMap { coverCandidatesOf(it) }
+        ).distinct()
+        .filter { it != winner.coverUrl }
+        .take(MAX_COVER_FALLBACKS)
+    return if (fallbacks == winner.coverFallbackUrls) {
+      winner
+    } else {
+      winner.copy(coverFallbackUrls = fallbacks)
+    }
+  }
+
+  /**
+   * fix230: title dedupe that keeps the hidden copies'
+   * covers on the winner (see searchInternal).
+   */
+  private fun dedupeWithCoverFallbacks(
+    items: List<ComicSummary>,
+    priorityById: Map<String, Int>,
+  ): List<ComicSummary> {
+    val groups = LinkedHashMap<String, MutableList<ComicSummary>>()
+    for (item in items) {
+      val key = titleDedupeKey(item.title)
+      val groupKey = if (key.isBlank()) item.id else "title:$key"
+      groups.getOrPut(groupKey) { ArrayList() }.add(item)
+    }
+    return groups.values.map { group ->
+      withCoverFallbacks(
+        group.first(),
+        group.drop(1).sortedBy {
+          priorityById[it.id] ?: Int.MAX_VALUE
+        },
+      )
+    }
+  }
+
+  /**
+   * fix230 identity guards on top of the title key, applied
+   * only when both sides are known: same type, and for a
+   * single-gallery work the same page count. Multi-chapter
+   * chapter counts never reject (sources update at
+   * different speeds); the exact chapter number is the
+   * guard there instead.
+   */
+  private fun identityGuardsPass(
+    known: ComicSummary?,
+    candidate: ComicSummary,
+  ): Boolean {
+    if (known == null) return true
+    if (known.type != candidate.type) return false
+    val knownPages = known.pageCount
+    val candidatePages = candidate.pageCount
+    if (knownPages != null && candidatePages != null &&
+      (known.chapterCount == null || known.chapterCount == 1) &&
+      (candidate.chapterCount == null ||
+        candidate.chapterCount == 1) &&
+      knownPages != candidatePages
+    ) {
+      return false
+    }
+    return true
+  }
+
+  /**
+   * fix228/fix230: same-title candidates on the OTHER
+   * sources, in client-priority order. The title key is the
+   * merge dedupe key (brackets and punctuation dropped,
+   * remaining words exact) — a candidate must land on the
+   * very same key and pass the type/page-count guards.
+   * Search goes through the clients' own filtered paths,
+   * exactly like an ordinary card, so the blacklist and the
+   * gate behave identically; no URL is ever guessed. The
+   * deduped-key query runs first; only when it finds no
+   * candidate at all does the full title get one sequential
+   * try (some clients never return the item for the key).
+   * Everything shares [deadlineMs] — the fallback as a
+   * whole is capped, not each step.
    */
   private suspend fun crossSourceCandidates(
     comicId: String,
     ownKind: ComicSourceKind,
+    deadlineMs: Long,
   ): List<ComicSummary> {
-    val title = knownTitle(comicId) ?: return emptyList()
+    val known = knownSummary(comicId)
+    val title = known?.title?.takeIf { it.isNotBlank() }
+      ?: knownTitle(comicId)
+      ?: return emptyList()
     val key = titleDedupeKey(title)
     if (key.isBlank()) return emptyList()
-    val filters = ComicFilters(query = key)
-    val pages =
-      coroutineScope {
-        clients
-          .filter { it.kind != ownKind && it.supports(filters) }
-          .map { client ->
-            async {
-              try {
-                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-                  client.search(filters, page = 1)
+    fun remainingMs(): Long =
+      (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+    val queries =
+      listOf(key, title.trim())
+        .filter { it.isNotBlank() }
+        .distinct()
+    for (query in queries) {
+      if (remainingMs() <= 0L) return emptyList()
+      val filters = ComicFilters(query = query)
+      val pages =
+        coroutineScope {
+          clients
+            .filter { it.kind != ownKind && it.supports(filters) }
+            .map { client ->
+              async {
+                try {
+                  withTimeoutOrNull(
+                    minOf(FALLBACK_SEARCH_TIMEOUT_MS, remainingMs()),
+                  ) {
+                    client.search(filters, page = 1)
+                  }
+                } catch (e: CancellationException) {
+                  throw e
+                } catch (_: Exception) {
+                  null
                 }
-              } catch (e: CancellationException) {
-                throw e
-              } catch (_: Exception) {
-                null
               }
             }
+            .map { it.await() }
+        }
+      val candidates =
+        pages
+          .filterIsInstance<NetworkResult.Success<ComicListPage>>()
+          .flatMap { it.data.items }
+          .filter { item ->
+            item.id != comicId &&
+              item.title.isNotBlank() &&
+              titleDedupeKey(item.title) == key &&
+              identityGuardsPass(known, item)
           }
-          .map { it.await() }
+          .distinctBy { it.id }
+          .sortedBy { item ->
+            clients.indexOfFirst { it.kind == item.source }
+              .let { if (it < 0) Int.MAX_VALUE else it }
+          }
+      if (candidates.isNotEmpty()) {
+        rememberSummaries(candidates)
+        return candidates
       }
-    return pages
-      .filterIsInstance<NetworkResult.Success<ComicListPage>>()
-      .flatMap { it.data.items }
-      .filter {
-        it.id != comicId &&
-          !it.coverUrl.isNullOrBlank() &&
-          titleDedupeKey(it.title) == key
-      }
-      .distinctBy { it.id }
-      .also { rememberSummaries(it) }
+    }
+    return emptyList()
   }
 
   /**
-   * fix228: details of a proven same-title copy on
-   * another source, under ITS OWN id (never rendered
-   * under the original card's id). Null when no copy
-   * proves itself.
+   * fix230: one candidate's details, accepted only when it
+   * proves itself — own id, same title key, type/page-count
+   * guards, chapters present, and a cover (its own, or the
+   * candidate card's). A chapterless or coverless payload
+   * rejects the candidate; the caller tries the next
+   * source instead of stopping at a hollow page. The
+   * accepted summary carries every known cover of the work
+   * as sequential fallbacks, candidate first, the original
+   * card's covers last.
+   */
+  private suspend fun fetchCandidateDetails(
+    candidate: ComicSummary,
+    known: ComicSummary?,
+    key: String,
+    deadlineMs: Long,
+  ): ComicDetails? {
+    val remainingMs =
+      (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+    if (remainingMs <= 0L) return null
+    val client =
+      clients.firstOrNull { it.kind == candidate.source }
+        ?: return null
+    val result =
+      try {
+        withTimeoutOrNull(
+          minOf(FALLBACK_CANDIDATE_TIMEOUT_MS, remainingMs),
+        ) {
+          client.details(candidate.sourceKey)
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
+    val data =
+      (result as? NetworkResult.Success<ComicDetails>)?.data
+        ?: return null
+    if (data.summary.id != candidate.id ||
+      data.summary.title.isBlank() ||
+      titleDedupeKey(data.summary.title) != key ||
+      data.chapters.isEmpty() ||
+      !identityGuardsPass(known, data.summary)
+    ) {
+      return null
+    }
+    val cover =
+      data.summary.coverUrl?.takeIf { it.isNotBlank() }
+        ?: candidate.coverUrl?.takeIf { it.isNotBlank() }
+        ?: return null
+    val fallbacks =
+      (
+        coverCandidatesOf(candidate) +
+          data.summary.coverFallbackUrls +
+          known?.let { coverCandidatesOf(it) }.orEmpty()
+        ).distinct()
+        .filter { it != cover }
+        .take(MAX_COVER_FALLBACKS)
+    return data.copy(
+      summary =
+        data.summary.copy(
+          coverUrl = cover,
+          coverFallbackUrls = fallbacks,
+        ),
+    )
+  }
+
+  /**
+   * fix228/fix230: details of a proven same-title copy on
+   * another source, under ITS OWN id (never rendered under
+   * the original card's id). Candidates are tried
+   * sequentially in client-priority order until one proves
+   * itself or the total deadline ends — no fixed count.
+   * The result (and a short-lived negative) is cached and
+   * shared in flight between details and reader, so the
+   * fan-out runs once. Null when no copy proves itself.
    */
   private suspend fun crossSourceDetails(
     comicId: String,
     ownKind: ComicSourceKind,
+    totalMs: Long = FALLBACK_TOTAL_TIMEOUT_MS,
   ): ComicDetails? {
-    for (candidate in crossSourceCandidates(comicId, ownKind)
-      .take(3)) {
-      val client =
-        clients.firstOrNull { it.kind == candidate.source }
-          ?: continue
-      val result =
-        try {
-          withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-            client.details(candidate.sourceKey)
+    val now = System.currentTimeMillis()
+    val deferred: Deferred<ComicDetails?>
+    synchronized(fallbackLock) {
+      fallbackCache[comicId]?.let { (atMs, cached) ->
+        val ttlMs =
+          if (cached != null) {
+            FALLBACK_POSITIVE_CACHE_MS
+          } else {
+            FALLBACK_NEGATIVE_CACHE_MS
           }
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          null
-        }
-      val data =
-        (result as? NetworkResult.Success<ComicDetails>)?.data
-          ?: continue
-      if (data.summary.id != candidate.id) continue
-      if (titleDedupeKey(data.summary.title) !=
-        titleDedupeKey(candidate.title)
-      ) {
-        continue
+        if (now - atMs < ttlMs) return cached
       }
+      val inFlight = fallbackInFlight[comicId]
+      if (inFlight != null) {
+        deferred = inFlight
+      } else {
+        val created =
+          prefetchScope.async {
+            try {
+              crossSourceDetailsInternal(comicId, ownKind, totalMs)
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              null
+            }
+          }
+        fallbackInFlight[comicId] = created
+        deferred = created
+      }
+    }
+    val result =
+      try {
+        deferred.await()
+      } finally {
+        synchronized(fallbackLock) {
+          if (fallbackInFlight[comicId] === deferred) {
+            fallbackInFlight.remove(comicId)
+          }
+        }
+      }
+    // A short-budget probe (incomplete offline details)
+    // never poisons the negative cache for a full attempt.
+    if (result != null || totalMs >= FALLBACK_TOTAL_TIMEOUT_MS) {
+      synchronized(fallbackLock) {
+        fallbackCache[comicId] =
+          System.currentTimeMillis() to result
+        while (fallbackCache.size > FALLBACK_CACHE_MAX_ENTRIES) {
+          fallbackCache.remove(fallbackCache.keys.first())
+        }
+      }
+    }
+    return result
+  }
+
+  private suspend fun crossSourceDetailsInternal(
+    comicId: String,
+    ownKind: ComicSourceKind,
+    totalMs: Long,
+  ): ComicDetails? {
+    val deadlineMs = System.currentTimeMillis() + totalMs
+    val known = knownSummary(comicId)
+    val title = known?.title?.takeIf { it.isNotBlank() }
+      ?: knownTitle(comicId)
+      ?: return null
+    val key = titleDedupeKey(title)
+    if (key.isBlank()) return null
+    for (candidate in crossSourceCandidates(comicId, ownKind, deadlineMs)) {
+      if (System.currentTimeMillis() >= deadlineMs) return null
+      val data =
+        fetchCandidateDetails(candidate, known, key, deadlineMs)
+          ?: continue
       synchronized(knownSummariesLock) {
         fallbackByOriginalId[comicId] = data.summary
       }
@@ -1022,6 +1334,159 @@ class ComicRepositoryImpl(
       return data
     }
     return null
+  }
+
+  /**
+   * fix230: chapter content from a proven same-title copy.
+   * The chapter is matched by id (opened from the
+   * substitute's own list), else by exact UNIQUE number —
+   * a duplicate or missing number rejects the candidate
+   * and the next source is tried — else, for a work not
+   * known to be multi-chapter, the substitute's single
+   * gallery. Sequential, one total deadline, content under
+   * the substitute's real id.
+   */
+  private suspend fun crossSourceChapter(
+    comicId: String,
+    ownKind: ComicSourceKind,
+    chapterId: String,
+    chapterNumber: Double?,
+  ): ComicChapterContent? {
+    val deadlineMs =
+      System.currentTimeMillis() + FALLBACK_TOTAL_TIMEOUT_MS
+    val known = knownSummary(comicId)
+    val title = known?.title?.takeIf { it.isNotBlank() }
+      ?: knownTitle(comicId)
+      ?: return null
+    val key = titleDedupeKey(title)
+    if (key.isBlank()) return null
+    val knownCount = known?.chapterCount
+    for (candidate in crossSourceCandidates(comicId, ownKind, deadlineMs)) {
+      if (System.currentTimeMillis() >= deadlineMs) return null
+      val data =
+        fetchCandidateDetails(candidate, known, key, deadlineMs)
+          ?: continue
+      val sameNumber =
+        if (chapterNumber == null) {
+          emptyList()
+        } else {
+          data.chapters.filter {
+            kotlin.math.abs(it.number - chapterNumber) < 0.0001
+          }
+        }
+      val chapter =
+        data.chapters.firstOrNull { it.id == chapterId }
+          ?: sameNumber.singleOrNull()
+          ?: data.chapters.singleOrNull()?.takeIf {
+            knownCount == null || knownCount == 1
+          }
+          ?: continue
+      val client =
+        clients.firstOrNull { it.kind == candidate.source }
+          ?: continue
+      val remainingMs =
+        (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+      if (remainingMs <= 0L) return null
+      val result =
+        try {
+          withTimeoutOrNull(
+            minOf(FALLBACK_CANDIDATE_TIMEOUT_MS, remainingMs),
+          ) {
+            client.chapter(candidate.sourceKey, chapter.id)
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        }
+      val content =
+        (result as? NetworkResult.Success<ComicChapterContent>)?.data
+          ?: continue
+      if (content.comicId != candidate.id || content.pages.isEmpty()) {
+        continue
+      }
+      synchronized(knownSummariesLock) {
+        fallbackByOriginalId[comicId] = data.summary
+      }
+      synchronized(fallbackLock) {
+        fallbackCache[comicId] = System.currentTimeMillis() to data
+      }
+      rememberSummaries(listOf(data.summary))
+      return content
+    }
+    return null
+  }
+
+  /** Chapter number of a known chapter id, when recorded. */
+  private suspend fun knownChapterNumber(
+    comicId: String,
+    chapterId: String,
+  ): Double? {
+    localDetails(comicId)?.chapters
+      ?.firstOrNull { it.id == chapterId }
+      ?.let { return it.number }
+    val dao = comicDownloadDao ?: return null
+    return runCatching { dao.getForComicOnce(comicId) }
+      .getOrNull()
+      ?.firstOrNull { it.chapterId == chapterId }
+      ?.chapterNumber
+  }
+
+  /**
+   * fix230: a healthy details payload keeps its chapters
+   * untouched; only the cover is completed — fallbacks from
+   * the known card, and when the cover itself is blank,
+   * the first cover a proven same-title candidate offers.
+   * A covered healthy page pays no network at all.
+   */
+  private suspend fun enrichDetailsCover(
+    data: ComicDetails,
+    comicId: String,
+    ownKind: ComicSourceKind,
+  ): ComicDetails {
+    val known = knownSummary(comicId)
+    val summary = data.summary
+    val knownCovers =
+      known?.let { coverCandidatesOf(it) }.orEmpty()
+    if (!summary.coverUrl.isNullOrBlank()) {
+      val fallbacks =
+        (summary.coverFallbackUrls + knownCovers)
+          .distinct()
+          .filter { it != summary.coverUrl }
+          .take(MAX_COVER_FALLBACKS)
+      return if (fallbacks == summary.coverFallbackUrls) {
+        data
+      } else {
+        data.copy(summary = summary.copy(coverFallbackUrls = fallbacks))
+      }
+    }
+    val knownCover = knownCovers.firstOrNull()
+    if (knownCover != null) {
+      return data.copy(
+        summary =
+          summary.copy(
+            coverUrl = knownCover,
+            coverFallbackUrls =
+              knownCovers.filter { it != knownCover }
+                .take(MAX_COVER_FALLBACKS),
+          ),
+      )
+    }
+    val deadlineMs =
+      System.currentTimeMillis() + FALLBACK_COVER_FILL_TIMEOUT_MS
+    val covers =
+      crossSourceCandidates(comicId, ownKind, deadlineMs)
+        .flatMap { coverCandidatesOf(it) }
+        .distinct()
+    if (covers.isEmpty()) return data
+    return data.copy(
+      summary =
+        summary.copy(
+          coverUrl = covers.first(),
+          coverFallbackUrls =
+            covers.drop(1).take(MAX_COVER_FALLBACKS),
+        ),
+    )
   }
 
   override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
@@ -1060,36 +1525,56 @@ class ComicRepositoryImpl(
       } else {
         result
       }
-    // fix220: offline details. When the source cannot answer
-    // (no network, VPN off, source down) but the user downloaded
-    // chapters of this comic, the details page renders from the
-    // download rows instead of an error — downloaded chapters
-    // stay reachable and readable with no connection at all.
     if (result is NetworkResult.Error) {
-      localDetails(comicId)?.let { return NetworkResult.Success(it) }
+      // fix220: offline details. When the source cannot answer
+      // (no network, VPN off, source down) but the user downloaded
+      // chapters of this comic, the details page renders from the
+      // download rows instead of an error — downloaded chapters
+      // stay reachable and readable with no connection at all.
+      // fix230: a KNOWN-incomplete local list (fewer chapters
+      // than the card promised) first gives a proven
+      // same-title copy one short-budget try, so one
+      // downloaded chapter no longer hides the full work;
+      // the local page still wins when no copy proves itself.
+      val local = localDetails(comicId)
+      val knownCount = knownSummary(comicId)?.chapterCount
+      if (local != null &&
+        (knownCount == null || local.chapters.size >= knownCount)
+      ) {
+        return NetworkResult.Success(local)
+      }
+      if (local != null) {
+        crossSourceDetails(
+          comicId,
+          kind,
+          totalMs = FALLBACK_SHORT_TIMEOUT_MS,
+        )?.let { return NetworkResult.Success(it) }
+        return NetworkResult.Success(local)
+      }
       // fix228: own source down — a proven same-title
       // copy on another source opens instead.
       crossSourceDetails(comicId, kind)
         ?.let { return NetworkResult.Success(it) }
       return result
     }
-    rememberSummaries(
-      listOf(
-        (result as NetworkResult.Success<ComicDetails>)
-          .data.summary,
-      ),
-    )
+    // fix230: complete only the cover of a healthy payload.
+    var data =
+      enrichDetailsCover(
+        (result as NetworkResult.Success<ComicDetails>).data,
+        comicId,
+        kind,
+      )
+    rememberSummaries(listOf(data.summary))
     // fix220: a downloaded chapter the source no longer lists
     // (removed/renumbered) must not vanish from details while
     // its files are on the phone; append it after the live list.
-    val data = (result as NetworkResult.Success).data
-    val local = localDetails(comicId) ?: return result
+    val local = localDetails(comicId)
+      ?: return NetworkResult.Success(data)
     val liveIds = data.chapters.map { it.id }.toSet()
     val missing = local.chapters.filter { it.id !in liveIds }
-    if (missing.isEmpty()) return result
-    return NetworkResult.Success(
-      data.copy(chapters = data.chapters + missing)
-    )
+    if (missing.isEmpty()) return NetworkResult.Success(data)
+    data = data.copy(chapters = data.chapters + missing)
+    return NetworkResult.Success(data)
   }
 
   /** fix220: details built from this comic's download rows, if any. */
@@ -1141,68 +1626,17 @@ class ComicRepositoryImpl(
         result
       }
     if (result is NetworkResult.Error) {
-      // fix228: cross-source chapter, ONLY for a proven
-      // single-gallery copy (one chapter in its details)
-      // of a title not known to be multi-chapter — chapter
-      // numbering is never mapped across sources.
-      val knownCount =
-        synchronized(knownSummariesLock) {
-          knownSummaries[comicId]?.chapterCount
-        }
-      if (knownCount == null || knownCount == 1) {
-        val substitute =
-          synchronized(knownSummariesLock) {
-            fallbackByOriginalId[comicId]
-          }
-        val details =
-          if (substitute != null) {
-            val subClient =
-              clients.firstOrNull { it.kind == substitute.source }
-            try {
-              subClient?.let {
-                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-                  it.details(substitute.sourceKey)
-                }
-              }
-            } catch (e: CancellationException) {
-              throw e
-            } catch (_: Exception) {
-              null
-            }?.let {
-              (it as? NetworkResult.Success<ComicDetails>)?.data
-            }
-          } else {
-            crossSourceDetails(comicId, kind)
-          }
-        val onlyChapter = details?.chapters?.singleOrNull()
-        if (details != null && onlyChapter != null) {
-          val subClient =
-            clients.firstOrNull {
-              it.kind == details.summary.source
-            }
-          val content =
-            try {
-              subClient?.let {
-                withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-                  it.chapter(
-                    details.summary.sourceKey,
-                    onlyChapter.id,
-                  )
-                }
-              }
-            } catch (e: CancellationException) {
-              throw e
-            } catch (_: Exception) {
-              null
-            }
-          if (content is NetworkResult.Success &&
-            content.data.comicId == details.summary.id &&
-            content.data.pages.isNotEmpty()
-          ) {
-            return content
-          }
-        }
-      }
+      // fix230: proven same-title copy, chapter matched by
+      // id / exact unique number / single gallery (see
+      // crossSourceChapter). Content returns under the
+      // substitute's real id, and the reader binds
+      // progress/downloads to that id.
+      crossSourceChapter(
+        comicId = comicId,
+        ownKind = kind,
+        chapterId = chapterId,
+        chapterNumber = knownChapterNumber(comicId, chapterId),
+      )?.let { return NetworkResult.Success(it) }
     }
     return result
   }
@@ -1229,19 +1663,38 @@ class ComicRepositoryImpl(
     limit: Int,
   ): Flow<List<ComicContinueReading>> =
     continueReadingDao.observeRecent(limit).map { rows ->
-      rows.map { row ->
-        ComicContinueReading(
-          comicId = row.comicId,
-          title = row.title,
-          coverUrl = row.coverUrl,
-          chapterId = row.chapterId,
-          chapterTitle = row.chapterTitle,
-          pageIndex = row.pageIndex,
-          pageCount = row.pageCount,
-          updatedAtEpochMs = row.updatedAtEpochMs,
-        )
-      }
+      rows.map { row -> row.toContinueDomain() }
     }
+
+  /**
+   * fix230: continue row plus its cover chain — stored
+   * cover file first (when downloaded), then the stored
+   * URL, then the next-source covers this process knows.
+   */
+  private fun ComicContinueReadingEntity.toContinueDomain():
+    ComicContinueReading {
+    val known = knownSummary(comicId)
+    val localCover =
+      filesDir?.let { ComicDownloadStore.localCoverUri(it, comicId) }
+    return ComicContinueReading(
+      comicId = comicId,
+      title = title,
+      coverUrl = coverUrl,
+      chapterId = chapterId,
+      chapterTitle = chapterTitle,
+      pageIndex = pageIndex,
+      pageCount = pageCount,
+      updatedAtEpochMs = updatedAtEpochMs,
+      localCoverUrl = localCover,
+      coverFallbackUrls =
+        (
+          known?.coverFallbackUrls.orEmpty() +
+            listOfNotNull(known?.coverUrl)
+          ).distinct()
+          .filter { it != coverUrl && it != localCover }
+          .take(MAX_COVER_FALLBACKS),
+    )
+  }
 
   override fun observeChapterProgress(
     comicId: String,
@@ -1259,18 +1712,7 @@ class ComicRepositoryImpl(
     }
 
   override suspend fun getContinueReading(comicId: String): ComicContinueReading? =
-    continueReadingDao.getForComic(comicId)?.let { row ->
-      ComicContinueReading(
-        comicId = row.comicId,
-        title = row.title,
-        coverUrl = row.coverUrl,
-        chapterId = row.chapterId,
-        chapterTitle = row.chapterTitle,
-        pageIndex = row.pageIndex,
-        pageCount = row.pageCount,
-        updatedAtEpochMs = row.updatedAtEpochMs,
-      )
-    }
+    continueReadingDao.getForComic(comicId)?.toContinueDomain()
 
   override suspend fun saveProgress(
     details: ComicDetails,
@@ -1279,10 +1721,16 @@ class ComicRepositoryImpl(
     pageIndex: Int,
     pageCount: Int,
   ) {
+    // fix230: keep the cover chain known for the Library
+    // row, and store the first real cover even when the
+    // details payload itself was coverless.
+    rememberSummaries(listOf(details.summary))
     saveProgressRows(
       comicId = details.summary.id,
       title = details.summary.title,
-      coverUrl = details.summary.coverUrl,
+      coverUrl =
+        details.summary.coverUrl?.takeIf { it.isNotBlank() }
+          ?: details.summary.coverFallbackUrls.firstOrNull(),
       chapterId = chapterId,
       chapterTitle = chapterTitle,
       pageIndex = pageIndex,
@@ -1392,6 +1840,20 @@ class ComicRepositoryImpl(
     const val MULTI_GENRE_MAX_CHECKS_PER_PAGE = 60
     const val MULTI_GENRE_MAX_ATTEMPTS_PER_TITLE = 2
     const val PROOF_CACHE_MAX_ENTRIES = 500
+    // fix230: sequential cover/detail fallback budget. The
+    // total caps the whole cross-source walk; each candidate
+    // and the candidate search are capped inside it, so the
+    // worst case is the total, never a sum of timeouts. The
+    // healthy path never touches any of these.
+    const val MAX_COVER_FALLBACKS = 8
+    const val FALLBACK_TOTAL_TIMEOUT_MS = 45_000L
+    const val FALLBACK_SHORT_TIMEOUT_MS = 20_000L
+    const val FALLBACK_COVER_FILL_TIMEOUT_MS = 25_000L
+    const val FALLBACK_SEARCH_TIMEOUT_MS = 15_000L
+    const val FALLBACK_CANDIDATE_TIMEOUT_MS = 10_000L
+    const val FALLBACK_POSITIVE_CACHE_MS = 10L * 60L * 1000L
+    const val FALLBACK_NEGATIVE_CACHE_MS = 60_000L
+    const val FALLBACK_CACHE_MAX_ENTRIES = 64
   }
 
   /** Round-robin merge: a1, b1, a2, b2, … (order inside a source kept). */
