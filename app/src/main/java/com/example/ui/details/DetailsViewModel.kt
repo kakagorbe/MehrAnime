@@ -41,9 +41,28 @@ class DetailsViewModel(
   private val animeRepository: AnimeRepository,
   private val libraryRepository: LibraryRepository,
   private val downloadRepository: DownloadRepository? = null,
+  // fix229: the clicked card's known title/poster, shown at
+  // once so a slow/dead source never means a blank title.
+  private val seedTitle: String? = null,
+  private val seedPosterUrl: String? = null,
 ) : ViewModel() {
 
-  private val _uiState = MutableStateFlow<DetailsUiState>(DetailsUiState.Loading)
+  private fun seedState(): DetailsUiState =
+    seedTitle?.takeIf { it.isNotBlank() }?.let { title ->
+      DetailsUiState.Success(
+        anime =
+          Anime(
+            id = initialAnimeId,
+            romajiTitle = title,
+            displayTitle = title,
+            coverImageUrl = seedPosterUrl,
+            bannerImageUrl = seedPosterUrl,
+          ),
+        selectedSeasonAnimeId = initialAnimeId,
+      )
+    } ?: DetailsUiState.Loading
+
+  private val _uiState = MutableStateFlow<DetailsUiState>(seedState())
   val uiState: StateFlow<DetailsUiState> = _uiState.asStateFlow()
 
   private val _streamResolutionState =
@@ -99,7 +118,9 @@ class DetailsViewModel(
     relatedSimilarJob?.cancel()
     detailsJob =
       viewModelScope.launch {
-        _uiState.value = DetailsUiState.Loading
+        if (_uiState.value !is DetailsUiState.Success) {
+          _uiState.value = seedState()
+        }
 
         // 1.0.30: a throw from the details load used to kill this
         // coroutine and crash the app — normal and adult titles alike,
@@ -112,13 +133,24 @@ class DetailsViewModel(
             animeRepository.getAnimeDetails(animeId, forceRefresh = forceRefresh)
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            _uiState.value = DetailsUiState.Error(NetworkFailure.Unknown(t).persianMessage)
+            if (_uiState.value !is DetailsUiState.Success) {
+              _uiState.value =
+                DetailsUiState.Error(
+                  NetworkFailure.Unknown(t).persianMessage
+                )
+            }
             return@launch
           }
 
         when (result) {
           is NetworkResult.Error -> {
-            _uiState.value = DetailsUiState.Error(result.failure.persianMessage)
+            // fix229: with a seed card on screen a source error
+            // keeps the known title/poster instead of a blank
+            // error page.
+            if (_uiState.value !is DetailsUiState.Success) {
+              _uiState.value =
+                DetailsUiState.Error(result.failure.persianMessage)
+            }
           }
           is NetworkResult.Success -> {
             // 1.0.29: unaired ("به‌زودی") episodes STAY in the list —
@@ -1003,12 +1035,20 @@ class DetailsViewModel(
     private val animeRepository: AnimeRepository,
     private val libraryRepository: LibraryRepository,
     private val downloadRepository: DownloadRepository? = null,
+    private val seedTitle: String? = null,
+    private val seedPosterUrl: String? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
       if (modelClass.isAssignableFrom(DetailsViewModel::class.java)) {
-        return DetailsViewModel(animeId, animeRepository, libraryRepository, downloadRepository)
-          as T
+        return DetailsViewModel(
+          animeId,
+          animeRepository,
+          libraryRepository,
+          downloadRepository,
+          seedTitle,
+          seedPosterUrl,
+        ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
