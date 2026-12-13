@@ -478,7 +478,14 @@ internal suspend fun AnimeRepositoryImpl.bolbolDetails(
   return when (val result = client.fetchPostDetails(postId)) {
     is NetworkResult.Success -> {
       val details = result.data
-      val display = details.faTitle.takeIf { it.isNotBlank() } ?: details.title
+      val cleanTitle =
+        details.title.trim()
+          .removePrefix("انیمه ")
+          .removePrefix("انیمیشن ")
+          .trim()
+      val display =
+        details.faTitle.trim().takeIf { it.isNotBlank() }
+          ?: cleanTitle
       val episodes =
         details.episodes
           .distinctBy { it.season to it.number }
@@ -495,8 +502,8 @@ internal suspend fun AnimeRepositoryImpl.bolbolDetails(
       NetworkResult.Success(
         Anime(
           id = domainId,
-          romajiTitle = details.title.takeIf { it.isNotBlank() } ?: display,
-          englishTitle = details.title.takeIf { it.isNotBlank() },
+          romajiTitle = cleanTitle.takeIf { it.isNotBlank() } ?: display,
+          englishTitle = cleanTitle.takeIf { it.isNotBlank() },
           displayTitle = display,
           synonyms =
             listOf(details.faTitle, details.title)
@@ -507,7 +514,8 @@ internal suspend fun AnimeRepositoryImpl.bolbolDetails(
           },
           genres = details.genres,
           coverImageUrl = bolbolPosterUrl(details.thumb),
-          episodesCount = episodes.size.takeIf { it > 0 },
+          episodesCount =
+            episodes.maxOfOrNull { it.episodeNumber },
           episodes = episodes,
         )
       )
