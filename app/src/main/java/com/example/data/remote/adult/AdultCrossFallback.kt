@@ -1,6 +1,8 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.streaming.SourceIds
 import com.example.data.remote.streaming.ResolvedStreamsResult
 import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.streaming.TitleNormalizer
@@ -425,7 +427,10 @@ suspend fun AdultResolver.fetchDetailsWithoutCatalog(
               ),
             ),
         )
-    NetworkResult.Success(card)
+    // fix230: fill whatever the fallback rows could not
+    // (poster/description/genres/episodes) from the next
+    // WordPress source, sequentially, proven title only.
+    NetworkResult.Success(mergeWpIntoHentaiAnime(card))
   } catch (e: CancellationException) {
     throw e
   } catch (_: Exception) {
@@ -433,3 +438,436 @@ suspend fun AdultResolver.fetchDetailsWithoutCatalog(
   }
 }
 
+
+// ------------------------------------------------------------------
+// fix230: sequential poster heal + sequential details merge.
+// One source at a time, in section order, stopping at the
+// first identity-proven same-title candidate that actually
+// fills the missing piece. Only failure/empty branches run
+// this — a complete card makes no extra request. Identity
+// proof is the resolveCrossSource rule (isDuplicate on the
+// episode-stripped title, best score first); candidate
+// title AND tags are blacklist-checked before any use, and
+// merged tags are cleaned + re-checked, so the forbidden
+// filter is never weakened. The original id, title, source
+// and page URL always stay; only empty fields are filled.
+// ------------------------------------------------------------------
+
+private const val HEAL_TOTAL_TIMEOUT_MS = 60_000L
+private const val HEAL_MAX_SOURCES = 17
+
+/** Animation sources in merged-search order (rulevid stays out). */
+private val ANIMATION_HEAL_SOURCES =
+  listOf(
+    StreamingSource.RULE34VIDEO,
+    StreamingSource.PORN3DX,
+    StreamingSource.RULE34TUBE,
+    StreamingSource.XVIDEOS,
+    StreamingSource.XHAMSTER,
+    StreamingSource.EPORNER,
+    StreamingSource.HENTAIGASM,
+    StreamingSource.WATCHHENTAI,
+    StreamingSource.HENTAIMAMA,
+    StreamingSource.PORNHUB,
+    StreamingSource.REDTUBE,
+    StreamingSource.PORNTREX,
+    StreamingSource.XNXX,
+    StreamingSource.YOUJIZZ,
+    StreamingSource.TUBE8,
+    StreamingSource.FREEPORNVIDEOS,
+    StreamingSource.THUMBZILLA,
+  )
+
+/**
+ * Poster URL validation, same rules as
+ * SexVideoApiClient.validThumbUrl (the film path uses that
+ * one directly; hentai/animation have no instance of it):
+ * absolute http(s) only, protocol-relative normalized, no
+ * double slash in the path, no unsigned /plain/ thumb, no
+ * bare video file, no raw THUMBNUM template or
+ * lightbox-blank placeholder.
+ */
+internal fun validAdultPosterUrl(raw: String?): String? {
+  val url = raw?.trim().takeIf { !it.isNullOrBlank() } ?: return null
+  val absolute =
+    when {
+      url.startsWith("https://") || url.startsWith("http://") -> url
+      url.startsWith("//") -> "https:$url"
+      else -> return null
+    }
+  val path = absolute.substringBefore('?').substringBefore('#')
+  if ("//" in path.substringAfter("://")) return null
+  if ("/plain/" in path) {
+    val query = absolute.substringAfter('?', "")
+    if ("hash=" !in query && "hdnea=" !in query) return null
+  }
+  val lower = path.lowercase()
+  if (lower.endsWith(".mov") || lower.endsWith(".mp4")) return null
+  if ("THUMBNUM" in path || "lightbox-blank" in lower) return null
+  return absolute
+}
+
+/** Own source last: the next source is tried first. */
+private fun <T> ownSourceLast(sources: List<T>, own: T?): List<T> =
+  if (own == null || own !in sources) sources
+  else sources.filter { it != own } + own
+
+/**
+ * Identity-proven candidates for [title], best score first:
+ * blacklist-clean title/tags and isDuplicate against the
+ * episode-stripped title — the resolveCrossSource proof.
+ */
+private fun provenCandidates(
+  title: String,
+  candidates: List<AnimationItem>,
+  excludePageUrl: String?,
+): List<AnimationItem> {
+  val searchTitle = TitleNormalizer.stripTrailingNumber(title)
+  if (searchTitle.isBlank()) return emptyList()
+  return candidates
+    .filter { candidate ->
+      candidate.pageUrl.isNotBlank() &&
+        candidate.pageUrl != excludePageUrl &&
+        !AnimationBlacklist.isBlockedText(candidate.title) &&
+        !AnimationBlacklist.isBlockedTags(candidate.tags) &&
+        TitleNormalizer.isDuplicate(searchTitle, candidate.title)
+    }
+    .distinctBy { it.pageUrl }
+    .sortedByDescending { TitleNormalizer.score(searchTitle, it.title) }
+    .take(3)
+}
+
+private fun healDeadlineMs(): Long =
+  System.currentTimeMillis() + HEAL_TOTAL_TIMEOUT_MS
+
+/** Milliseconds left for one source, capped per source. */
+private fun healBudgetMs(deadlineMs: Long): Long =
+  minOf(CROSS_SOURCE_TIMEOUT_MS, deadlineMs - System.currentTimeMillis())
+
+/**
+ * fix230 poster heal behind AdultResolver.healPoster.
+ * Hentai: Hanime catalog first (only for a fallback-row
+ * card — a Hanime card's own poster is the one that just
+ * failed), then the three WordPress sources in order, own
+ * source last. Animation: the animation sources in merged
+ * order, own source last. Film: the sequential borrowPoster
+ * path. First proven valid poster wins and is stored in
+ * the registry under the ORIGINAL domain id.
+ */
+internal suspend fun AdultResolver.healPosterSequential(
+  domainId: Int,
+  title: String,
+): String? {
+  val cleanTitle = title.trim()
+  if (cleanTitle.isBlank() ||
+    AnimationBlacklist.isBlockedText(cleanTitle)
+  ) {
+    return null
+  }
+  return try {
+    if (SourceIds.isSexVideoId(domainId)) {
+      return sexVideoResolver?.borrowPoster(domainId, force = true)
+    }
+    val entry = fallbackEntryFor(domainId)
+    if (entry != null &&
+      (AnimationBlacklist.isBlockedText(entry.displayTitle) ||
+        AnimationBlacklist.isBlockedTags(entry.tags))
+    ) {
+      return null
+    }
+    val client = animationClient ?: return null
+    val deadlineMs = healDeadlineMs()
+    if (SourceIds.isAnimationId(domainId)) {
+      val sources =
+        ownSourceLast(ANIMATION_HEAL_SOURCES, entry?.source)
+          .take(HEAL_MAX_SOURCES)
+      for (source in sources) {
+        val budget = healBudgetMs(deadlineMs)
+        if (budget <= 0L) break
+        val candidates =
+          withTimeoutOrNull(budget) {
+            client.searchOneAnimationSource(source, cleanTitle)
+          } ?: continue
+        for (candidate in provenCandidates(
+          cleanTitle, candidates, entry?.pageUrl,
+        )) {
+          val poster = validAdultPosterUrl(candidate.posterUrl)
+            ?: continue
+          return storeHealedPoster(domainId, cleanTitle, poster)
+        }
+      }
+      return null
+    }
+    // Hentai (Hanime catalog card or fallback row).
+    if (SourceIds.isHentaiFallbackId(domainId)) {
+      val budget = healBudgetMs(deadlineMs)
+      if (budget > 0L) {
+        val poster =
+          withTimeoutOrNull(budget) {
+            hanimeCatalogPoster(cleanTitle)
+          }?.let { validAdultPosterUrl(it) }
+        if (poster != null) {
+          return storeHealedPoster(domainId, cleanTitle, poster)
+        }
+      }
+    }
+    for (source in ownSourceLast(WP_HENTAI_SOURCES, entry?.source)) {
+      val budget = healBudgetMs(deadlineMs)
+      if (budget <= 0L) break
+      val candidates =
+        withTimeoutOrNull(budget) {
+          client.searchOneHentaiWpSource(source, cleanTitle)
+        } ?: continue
+      for (candidate in provenCandidates(
+        cleanTitle, candidates, entry?.pageUrl,
+      )) {
+        val poster = validAdultPosterUrl(candidate.posterUrl)
+          ?: continue
+        return storeHealedPoster(domainId, cleanTitle, poster)
+      }
+    }
+    null
+  } catch (e: CancellationException) {
+    throw e
+  } catch (_: Exception) {
+    null
+  }
+}
+
+// Episode urls merge opportunistically during a merge
+// triggered by a missing poster/description/tags; a
+// single-episode entry alone never triggers a search, so
+// the healthy details path stays as fast as before.
+private fun HentaiFallbackEntry.detailsIncomplete(): Boolean =
+  posterUrl.isNullOrBlank() ||
+    description.isNullOrBlank() ||
+    tags.isEmpty()
+
+/**
+ * Fill ONLY the empty fields of [entry] from a proven
+ * candidate's details. Id/title/source/pageUrl never move;
+ * merged tags are blacklist-cleaned, and a candidate whose
+ * detail title/tags are blocked contributes nothing.
+ */
+private fun mergeEntryFields(
+  entry: HentaiFallbackEntry,
+  details: AnimationDetails,
+): HentaiFallbackEntry {
+  val item = details.item
+  if (AnimationBlacklist.isBlockedText(item.title) ||
+    AnimationBlacklist.isBlockedTags(item.tags)
+  ) {
+    return entry
+  }
+  val mergedTags =
+    if (entry.tags.isEmpty()) {
+      AnimationBlacklist.cleanTags(item.tags)
+    } else {
+      entry.tags
+    }
+  if (AnimationBlacklist.isBlockedTags(mergedTags)) return entry
+  return entry.copy(
+    posterUrl =
+      entry.posterUrl?.takeIf { it.isNotBlank() }
+        ?: validAdultPosterUrl(item.posterUrl),
+    description =
+      entry.description?.takeIf { it.isNotBlank() }
+        ?: item.description?.takeIf { it.isNotBlank() },
+    tags = mergedTags,
+    durationSeconds = entry.durationSeconds ?: item.durationSeconds,
+    views = maxOf(entry.views, item.views),
+    publishedAtUnix = entry.publishedAtUnix ?: item.publishedAtUnix,
+    episodePageUrls =
+      entry.episodePageUrls.ifEmpty { details.episodePageUrls },
+    episodeTitles =
+      entry.episodeTitles.ifEmpty { details.episodeTitles },
+    detailsEnriched = true,
+  )
+}
+
+/**
+ * Sequential cross-source details merge for a registry
+ * entry (hentai WP sources or animation sources, own
+ * source last). Stops as soon as the entry is complete or
+ * the time budget ends; returns the registered merged
+ * entry, or null when no source filled anything.
+ */
+internal suspend fun AdultResolver.crossMergeEntryDetails(
+  entry: HentaiFallbackEntry,
+): HentaiFallbackEntry? {
+  if (!entry.detailsIncomplete()) return null
+  // One cross-merge attempt per title per session: a title
+  // no source could fill must not re-search every source
+  // on every details open.
+  if (!markCrossDetailsAttempted(entry.domainId)) return null
+  if (AnimationBlacklist.isBlockedText(entry.displayTitle) ||
+    AnimationBlacklist.isBlockedTags(entry.tags)
+  ) {
+    return null
+  }
+  val client = animationClient ?: return null
+  val deadlineMs = healDeadlineMs()
+  var current = entry
+  val sources =
+    if (entry.isAnimation) {
+      ownSourceLast(ANIMATION_HEAL_SOURCES, entry.source)
+        .take(HEAL_MAX_SOURCES)
+    } else {
+      ownSourceLast(WP_HENTAI_SOURCES, entry.source)
+    }
+  for (source in sources) {
+    if (!current.detailsIncomplete()) break
+    val budget = healBudgetMs(deadlineMs)
+    if (budget <= 0L) break
+    val candidates =
+      withTimeoutOrNull(budget) {
+        if (entry.isAnimation) {
+          client.searchOneAnimationSource(source, entry.displayTitle)
+        } else {
+          client.searchOneHentaiWpSource(source, entry.displayTitle)
+        }
+      } ?: continue
+    for (candidate in provenCandidates(
+      entry.displayTitle, candidates, entry.pageUrl,
+    )) {
+      if (!current.detailsIncomplete()) break
+      val detailBudget = healBudgetMs(deadlineMs)
+      if (detailBudget <= 0L) break
+      val details =
+        withTimeoutOrNull(detailBudget) {
+          client.fetchDetails(candidate)
+        }
+      val data =
+        (details as? NetworkResult.Success)?.data ?: continue
+      current = mergeEntryFields(current, data)
+    }
+  }
+  if (current == entry) return null
+  val effective = registerFallbackEntry(current)
+  saveFallbackRegistry()
+  return effective
+}
+
+/**
+ * fix230 hentai-fallback details: own-source series
+ * episodes first (existing), then the sequential WP merge
+ * for whatever is still empty. A blocked entry stays an
+ * error, never a card.
+ */
+internal suspend fun AdultResolver.hentaiEntryDetails(
+  entry: HentaiFallbackEntry,
+): NetworkResult<Anime> {
+  if (AnimationBlacklist.isBlockedText(entry.displayTitle) ||
+    AnimationBlacklist.isBlockedTags(entry.tags)
+  ) {
+    return NetworkResult.Error(NetworkFailure.NotFound())
+  }
+  var current = enrichSeriesEpisodes(entry)
+  if (current.detailsIncomplete()) {
+    crossMergeEntryDetails(current)?.let { current = it }
+  }
+  return NetworkResult.Success(fallbackEntryToAnime(current))
+}
+
+/**
+ * fix230 Hanime-card details merge: a known Hanime title
+ * whose card is missing poster/description/genres (episode list expands only
+ * opportunistically during such a merge; or a
+ * known-card rebuild when the catalog is down) fills ONLY
+ * the empty fields from the next WordPress source with a
+ * proven same-title candidate, sequentially. Complete
+ * cards and blocked titles return untouched, no request.
+ */
+internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
+  anime: Anime,
+): Anime {
+  val complete =
+    !anime.coverImageUrl.isNullOrBlank() &&
+      !anime.description.isNullOrBlank() &&
+      anime.genres.isNotEmpty()
+  if (complete) return anime
+  if (AnimationBlacklist.isBlockedText(anime.displayTitle) ||
+    AnimationBlacklist.isBlockedTags(anime.genres)
+  ) {
+    return anime
+  }
+  if (!markCrossDetailsAttempted(anime.id)) return anime
+  val client = animationClient ?: return anime
+  val deadlineMs = healDeadlineMs()
+  var current = anime
+  for (source in WP_HENTAI_SOURCES) {
+    val stillIncomplete =
+      current.coverImageUrl.isNullOrBlank() ||
+        current.description.isNullOrBlank() ||
+        current.genres.isEmpty()
+    if (!stillIncomplete) break
+    val budget = healBudgetMs(deadlineMs)
+    if (budget <= 0L) break
+    val candidates =
+      withTimeoutOrNull(budget) {
+        client.searchOneHentaiWpSource(source, anime.displayTitle)
+      } ?: continue
+    for (candidate in provenCandidates(
+      anime.displayTitle, candidates, null,
+    )) {
+      val detailBudget = healBudgetMs(deadlineMs)
+      if (detailBudget <= 0L) break
+      val details =
+        withTimeoutOrNull(detailBudget) {
+          client.fetchDetails(candidate)
+        }
+      val data =
+        (details as? NetworkResult.Success)?.data ?: continue
+      val item = data.item
+      if (AnimationBlacklist.isBlockedText(item.title) ||
+        AnimationBlacklist.isBlockedTags(item.tags)
+      ) {
+        continue
+      }
+      val mergedGenres =
+        if (current.genres.isEmpty()) {
+          AnimationBlacklist.cleanTags(item.tags)
+        } else {
+          current.genres
+        }
+      if (AnimationBlacklist.isBlockedTags(mergedGenres)) continue
+      val cover =
+        current.coverImageUrl?.takeIf { it.isNotBlank() }
+          ?: validAdultPosterUrl(item.posterUrl)
+      val episodes =
+        if (current.episodes.size <= 1 &&
+          data.episodePageUrls.size > 1
+        ) {
+          data.episodePageUrls.mapIndexed { index, _ ->
+            Episode(
+              animeId = current.id,
+              episodeNumber = index + 1,
+              title = data.episodeTitles.getOrNull(index).orEmpty(),
+              thumbnailUrl = cover,
+            )
+          }
+        } else {
+          current.episodes
+        }
+      current =
+        current.copy(
+          coverImageUrl = cover,
+          description =
+            current.description?.takeIf { it.isNotBlank() }
+              ?: item.description?.takeIf { it.isNotBlank() },
+          genres = mergedGenres,
+          episodes = episodes,
+          episodesCount = episodes.size,
+        )
+      // A filled poster is stored under the original id so
+      // home/search registry patching shows it on return.
+      if (!cover.isNullOrBlank() &&
+        anime.coverImageUrl.isNullOrBlank()
+      ) {
+        storeHealedPoster(current.id, current.displayTitle, cover)
+      }
+      break
+    }
+  }
+  return current
+}
