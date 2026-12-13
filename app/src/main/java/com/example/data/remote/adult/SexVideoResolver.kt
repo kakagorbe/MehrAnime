@@ -1040,29 +1040,53 @@ class SexVideoResolver(
    * except for coroutine cancellation. The details screen never
    * waits on this — the ViewModel calls it after emitting details.
    */
-  suspend fun borrowPoster(domainId: Int): String? {
+  suspend fun borrowPoster(
+    domainId: Int,
+    // fix230: the poster-heal path forces a borrow even
+    // when a thumb URL exists — it is the one that just
+    // failed to load. The details-page borrow keeps the
+    // old null-only behaviour.
+    force: Boolean = false,
+  ): String? {
     return try {
       val item = lookup(domainId) ?: return null
-      if (!item.thumbUrl.isNullOrBlank()) return null
+      if (!force && !item.thumbUrl.isNullOrBlank()) return null
       val title = item.title.trim()
       if (title.isBlank()) return null
+      if (AnimationBlacklist.isBlockedText(title) ||
+        AnimationBlacklist.isBlockedTags(item.tags)
+      ) {
+        return null
+      }
       // 1.0.49 (Fix 0): the borrow logged nothing, so the next phone
       // test was blind about whether it ran. Log start / ok / miss /
       // fail — domain ids and sources only, never titles or URLs.
       val startMs = System.currentTimeMillis()
       DiagLogger.log("BORROW", "start domainId=$domainId source=${item.source}")
-      val found =
-        coroutineScope {
-          SexVideoSource.entries
-            .filter { it != item.source }
-            .map { source -> async { source to apiClient.searchSource(source, title) } }
-            .awaitAll()
-        }
-      for ((source, candidates) in found) {
+      // fix230: sequential, source order, first proven
+      // valid thumb stops the walk — no parallel fan-out.
+      // Per-source 20 s cap inside a 60 s total budget.
+      val deadlineMs = startMs + 60_000L
+      for (source in SexVideoSource.entries) {
+        if (source == item.source) continue
+        val budget =
+          minOf(20_000L, deadlineMs - System.currentTimeMillis())
+        if (budget <= 0L) break
+        val candidates =
+          withTimeoutOrNull(budget) {
+            apiClient.searchSource(source, title)
+          } ?: continue
         val best =
-          candidates.maxByOrNull { TitleNormalizer.score(title, it.title) } ?: continue
-        if (!TitleNormalizer.isDuplicate(title, best.title)) continue
+          candidates
+            .filter { candidate ->
+              !AnimationBlacklist.isBlockedText(candidate.title) &&
+                !AnimationBlacklist.isBlockedTags(candidate.tags) &&
+                TitleNormalizer.isDuplicate(title, candidate.title)
+            }
+            .maxByOrNull { TitleNormalizer.score(title, it.title) }
+            ?: continue
         val thumb = apiClient.validThumbUrl(best.thumbUrl) ?: continue
+        if (thumb == item.thumbUrl) continue
         register(item.copy(thumbUrl = thumb))
         saveRegistryToDisk()
         val ms = System.currentTimeMillis() - startMs
@@ -1094,7 +1118,18 @@ class SexVideoResolver(
         val seen = synchronized(lastSeenLock) { lastSeenAnime[domainId] }
         seen?.let { rebuildFromAnime(it) }
       } ?: return null
-      val enriched = apiClient.fetchVideoDetails(item) ?: return null
+      // fix230: own page first; when it answers nothing or
+      // leaves fields empty, the same video on the NEXT
+      // source (sequential, identity-proven, blacklist-
+      // checked) fills only the empty fields. Original id,
+      // title, source and page URL never move.
+      var enriched = apiClient.fetchVideoDetails(item) ?: item
+      if (enriched.description.isNullOrBlank() ||
+        enriched.tags.isEmpty() ||
+        enriched.thumbUrl.isNullOrBlank()
+      ) {
+        enriched = enrichFromDuplicate(enriched) ?: enriched
+      }
       if (enriched == item) return null
       register(enriched)
       saveRegistryToDisk()
@@ -1118,6 +1153,89 @@ class SexVideoResolver(
       )
       null
     }
+  }
+
+  /**
+   * fix230: sequential duplicate enrich — other sources in
+   * order, first identity-proven duplicate whose own page
+   * fills an empty field wins; merged tags are blacklist-
+   * cleaned and re-checked. 20 s per source, 60 s total.
+   * Null when no source filled anything.
+   */
+  private suspend fun enrichFromDuplicate(
+    item: SexVideoItem,
+  ): SexVideoItem? {
+    val title = item.title.trim()
+    if (title.isBlank() ||
+      AnimationBlacklist.isBlockedText(title) ||
+      AnimationBlacklist.isBlockedTags(item.tags)
+    ) {
+      return null
+    }
+    val deadlineMs = System.currentTimeMillis() + 60_000L
+    var current = item
+    for (source in SexVideoSource.entries) {
+      if (source == item.source) continue
+      if (!current.description.isNullOrBlank() &&
+        current.tags.isNotEmpty() &&
+        !current.thumbUrl.isNullOrBlank()
+      ) {
+        break
+      }
+      val budget =
+        minOf(20_000L, deadlineMs - System.currentTimeMillis())
+      if (budget <= 0L) break
+      val candidates =
+        withTimeoutOrNull(budget) {
+          apiClient.searchSource(source, title)
+        } ?: continue
+      val best =
+        candidates
+          .filter { candidate ->
+            candidate.pageUrl != item.pageUrl &&
+              !AnimationBlacklist.isBlockedText(candidate.title) &&
+              !AnimationBlacklist.isBlockedTags(candidate.tags) &&
+              TitleNormalizer.isDuplicate(title, candidate.title)
+          }
+          .maxByOrNull { TitleNormalizer.score(title, it.title) }
+          ?: continue
+      val detailBudget =
+        minOf(20_000L, deadlineMs - System.currentTimeMillis())
+      if (detailBudget <= 0L) break
+      val duplicate =
+        withTimeoutOrNull(detailBudget) {
+          apiClient.fetchVideoDetails(best)
+        } ?: best
+      if (AnimationBlacklist.isBlockedText(duplicate.title) ||
+        AnimationBlacklist.isBlockedTags(duplicate.tags)
+      ) {
+        continue
+      }
+      val mergedTags =
+        if (current.tags.isEmpty()) {
+          AnimationBlacklist.cleanTags(duplicate.tags)
+        } else {
+          current.tags
+        }
+      if (AnimationBlacklist.isBlockedTags(mergedTags)) continue
+      current =
+        current.copy(
+          thumbUrl =
+            current.thumbUrl?.takeIf { it.isNotBlank() }
+              ?: apiClient.validThumbUrl(duplicate.thumbUrl),
+          description =
+            current.description?.takeIf { it.isNotBlank() }
+              ?: duplicate.description?.takeIf { it.isNotBlank() },
+          tags = mergedTags,
+          uploader = current.uploader ?: duplicate.uploader,
+          publishedAtUnix =
+            current.publishedAtUnix ?: duplicate.publishedAtUnix,
+          durationSeconds =
+            current.durationSeconds ?: duplicate.durationSeconds,
+          views = maxOf(current.views, duplicate.views),
+        )
+    }
+    return current.takeIf { it != item }
   }
 
   /**
