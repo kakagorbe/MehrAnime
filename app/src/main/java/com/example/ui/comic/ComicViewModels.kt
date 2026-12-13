@@ -18,7 +18,10 @@ import com.example.domain.model.ComicSummary
 import com.example.domain.model.ComicTagGroup
 import com.example.domain.repository.ComicDownloadRepository
 import com.example.domain.repository.ComicRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -537,6 +540,10 @@ class ComicReaderViewModel(
 
   private var saveJob: Job? = null
   private var loadJob: Job? = null
+  // fix228: last resting page, flushed on exit (the 400 ms
+  // debounce used to lose it on a fast close) and used when
+  // details arrive after the user already scrolled.
+  private var lastPageIndex: Int = initialPage
 
   init {
     loadDetails()
@@ -585,6 +592,7 @@ class ComicReaderViewModel(
   }
 
   fun openChapter(chapterId: String, page: Int = 0) {
+    lastPageIndex = page
     loadJob?.cancel()
     _uiState.update {
       it.copy(
@@ -624,6 +632,7 @@ class ComicReaderViewModel(
 
   /** Debounced position save (chapter tick + Library history row). */
   fun onPageChanged(pageIndex: Int) {
+    lastPageIndex = pageIndex
     saveJob?.cancel()
     saveJob =
       viewModelScope.launch {
@@ -633,16 +642,45 @@ class ComicReaderViewModel(
   }
 
   private suspend fun saveProgressNow(pageIndex: Int) {
-    val details = _uiState.value.details ?: return
     val content = _uiState.value.content ?: return
     if (content.pages.isEmpty()) return
-    comicRepository.saveProgress(
-      details = details,
+    val page = pageIndex.coerceIn(0, content.pages.size - 1)
+    val details = _uiState.value.details
+    if (details != null) {
+      comicRepository.saveProgress(
+        details = details,
+        chapterId = content.chapter.id,
+        chapterTitle = content.chapter.title,
+        pageIndex = page,
+        pageCount = content.pages.size,
+      )
+      return
+    }
+    // fix228: details never loaded (source down) but the
+    // chapter is downloaded — save from the download row's
+    // title/cover instead of dropping the progress.
+    val download =
+      _uiState.value.downloadsByChapter[content.chapter.id] ?: return
+    comicRepository.saveProgressOffline(
+      comicId = comicId,
+      title = download.comicTitle,
+      coverUrl = download.coverUrl,
       chapterId = content.chapter.id,
       chapterTitle = content.chapter.title,
-      pageIndex = pageIndex.coerceIn(0, content.pages.size - 1),
+      pageIndex = page,
       pageCount = content.pages.size,
     )
+  }
+
+  override fun onCleared() {
+    // fix228: flush the resting page on a fast exit; the
+    // viewModelScope is already cancelled here, so the final
+    // Room write runs on its own IO scope.
+    val page = lastPageIndex
+    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+      runCatching { saveProgressNow(page) }
+    }
+    super.onCleared()
   }
 
   private fun loadDetails() {
@@ -653,7 +691,7 @@ class ComicReaderViewModel(
           // The chapter may have loaded first; record the resting
           // position now that the details (title/cover) exist.
           if (_uiState.value.content != null) {
-            saveProgressNow(_uiState.value.initialPage)
+            saveProgressNow(lastPageIndex)
           }
         }
         is NetworkResult.Error -> Unit
