@@ -200,6 +200,14 @@ data class ComicSummary(
    * unknown and the details page decides.
    */
   val tagRefsComplete: Boolean = false,
+  /**
+   * fix230: covers of the same item on the NEXT sources, in
+   * client-priority order, harvested from the verified dedupe
+   * copies the merge used to throw away. The UI tries
+   * [coverUrl] first and these only on error, sequentially —
+   * a healthy cover never pays for the fallback.
+   */
+  val coverFallbackUrls: List<String> = emptyList(),
 )
 
 data class ComicChapter(
@@ -268,6 +276,13 @@ data class ComicContinueReading(
   val pageIndex: Int,
   val pageCount: Int,
   val updatedAtEpochMs: Long,
+  /**
+   * fix230: stored cover file (file URI) when this comic was
+   * downloaded — the Library card tries it before [coverUrl].
+   */
+  val localCoverUrl: String? = null,
+  /** fix230: next-source covers, tried after [coverUrl]. */
+  val coverFallbackUrls: List<String> = emptyList(),
 ) {
   val progressFraction: Float
     get() =
