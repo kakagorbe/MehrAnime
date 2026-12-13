@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.adult.AdultPasswordStore
 import com.example.data.remote.adult.PasswordCheckOutcome
+import com.example.data.remote.adult.SexVideoFeedKind
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.map
 import com.example.domain.model.Anime
@@ -41,9 +42,11 @@ import kotlinx.coroutines.launch
  * - SEXVIDEO_TRENDING / SEXVIDEO_NEWEST (1.0.35): same call, the
  *   sex-video trending / newest lists instead. 1.0.36: server pages
  *   now — [AnimeRepository.getSexVideoFeedPage] fetches the next
- *   feed page per kind (trending = most-viewed, newest =
+ *   feed page per kind (TRENDING = most-viewed, NEWEST =
  *   newest-first) as the user scrolls, exactly like the anime
  *   server-paged kinds; no more slicing one fetched list.
+ * - SEXVIDEO_TOP_RATED (fix235): same server paging, the
+ *   top-rated feed page (kind = TOP_RATED).
  * - SEXVIDEO_FULL_VIDEO (1.0.40): same server paging, the
  *   FreePornVideos-only "full video 18+" feed
  *   ([AnimeRepository.getSexVideoFullVideoFeedPage]).
@@ -75,6 +78,7 @@ class SectionViewModel(
   private val isAdultsKind =
     kind == SectionKind.ADULTS_TRENDING || kind == SectionKind.ADULTS_NEWEST ||
       kind == SectionKind.SEXVIDEO_TRENDING || kind == SectionKind.SEXVIDEO_NEWEST ||
+      kind == SectionKind.SEXVIDEO_TOP_RATED ||
       kind == SectionKind.SEXVIDEO_FULL_VIDEO || kind == SectionKind.SEXVIDEO_BRAZZERS ||
       kind == SectionKind.ANIMATION
 
@@ -468,7 +472,7 @@ class SectionViewModel(
         // 1.0.36: server pages — the next most-viewed feed page is
         // fetched as the user scrolls (no more slicing one list).
         animeRepository.getSexVideoFeedPage(
-          trending = true,
+          kind = SexVideoFeedKind.TRENDING,
           page = page,
           onPartial = onPartial,
           onTitlesUpdated = onTitlesUpdated,
@@ -486,7 +490,25 @@ class SectionViewModel(
         // 1.0.36: server pages — the next newest-first feed page is
         // fetched as the user scrolls (no more slicing one list).
         animeRepository.getSexVideoFeedPage(
-          trending = false,
+          kind = SexVideoFeedKind.NEWEST,
+          page = page,
+          onPartial = onPartial,
+          onTitlesUpdated = onTitlesUpdated,
+          forceRefresh = forceRefresh,
+        ).map { feedPage ->
+          PagedAnimeResult(
+            items = feedPage.items,
+            currentPage = page,
+            lastPage = if (feedPage.hasMore) page + 1 else page,
+            hasNextPage = feedPage.hasMore,
+          )
+        }
+      }
+      SectionKind.SEXVIDEO_TOP_RATED -> {
+        // fix235: server pages — the next top-rated feed page is
+        // fetched as the user scrolls (no more slicing one list).
+        animeRepository.getSexVideoFeedPage(
+          kind = SexVideoFeedKind.TOP_RATED,
           page = page,
           onPartial = onPartial,
           onTitlesUpdated = onTitlesUpdated,
