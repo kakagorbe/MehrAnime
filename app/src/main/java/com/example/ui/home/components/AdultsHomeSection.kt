@@ -82,6 +82,8 @@ fun LazyListScope.AdultsHomeSection(
   animationTitle: String = "",
   // fix234: separate newest-animation row title.
   animationNewestTitle: String = "",
+  // fix235: top-rated sex-video row title.
+  sexVideoTopRatedTitle: String = "",
   onOpenComicsSection: (() -> Unit)? = null,
   onOpenComicDetails: (ComicSummary) -> Unit = {},
 ) {
@@ -264,6 +266,23 @@ fun LazyListScope.AdultsHomeSection(
           onSeeAllClick =
             onOpenAdultsSection?.let { openSection ->
               { openSection(SectionKind.SEXVIDEO_NEWEST) }
+            },
+          onAnimeClick = onOpenAnimeDetails,
+        )
+      }
+      // fix235: top-rated sex-video row — same wide card, same
+      // gate; rendered only when the feed returned videos.
+      if (state.sexVideoTopRated.isNotEmpty()) {
+        animationCarouselSection(
+          sectionKey = "sexvideo_top_rated",
+          title = sexVideoTopRatedTitle,
+          items = state.sexVideoTopRated,
+          maxItems = 30,
+          sharedTransitionScope = sharedTransitionScope,
+          animatedVisibilityScope = animatedVisibilityScope,
+          onSeeAllClick =
+            onOpenAdultsSection?.let { openSection ->
+              { openSection(SectionKind.SEXVIDEO_TOP_RATED) }
             },
           onAnimeClick = onOpenAnimeDetails,
         )
