@@ -28,8 +28,9 @@ import com.example.R
  * fix232: the small «🔄 آپدیت» capsule beside the episode /
  * chapter list header on every details page (anime,
  * hentai, 18+ video, animation, comic). While a refresh
- * runs it shows a spinner plus the source being checked
- * ([progressText]) and ignores taps; the list below stays
+ * runs it shows a spinner plus a generic checking label
+ * ([progressText] — never a source name, fix233) and
+ * ignores taps; the list below stays
  * exactly as it was until fresh rows land.
  */
 @Composable
