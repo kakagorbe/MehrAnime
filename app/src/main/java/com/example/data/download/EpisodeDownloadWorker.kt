@@ -38,7 +38,10 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -96,6 +99,22 @@ class EpisodeDownloadWorker(
       // the title kind (Hanime / sex-video): normal downloads never
       // land here.
       val downloadKind = SourceIds.kindOf(entity.animeId)
+      val isAdultDownload =
+        downloadKind == SourceIds.SourceKind.HANIME ||
+          downloadKind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+          downloadKind == SourceIds.SourceKind.ANIMATION ||
+          downloadKind == SourceIds.SourceKind.SEXVIDEO
+      // fix228: adult downloads never carry their title into a
+      // notification (lock screen included) — same rule as the
+      // comic worker (fix227). Only a generic title + percent.
+      val notifAnimeTitle =
+        if (isAdultDownload) {
+          applicationContext.getString(R.string.downloads_title)
+        } else {
+          entity.animeTitle
+        }
+      val notifEpisodeTitle =
+        if (isAdultDownload) "" else entity.episodeTitle
       if (downloadKind == SourceIds.SourceKind.HANIME ||
           downloadKind == SourceIds.SourceKind.HENTAI_FALLBACK ||
           downloadKind == SourceIds.SourceKind.ANIMATION ||
@@ -119,6 +138,15 @@ class EpisodeDownloadWorker(
         entity.userAgent.ifBlank { JsoupStreamingScraper.DEFAULT_BROWSER_USER_AGENT }
       var targetFile: File? = null
 
+      // fix228 (mirror of comic fix225): heartbeat so a slow
+      // resolve or segment fetch is never mistaken for a dead
+      // worker by the stale-row checks.
+      val heartbeat = launch {
+        while (isActive) {
+          delay(20_000L)
+          runCatching { downloadDao.touchIfDownloading(downloadId) }
+        }
+      }
       try {
         // 1.0.25: fail fast on DASH manifests. The worker downloads
         // direct files and HLS only — a `.mpd` URL used to fall through
@@ -166,7 +194,7 @@ class EpisodeDownloadWorker(
             ?: File(downloadsDir, "${downloadId.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.$extension")
         targetFile = target
 
-        trySetForeground(downloadId, entity.animeTitle, entity.episodeTitle)
+        trySetForeground(downloadId, notifAnimeTitle, notifEpisodeTitle)
 
         downloadDao.updateProgressIfDownloading(
           id = downloadId,
@@ -194,8 +222,8 @@ class EpisodeDownloadWorker(
             userAgent = userAgent,
             outputFile = target,
             metaFile = File(downloadsDir, "${target.name}.seg"),
-            animeTitle = entity.animeTitle,
-            episodeTitle = entity.episodeTitle,
+            animeTitle = notifAnimeTitle,
+            episodeTitle = notifEpisodeTitle,
           )
         } else {
           downloadDirectVideo(
@@ -204,8 +232,8 @@ class EpisodeDownloadWorker(
             referer = entity.referer,
             userAgent = userAgent,
             outputFile = target,
-            animeTitle = entity.animeTitle,
-            episodeTitle = entity.episodeTitle,
+            animeTitle = notifAnimeTitle,
+            episodeTitle = notifEpisodeTitle,
           )
         }
 
@@ -301,7 +329,7 @@ class EpisodeDownloadWorker(
             extension = finalFile.extension,
           ),
         )
-        showCompletedNotification(entity.animeTitle, entity.episodeTitle, downloadId.hashCode())
+        showCompletedNotification(notifAnimeTitle, notifEpisodeTitle, downloadId.hashCode())
         // 1.0.68: the queue moves on — the next waiting download starts.
         runCatching {
           DownloadQueuePump.pump(downloadDao, WorkManager.getInstance(applicationContext))
@@ -309,23 +337,31 @@ class EpisodeDownloadWorker(
         Result.success()
       } catch (cancelled: CancellationException) {
         cancelProgressNotification(downloadId)
-        // Worker cancelled due to Pause or Delete; leave existing status intact unless still DOWNLOADING
-        val latest = downloadDao.getById(downloadId)
-        if (latest != null && latest.status == DownloadStatus.DOWNLOADING.raw) {
-          downloadDao.updateStatus(
-            id = downloadId,
-            status = DownloadStatus.PAUSED.raw,
-            localFilePath = targetFile?.absolutePath,
-            errorMessage = null,
-          )
-          // 1.0.68: the worker itself paused the head (e.g. the system
-          // stopped it) — the next queued download gets its turn. A user
-          // pause is pumped by the repository instead: there the row is
-          // already PAUSED, so this branch does not run. NonCancellable:
-          // this catch runs in a cancelled coroutine.
-          runCatching {
-            withContext(NonCancellable) {
-              DownloadQueuePump.pump(downloadDao, WorkManager.getInstance(applicationContext))
+        // Worker cancelled due to Pause or Delete; leave existing
+        // status intact unless still DOWNLOADING.
+        // fix228 (mirror of comic fix225): the whole handler runs
+        // NonCancellable — Room suspend calls in a cancelled
+        // scope throw immediately, which used to leave the row
+        // DOWNLOADING with no worker.
+        withContext(NonCancellable) {
+          val latest = downloadDao.getById(downloadId)
+          if (latest != null && latest.status == DownloadStatus.DOWNLOADING.raw) {
+            downloadDao.updateStatus(
+              id = downloadId,
+              status = DownloadStatus.PAUSED.raw,
+              localFilePath = targetFile?.absolutePath,
+              errorMessage = null,
+            )
+            // 1.0.68: the worker itself paused the head (e.g. the
+            // system stopped it) — the next queued download gets
+            // its turn. A user pause is pumped by the repository
+            // instead: there the row is already PAUSED, so this
+            // branch does not run.
+            runCatching {
+              DownloadQueuePump.pump(
+                downloadDao,
+                WorkManager.getInstance(applicationContext),
+              )
             }
           }
         }
@@ -365,6 +401,8 @@ class EpisodeDownloadWorker(
           DownloadQueuePump.pump(downloadDao, WorkManager.getInstance(applicationContext))
         }
         Result.failure()
+      } finally {
+        heartbeat.cancel()
       }
     }
 
@@ -916,11 +954,19 @@ class EpisodeDownloadWorker(
         )
       manager.createNotificationChannel(channel)
     }
+    // fix228: blank episode title = adult generic notification;
+    // show only the percent, never the real title.
     val text =
-      if (percent != null) {
-        "$episodeTitle • ${applicationContext.getString(R.string.percent_format, percent.toString())}"
-      } else {
-        episodeTitle
+      when {
+        episodeTitle.isBlank() && percent != null ->
+          applicationContext.getString(
+            R.string.percent_format,
+            percent.toString(),
+          )
+        episodeTitle.isBlank() -> animeTitle
+        percent != null ->
+          "$episodeTitle • ${applicationContext.getString(R.string.percent_format, percent.toString())}"
+        else -> episodeTitle
       }
     return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
@@ -1046,7 +1092,13 @@ class EpisodeDownloadWorker(
       NotificationCompat.Builder(applicationContext, CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle(animeTitle)
-        .setContentText("$episodeTitle • ${applicationContext.getString(R.string.downloads_section_completed)}")
+        .setContentText(
+          if (episodeTitle.isBlank()) {
+            applicationContext.getString(R.string.downloads_section_completed)
+          } else {
+            "$episodeTitle • ${applicationContext.getString(R.string.downloads_section_completed)}"
+          }
+        )
         .setAutoCancel(true)
         .build()
 
