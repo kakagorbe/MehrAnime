@@ -29,9 +29,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.Anime
+import com.example.ui.components.PosterImage
 import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.LocalMehrColors
 
@@ -147,17 +147,15 @@ private fun AnimationThumbnail(
     border = BorderStroke(1.dp, mehrColors.glassBorder.copy(alpha = 0.36f)),
   ) {
     Box(modifier = Modifier.fillMaxSize()) {
-      val placeholder = rememberPosterPlaceholderPainter()
-      AsyncImage(
-        model = anime.coverImageUrl,
+      // fix230: shared PosterImage — cover first, banner as
+      // the next candidate when the cover fails to load.
+      PosterImage(
+        candidates = listOf(anime.coverImageUrl, anime.bannerImageUrl),
         contentDescription =
           anime.displayTitle.ifBlank {
             stringResource(R.string.anime_untitled)
           },
         contentScale = ContentScale.Crop,
-        placeholder = placeholder,
-        error = placeholder,
-        fallback = placeholder,
         modifier = Modifier.fillMaxSize(),
       )
     }
