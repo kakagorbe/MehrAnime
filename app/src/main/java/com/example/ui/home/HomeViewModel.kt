@@ -15,6 +15,7 @@ import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.LibraryRepository
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +68,59 @@ class HomeViewModel(
   init {
     observeLibraryData()
     loadHomeFeeds(forceRefresh = false)
+    // fix228: the adults gate is shared — if it was opened in
+    // search/library/assistant before home was created, show the
+    // rows without a second password; if the subscription
+    // expires while home stays open, re-lock and clear the rows.
+    syncAdultsGate()
+    viewModelScope.launch {
+      while (true) {
+        delay(15_000L)
+        syncAdultsGate()
+      }
+    }
+  }
+
+  /**
+   * fix228: sync the home adults state with the shared gate.
+   * Open gate + home still locked (IDLE) -> load the rows
+   * silently, no password again. Locked/expired gate + rows on
+   * screen -> clear every adult row and fall back to IDLE, so
+   * no adult title or cover stays visible after expiry.
+   * UNREACHABLE is left alone (manual refresh retries it) so a
+   * dead feed is never hammered by the periodic check.
+   */
+  private fun syncAdultsGate() {
+    val store = adultPasswordStore ?: return
+    val status = _uiState.value.adultsStatus
+    if (store.isUnlockedThisSession) {
+      if (status == AdultsStatus.IDLE && adultsJob?.isActive != true) {
+        loadAdultsFeeds(silent = true)
+      }
+    } else if (status == AdultsStatus.UNLOCKED ||
+      status == AdultsStatus.CHECKING
+    ) {
+      adultsJob?.cancel()
+      _uiState.update {
+        it.copy(
+          adultsTrending = emptyList(),
+          adultsNewest = emptyList(),
+          sexVideoTrending = emptyList(),
+          sexVideoNewest = emptyList(),
+          sexVideoFullVideo = emptyList(),
+          sexVideoBrazzers = emptyList(),
+          adultsAnimation = emptyList(),
+          adultsComics = emptyList(),
+          adultsHanimeFailed = false,
+          adultsSexVideoFailed = false,
+          adultsAnimationFailed = false,
+          adultsComicsFailed = false,
+          adultsStatus = AdultsStatus.IDLE,
+          showAdultsPasswordDialog = false,
+          adultsPasswordError = null,
+        )
+      }
+    }
   }
 
   private fun observeLibraryData() {
@@ -321,6 +375,9 @@ class HomeViewModel(
    * into the checking spinner.
    */
   fun pullToRefresh() {
+    // fix228: manual refresh also syncs with the shared gate
+    // (rows appear after an unlock elsewhere; expired rows go).
+    syncAdultsGate()
     loadHomeFeeds(forceRefresh = true)
     if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED &&
       adultsJob?.isActive != true
@@ -330,6 +387,9 @@ class HomeViewModel(
   }
 
   fun refreshOnReturn() {
+    // fix228: returning from search/library/assistant where the
+    // gate was opened (or expired) syncs the rows at once.
+    syncAdultsGate()
     // 1.0.49 (Fix 1): a poster borrowed on the details page must
     // reach the already-loaded home lists — re-map their covers from
     // the registry (no network, no refetch). Runs even inside the
@@ -447,6 +507,17 @@ class HomeViewModel(
    */
   fun onAdultsRefreshClicked() {
     if (_uiState.value.adultsStatus == AdultsStatus.CHECKING) return
+    // fix228: gate already open elsewhere -> load straight away,
+    // no probe and no second password. Gate expired under shown
+    // rows -> clear them first, then the normal probe + dialog.
+    val gateOpen = adultPasswordStore?.isUnlockedThisSession == true
+    if (gateOpen &&
+      _uiState.value.adultsStatus != AdultsStatus.UNLOCKED
+    ) {
+      loadAdultsFeeds(forceRefresh = true)
+      return
+    }
+    if (!gateOpen) syncAdultsGate()
     // 1.0.22: already unlocked in this session — re-fetch straight
     // away, no second password prompt. The probe + dialog run only
     // for the first unlock of the session.
