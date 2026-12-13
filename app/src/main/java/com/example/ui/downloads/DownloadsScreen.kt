@@ -72,7 +72,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.download.detectContainerOf
 import com.example.data.download.extractPersianSidecar
@@ -101,6 +100,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.example.ui.components.PosterImage
 
 @Composable
 fun DownloadsScreen(
@@ -1149,8 +1149,8 @@ private fun DownloadItemCard(
           shape = RoundedCornerShape(14.dp),
           color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
-          AsyncImage(
-            model = item.coverImageUrl,
+          PosterImage(
+            candidates = listOf(item.coverImageUrl),
             contentDescription = item.animeTitle,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
