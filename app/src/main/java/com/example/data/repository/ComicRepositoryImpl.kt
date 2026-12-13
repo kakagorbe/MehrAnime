@@ -1033,7 +1033,7 @@ class ComicRepositoryImpl(
     // fix228: 20 s cap on the own source, so a hung
     // source reaches the fallback instead of the call
     // timeout. A timeout reads as its failure.
-    val result =
+    var result =
       try {
         withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
           client.details(sourceKey)
@@ -1045,12 +1045,21 @@ class ComicRepositoryImpl(
       }
     // Identity guard: a details payload whose own id is not the
     // requested comic id must never render under this card.
-    if (
-      result is NetworkResult.Success &&
-        result.data.summary.id != comicId
-    ) {
-      return NetworkResult.Error(NetworkFailure.NotFound())
-    }
+    // fix229: mismatch and empty success (blank title / no
+    // chapters from a partial parse) take the same offline +
+    // cross-source fallback path as an error instead of an
+    // instant dead page.
+    result =
+      if (
+        result is NetworkResult.Success &&
+          (result.data.summary.id != comicId ||
+            result.data.summary.title.isBlank() ||
+            result.data.chapters.isEmpty())
+      ) {
+        NetworkResult.Error(NetworkFailure.NotFound())
+      } else {
+        result
+      }
     // fix220: offline details. When the source cannot answer
     // (no network, VPN off, source down) but the user downloaded
     // chapters of this comic, the details page renders from the
@@ -1111,7 +1120,7 @@ class ComicRepositoryImpl(
     val client =
       clients.firstOrNull { it.kind == kind }
         ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    val result =
+    var result =
       try {
         withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
           client.chapter(sourceKey, chapterId)
@@ -1121,12 +1130,16 @@ class ComicRepositoryImpl(
       } catch (e: Exception) {
         NetworkResult.Error(NetworkFailure.Unknown(e))
       }
-    if (
-      result is NetworkResult.Success &&
-        result.data.comicId != comicId
-    ) {
-      return NetworkResult.Error(NetworkFailure.NotFound())
-    }
+    result =
+      if (
+        result is NetworkResult.Success &&
+          (result.data.comicId != comicId ||
+            result.data.pages.isEmpty())
+      ) {
+        NetworkResult.Error(NetworkFailure.NotFound())
+      } else {
+        result
+      }
     if (result is NetworkResult.Error) {
       // fix228: cross-source chapter, ONLY for a proven
       // single-gallery copy (one chapter in its details)
