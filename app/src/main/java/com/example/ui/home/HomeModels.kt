@@ -185,6 +185,9 @@ data class HomeUiState(
   // merged, newest first) + its partial-failure flag.
   val adultsAnimation: List<Anime> = emptyList(),
   val adultsAnimationFailed: Boolean = false,
+  // fix234: separate newest-animation row above the
+  // diversity row; empty hides it (no dated fresh cards).
+  val adultsAnimationNewest: List<Anime> = emptyList(),
   val adultsStatus: AdultsStatus = AdultsStatus.IDLE,
   val showAdultsPasswordDialog: Boolean = false,
   val adultsPasswordError: AdultsPasswordError? = null,
