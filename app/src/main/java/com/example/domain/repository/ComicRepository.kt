@@ -86,6 +86,22 @@ interface ComicRepository {
     pageCount: Int,
   )
 
+  /**
+   * fix228: same save without loaded details — a downloaded
+   * chapter read offline while its source is down still gets
+   * its progress + continue-reading row, titled from the
+   * download row.
+   */
+  suspend fun saveProgressOffline(
+    comicId: String,
+    title: String,
+    coverUrl: String?,
+    chapterId: String,
+    chapterTitle: String,
+    pageIndex: Int,
+    pageCount: Int,
+  )
+
   /** Removes only the Library history row; chapter progress stays. */
   suspend fun removeFromHistory(comicId: String)
 }
