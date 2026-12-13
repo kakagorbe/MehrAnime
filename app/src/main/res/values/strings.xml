@@ -67,6 +67,10 @@
     <string name="action_retry">تلاش مجدد</string>
     <string name="home_empty_message">انیمه‌ای در این دسته‌بندی یافت نشد.</string>
     <string name="home_error_title">خطا در دریافت اطلاعات</string>
+    <string name="home_error_vpn_on">خانه انیمه با فیلترشکن لود نمی‌شود؛ فیلترشکن را خاموش کنید و دوباره تلاش کنید</string>
+    <string name="home_error_vpn_unknown">اگر فیلترشکن روشن است خاموشش کنید؛ اگر خاموش است روشنش کنید و دوباره تلاش کنید</string>
+    <string name="adults_locked_title">بخش بزرگسالان قفل است</string>
+    <string name="adults_locked_hint">برای دیدن این بخش، اول از کتابخانه با رمز بازش کنید</string>
     <string name="episode_prefix">قسمت</string>
     <string name="genre_all">همه</string>
     <string name="country_all">همه کشورها</string>
@@ -791,6 +795,7 @@
     <string name="comic_downloads_delete_completed_title">حذف کمیک‌های تمام‌شده؟</string>
     <string name="comic_downloads_delete_completed_msg">%1$s فصل دانلودشده و صفحه‌هایشان حذف می‌شوند. دانلودهای در حال انجام، در صف و متوقف‌شده دست نمی‌خورند.</string>
     <string name="comic_download_completed_msg">فصل کمیک دانلود شد و آفلاین قابل خواندن است</string>
+    <string name="comic_download_notification_title">دانلود کمیک</string>
     <string name="comic_download_failed">دانلود فصل ناموفق بود</string>
     <string name="comic_download_failed_pages">بعضی صفحه‌ها دانلود نشدند؛ ادامه دانلود فقط همان‌ها را می‌گیرد</string>
     <string name="comic_download_failed_resolve">صفحه‌های این فصل پیدا نشدند؛ اتصال یا فیلترشکن را چک کن</string>
