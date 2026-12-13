@@ -5,6 +5,8 @@ import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.streaming.SourceIds
 import com.example.data.remote.streaming.ResolvedStreamsResult
 import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.common.DiagLogger
+import com.example.data.remote.streaming.TitleCleaner
 import com.example.data.remote.streaming.TitleNormalizer
 import com.example.domain.model.Anime
 import com.example.domain.model.Episode
@@ -317,8 +319,11 @@ internal suspend fun AnimationApiClient.resolveCrossSource(
  */
 internal suspend fun AdultResolver.enrichSeriesEpisodes(
 entry: HentaiFallbackEntry,
+forceRefresh: Boolean = false,
 ): HentaiFallbackEntry {
-  if (entry.episodePageUrls.isNotEmpty()) return entry
+  // fix232: manual refresh re-asks the own source even
+  // when episodes are already known, and unions by number.
+  if (!forceRefresh && entry.episodePageUrls.isNotEmpty()) return entry
   val episodes =
     try {
       withTimeoutOrNull(CROSS_SOURCE_TIMEOUT_MS) {
@@ -347,10 +352,27 @@ entry: HentaiFallbackEntry,
     }
   if (episodes.isEmpty()) return entry
   val sorted = episodes.sortedBy { it.first }
+  // fix232: union with the known list by episode number
+  // (known URL wins its number; numbering stays aligned
+  // with blank padding, the registry's index+1 rule).
+  val freshByNumber = sorted.toMap()
+  val maxNumber = maxOf(
+    entry.episodePageUrls.size,
+    freshByNumber.keys.maxOrNull() ?: 0,
+  )
+  val unionUrls = (1..maxNumber).map { number ->
+    entry.episodePageUrls.getOrNull(number - 1)
+      ?.takeIf { it.isNotBlank() }
+      ?: freshByNumber[number].orEmpty()
+  }
+  val unionTitles = (1..maxNumber).map { number ->
+    entry.episodeTitles.getOrNull(number - 1).orEmpty()
+  }
+  if (unionUrls == entry.episodePageUrls) return entry
   val enriched =
     entry.copy(
-      episodePageUrls = sorted.map { it.second },
-      episodeTitles = sorted.map { "" },
+      episodePageUrls = unionUrls,
+      episodeTitles = unionTitles,
     )
   val effective = registerFallbackEntry(enriched)
   saveFallbackRegistry()
@@ -652,6 +674,7 @@ private fun HentaiFallbackEntry.detailsIncomplete(): Boolean =
 private fun mergeEntryFields(
   entry: HentaiFallbackEntry,
   details: AnimationDetails,
+  forceRefresh: Boolean = false,
 ): HentaiFallbackEntry {
   val item = details.item
   if (AnimationBlacklist.isBlockedText(item.title) ||
@@ -660,27 +683,67 @@ private fun mergeEntryFields(
     return entry
   }
   val mergedTags =
-    if (entry.tags.isEmpty()) {
+    if (forceRefresh) {
+      // fix232: forced refresh unions the tags (cleaned +
+      // re-checked below), never replaces them wholesale.
+      AnimationBlacklist.cleanTags(entry.tags + item.tags)
+    } else if (entry.tags.isEmpty()) {
       AnimationBlacklist.cleanTags(item.tags)
     } else {
       entry.tags
     }
   if (AnimationBlacklist.isBlockedTags(mergedTags)) return entry
+  // fix232: episode UNION by position (known URL wins its
+  // number, a longer proven list extends it) instead of
+  // fill-only-when-empty, so a source ahead on episodes
+  // actually adds its rows.
+  val maxEpisodes = maxOf(
+    entry.episodePageUrls.size,
+    details.episodePageUrls.size,
+  )
+  val unionUrls = (0 until maxEpisodes).map { index ->
+    entry.episodePageUrls.getOrNull(index)
+      ?.takeIf { it.isNotBlank() }
+      ?: details.episodePageUrls.getOrNull(index).orEmpty()
+  }
+  val unionTitles = (0 until maxEpisodes).map { index ->
+    entry.episodeTitles.getOrNull(index)
+      ?.takeIf { it.isNotBlank() }
+      ?: details.episodeTitles.getOrNull(index).orEmpty()
+  }
   return entry.copy(
     posterUrl =
-      entry.posterUrl?.takeIf { it.isNotBlank() }
-        ?: validAdultPosterUrl(item.posterUrl),
+      if (forceRefresh) {
+        validAdultPosterUrl(item.posterUrl)
+          ?: entry.posterUrl?.takeIf { it.isNotBlank() }
+      } else {
+        entry.posterUrl?.takeIf { it.isNotBlank() }
+          ?: validAdultPosterUrl(item.posterUrl)
+      },
     description =
-      entry.description?.takeIf { it.isNotBlank() }
-        ?: item.description?.takeIf { it.isNotBlank() },
+      if (forceRefresh) {
+        item.description?.takeIf { it.isNotBlank() }
+          ?: entry.description?.takeIf { it.isNotBlank() }
+      } else {
+        entry.description?.takeIf { it.isNotBlank() }
+          ?: item.description?.takeIf { it.isNotBlank() }
+      },
     tags = mergedTags,
-    durationSeconds = entry.durationSeconds ?: item.durationSeconds,
+    durationSeconds =
+      if (forceRefresh) {
+        item.durationSeconds ?: entry.durationSeconds
+      } else {
+        entry.durationSeconds ?: item.durationSeconds
+      },
     views = maxOf(entry.views, item.views),
-    publishedAtUnix = entry.publishedAtUnix ?: item.publishedAtUnix,
-    episodePageUrls =
-      entry.episodePageUrls.ifEmpty { details.episodePageUrls },
-    episodeTitles =
-      entry.episodeTitles.ifEmpty { details.episodeTitles },
+    publishedAtUnix =
+      if (forceRefresh) {
+        item.publishedAtUnix ?: entry.publishedAtUnix
+      } else {
+        entry.publishedAtUnix ?: item.publishedAtUnix
+      },
+    episodePageUrls = unionUrls,
+    episodeTitles = unionTitles,
     detailsEnriched = true,
   )
 }
@@ -694,12 +757,16 @@ private fun mergeEntryFields(
  */
 internal suspend fun AdultResolver.crossMergeEntryDetails(
   entry: HentaiFallbackEntry,
+  forceRefresh: Boolean = false,
 ): HentaiFallbackEntry? {
-  if (!entry.detailsIncomplete()) return null
-  // One cross-merge attempt per title per session: a title
-  // no source could fill must not re-search every source
-  // on every details open.
-  if (!markCrossDetailsAttempted(entry.domainId)) return null
+  // fix232: the manual «آپدیت» bypasses the incomplete-only
+  // and once-per-session guards and walks every source,
+  // unioning episodes even into a complete card. The
+  // attempt is still marked, so the background path does
+  // not repeat the walk right after.
+  if (!forceRefresh && !entry.detailsIncomplete()) return null
+  val firstAttempt = markCrossDetailsAttempted(entry.domainId)
+  if (!forceRefresh && !firstAttempt) return null
   if (AnimationBlacklist.isBlockedText(entry.displayTitle) ||
     AnimationBlacklist.isBlockedTags(entry.tags)
   ) {
@@ -716,7 +783,7 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
       ownSourceLast(WP_HENTAI_SOURCES, entry.source)
     }
   for (source in sources) {
-    if (!current.detailsIncomplete()) break
+    if (!forceRefresh && !current.detailsIncomplete()) break
     val budget = healBudgetMs(deadlineMs)
     if (budget <= 0L) break
     val candidates =
@@ -730,7 +797,7 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
     for (candidate in provenCandidates(
       entry.displayTitle, candidates, entry.pageUrl,
     )) {
-      if (!current.detailsIncomplete()) break
+      if (!forceRefresh && !current.detailsIncomplete()) break
       val detailBudget = healBudgetMs(deadlineMs)
       if (detailBudget <= 0L) break
       val details =
@@ -739,9 +806,15 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
         }
       val data =
         (details as? NetworkResult.Success)?.data ?: continue
-      current = mergeEntryFields(current, data)
+      current = mergeEntryFields(current, data, forceRefresh)
     }
   }
+  DiagLogger.log(
+    "REFRESH232",
+    "crossMerge id=${entry.domainId} animation=${entry.isAnimation} " +
+      "force=$forceRefresh episodes=" +
+      "${entry.episodePageUrls.size}->${current.episodePageUrls.size}",
+  )
   if (current == entry) return null
   val effective = registerFallbackEntry(current)
   saveFallbackRegistry()
@@ -756,15 +829,17 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
  */
 internal suspend fun AdultResolver.hentaiEntryDetails(
   entry: HentaiFallbackEntry,
+  forceRefresh: Boolean = false,
 ): NetworkResult<Anime> {
   if (AnimationBlacklist.isBlockedText(entry.displayTitle) ||
     AnimationBlacklist.isBlockedTags(entry.tags)
   ) {
     return NetworkResult.Error(NetworkFailure.NotFound())
   }
-  var current = enrichSeriesEpisodes(entry)
-  if (current.detailsIncomplete()) {
-    crossMergeEntryDetails(current)?.let { current = it }
+  var current = enrichSeriesEpisodes(entry, forceRefresh)
+  if (forceRefresh || current.detailsIncomplete()) {
+    crossMergeEntryDetails(current, forceRefresh)
+      ?.let { current = it }
   }
   return NetworkResult.Success(fallbackEntryToAnime(current))
 }
@@ -780,18 +855,23 @@ internal suspend fun AdultResolver.hentaiEntryDetails(
  */
 internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
   anime: Anime,
+  forceRefresh: Boolean = false,
 ): Anime {
+  // fix232: forced refresh merges episodes even into a
+  // complete card and bypasses the once-per-session guard
+  // (still marking the attempt for the background path).
   val complete =
     !anime.coverImageUrl.isNullOrBlank() &&
       !anime.description.isNullOrBlank() &&
       anime.genres.isNotEmpty()
-  if (complete) return anime
+  if (!forceRefresh && complete) return anime
   if (AnimationBlacklist.isBlockedText(anime.displayTitle) ||
     AnimationBlacklist.isBlockedTags(anime.genres)
   ) {
     return anime
   }
-  if (!markCrossDetailsAttempted(anime.id)) return anime
+  val firstAttempt = markCrossDetailsAttempted(anime.id)
+  if (!forceRefresh && !firstAttempt) return anime
   val client = animationClient ?: return anime
   val deadlineMs = healDeadlineMs()
   var current = anime
@@ -800,7 +880,7 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
       current.coverImageUrl.isNullOrBlank() ||
         current.description.isNullOrBlank() ||
         current.genres.isEmpty()
-    if (!stillIncomplete) break
+    if (!forceRefresh && !stillIncomplete) break
     val budget = healBudgetMs(deadlineMs)
     if (budget <= 0L) break
     val candidates =
@@ -825,36 +905,56 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
         continue
       }
       val mergedGenres =
-        if (current.genres.isEmpty()) {
+        if (forceRefresh) {
+          AnimationBlacklist.cleanTags(current.genres + item.tags)
+        } else if (current.genres.isEmpty()) {
           AnimationBlacklist.cleanTags(item.tags)
         } else {
           current.genres
         }
       if (AnimationBlacklist.isBlockedTags(mergedGenres)) continue
       val cover =
-        current.coverImageUrl?.takeIf { it.isNotBlank() }
-          ?: validAdultPosterUrl(item.posterUrl)
-      val episodes =
-        if (current.episodes.size <= 1 &&
-          data.episodePageUrls.size > 1
-        ) {
-          data.episodePageUrls.mapIndexed { index, _ ->
-            Episode(
-              animeId = current.id,
-              episodeNumber = index + 1,
-              title = data.episodeTitles.getOrNull(index).orEmpty(),
-              thumbnailUrl = cover,
-            )
-          }
+        if (forceRefresh) {
+          validAdultPosterUrl(item.posterUrl)
+            ?: current.coverImageUrl?.takeIf { it.isNotBlank() }
         } else {
-          current.episodes
+          current.coverImageUrl?.takeIf { it.isNotBlank() }
+            ?: validAdultPosterUrl(item.posterUrl)
         }
+      // fix232: episode UNION by number (known row wins),
+      // not only when the card had a single episode.
+      val episodesByNumber =
+        LinkedHashMap<Int, Episode>()
+      current.episodes.forEach { episode ->
+        episodesByNumber.putIfAbsent(
+          episode.episodeNumber, episode,
+        )
+      }
+      data.episodePageUrls.forEachIndexed { index, _ ->
+        val number = index + 1
+        episodesByNumber.putIfAbsent(
+          number,
+          Episode(
+            animeId = current.id,
+            episodeNumber = number,
+            title = data.episodeTitles.getOrNull(index).orEmpty(),
+            thumbnailUrl = cover,
+          ),
+        )
+      }
+      val episodes =
+        episodesByNumber.values.sortedBy { it.episodeNumber }
       current =
         current.copy(
           coverImageUrl = cover,
           description =
-            current.description?.takeIf { it.isNotBlank() }
-              ?: item.description?.takeIf { it.isNotBlank() },
+            if (forceRefresh) {
+              item.description?.takeIf { it.isNotBlank() }
+                ?: current.description?.takeIf { it.isNotBlank() }
+            } else {
+              current.description?.takeIf { it.isNotBlank() }
+                ?: item.description?.takeIf { it.isNotBlank() }
+            },
           genres = mergedGenres,
           episodes = episodes,
           episodesCount = episodes.size,
@@ -862,7 +962,7 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
       // A filled poster is stored under the original id so
       // home/search registry patching shows it on return.
       if (!cover.isNullOrBlank() &&
-        anime.coverImageUrl.isNullOrBlank()
+        (anime.coverImageUrl.isNullOrBlank() || forceRefresh)
       ) {
         storeHealedPoster(current.id, current.displayTitle, cover)
       }
@@ -870,4 +970,121 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
     }
   }
   return current
+}
+
+// ------------------------------------------------------------------
+// fix232: Hanime grouping + catalog access, moved from
+// AdultResolver (push payload cap). Same rules as before;
+// forceRefresh reads the catalog manually (fetchCatalogManual)
+// instead of the cached/SWR copy.
+// ------------------------------------------------------------------
+
+/**
+ * The whole Hanime catalog: cached/SWR normally, a manual
+ * fresh fetch when [forceRefresh]. Null when unreadable.
+ */
+internal suspend fun AdultResolver.catalogItems(
+  forceRefresh: Boolean = false,
+): List<HanimeItem>? {
+  return try {
+    val result =
+      if (forceRefresh) hanime.fetchCatalogManual()
+      else hanime.fetchCatalog()
+    when (result) {
+      is NetworkResult.Success -> result.data
+      is NetworkResult.Error -> null
+    }
+  } catch (e: CancellationException) {
+    throw e
+  } catch (_: Exception) {
+    null
+  }
+}
+
+/**
+ * The grouped [Anime] for [item], or null when the item is
+ * alone in its group (or the catalog cannot be read — the
+ * caller falls back to the single-episode card). Group key
+ * = cleaned base title + series slug stem: two catalog
+ * items merge ONLY when both agree, so a different series
+ * never joins the episode list. Number collisions keep the
+ * opened item, then the most-viewed.
+ */
+internal suspend fun AdultResolver.groupedAnimeFor(
+  item: HanimeItem,
+  forceRefresh: Boolean = false,
+): Anime? {
+  val items = catalogItems(forceRefresh) ?: return null
+  val key = adultGroupKey(item)
+  val group = items.filter { adultGroupKey(it) == key }
+  if (group.size < 2) return null
+  val domainId = SourceIds.hanimeDomainId(item.id)
+  val episodes =
+    group
+      .sortedWith(
+        compareBy<HanimeItem> { parseEpisodeNumber(it.slug) }
+          .thenByDescending { if (it.id == item.id) 1 else 0 }
+          .thenByDescending { it.views },
+      )
+      .distinctBy { parseEpisodeNumber(it.slug) }
+      .map { grouped ->
+        Episode(
+          animeId = domainId,
+          episodeNumber = parseEpisodeNumber(grouped.slug),
+          title = "",
+        )
+      }
+  if (episodes.size < 2) return null
+  val cleanTitle = TitleCleaner.cleanTitleForDisplay(item.name)
+  val base = item.toAnime()
+  return base.copy(
+    displayTitle = cleanTitle.ifBlank { item.name },
+    romajiTitle = cleanTitle.ifBlank { item.name },
+    synonyms =
+      group.map { it.name }.filter { it.isNotBlank() }.distinct(),
+    episodes = episodes,
+    episodesCount = episodes.size,
+  )
+}
+
+/** Grouping key: cleaned base title + series slug stem. */
+private fun adultGroupKey(item: HanimeItem): String {
+  val base =
+    TitleNormalizer.normalizeSearchText(
+      TitleCleaner.cleanTitleForDisplay(item.name),
+    )
+  return base + "|" + seriesSlugStem(item.slug)
+}
+
+/** Slug minus a trailing episode number; itself when none. */
+private fun seriesSlugStem(slug: String): String {
+  val trimmed = slug.trim()
+  val dash = trimmed.lastIndexOf('-')
+  if (dash > 0) {
+    val tail = trimmed.substring(dash + 1)
+    if (tail.isNotEmpty() && tail.all { it.isDigit() }) {
+      return trimmed.substring(0, dash).ifBlank { trimmed }
+    }
+  }
+  return trimmed
+}
+
+/**
+ * The catalog item for one episode of a grouped title:
+ * same group key as [baseItem] and the requested episode
+ * number. Null when the catalog cannot be read or no such
+ * item exists — the caller falls back to the base item.
+ */
+internal suspend fun AdultResolver.itemForGroupedEpisode(
+  baseItem: HanimeItem,
+  episodeNumber: Int,
+): HanimeItem? {
+  val items = catalogItems() ?: return null
+  val key = adultGroupKey(baseItem)
+  return items
+    .filter {
+      adultGroupKey(it) == key &&
+        parseEpisodeNumber(it.slug) == episodeNumber
+    }
+    .maxByOrNull { it.views }
 }
