@@ -53,9 +53,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
 import com.example.R
 import kotlinx.coroutines.delay
+import com.example.ui.components.PosterImage
 
 /**
  * fix220 sample 1 + 2: the assistant chat page in the Manga theme
@@ -122,7 +122,8 @@ fun AssistantFab(
 fun AssistantScreen(
   viewModel: AssistantViewModel,
   onBackClick: () -> Unit,
-  onOpenAnimeDetails: (animeId: Int, sharedKey: String) -> Unit,
+  // fix230: (id, sharedKey, seedTitle, seedPosterUrl)
+  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
   onOpenComicDetails: (comicId: String) -> Unit,
   onNavigate: (AssistantDestination) -> Unit,
   modifier: Modifier = Modifier,
@@ -432,7 +433,7 @@ private fun AssistantMessageBlock(
   message: AssistantMessage,
   adultUnlocked: Boolean,
   isAdultUnlockedNow: () -> Boolean,
-  onOpenAnimeDetails: (Int, String) -> Unit,
+  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
   onOpenComicDetails: (String) -> Unit,
   onNavigate: (AssistantDestination) -> Unit,
 ) {
@@ -491,6 +492,8 @@ private fun AssistantMessageBlock(
               onOpenAnimeDetails(
                 card.anime.id,
                 "assistant_poster_${card.anime.id}",
+                card.anime.displayTitle,
+                card.anime.coverImageUrl,
               )
               is AssistantCard.ComicCard -> onOpenComicDetails(card.comic.id)
             }
@@ -546,8 +549,13 @@ private fun AssistantResultCard(
         .padding(10.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    AsyncImage(
-      model = card.posterUrl,
+    PosterImage(
+      candidates =
+        when (card) {
+          is AssistantCard.AnimeCard -> card.anime.posterCandidates
+          is AssistantCard.ComicCard ->
+            listOf(card.comic.coverUrl) + card.comic.coverFallbackUrls
+        },
       contentDescription = card.title,
       contentScale = ContentScale.Crop,
       modifier =
