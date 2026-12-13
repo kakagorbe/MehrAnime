@@ -59,6 +59,10 @@ data class HentaiPlayEpisode(
   val url: String,
   val episodeNumber: Int,
   val thumbUrl: String? = null,
+  // fix234: own-card publish date / views when the listing
+  // prints them; null / 0 when it does not — never invented.
+  val publishedAtUnix: Long? = null,
+  val views: Long = 0L,
 )
 
 /** One direct MP4 (subtitles are burned in — no subtitle file). */
@@ -78,44 +82,65 @@ class HentaiPlayApiClient(
   suspend fun searchEpisodes(query: String): NetworkResult<List<HentaiPlayEpisode>> {
     return try {
       val encoded = URLEncoder.encode(query, "UTF-8")
-      val request =
-        Request.Builder()
-          .url("$HENTAIPLAY_BASE/?s=$encoded")
-          .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          )
-          .header("User-Agent", CHROME_USER_AGENT)
-          .header("Referer", "$HENTAIPLAY_BASE/")
-          .build()
-      val body = okHttpClient.fetchTextCancellable(request)
-      val doc = Jsoup.parse(body, HENTAIPLAY_BASE)
-      val byUrl = LinkedHashMap<String, HentaiPlayEpisode>()
-      for (element in doc.select("a.clip-link[href]")) {
-        val link = element.absUrl("href").substringBefore("#").trim()
-        if (link.isBlank() || !link.startsWith(HENTAIPLAY_BASE)) continue
-        val number = episodeNumberFromSlug(link) ?: continue
-        val title =
-          element.attr("title").trim().takeIf { it.isNotBlank() }
-            ?.let(::cleanEpisodeTitle)
-            ?.takeIf { it.isNotBlank() }
-            ?: titleFromSlug(link)
-            ?: continue
-        byUrl.getOrPut(link) {
-          HentaiPlayEpisode(
-              title = title,
-              url = link,
-              episodeNumber = number,
-              thumbUrl = adultCardThumbUrl(element),
-            )
-        }
-      }
-      NetworkResult.Success(byUrl.values.toList())
+      NetworkResult.Success(
+        parseEpisodeCards(fetchHtml("$HENTAIPLAY_BASE/?s=$encoded")),
+      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       NetworkResult.Error(mapFailure(e))
     }
+  }
+
+  /**
+   * fix234: the newest listing (home page, then /page/N/) —
+   * same cards as search, in the site's own newest-first
+   * order, each with its own episode number, poster, date
+   * and views. Cards without a real episode number in the
+   * slug are skipped, never guessed as episode 1.
+   */
+  suspend fun fetchLatestEpisodes(
+    page: Int = 1,
+  ): NetworkResult<List<HentaiPlayEpisode>> {
+    return try {
+      val url =
+        if (page <= 1) "$HENTAIPLAY_BASE/"
+        else "$HENTAIPLAY_BASE/page/$page/"
+      NetworkResult.Success(parseEpisodeCards(fetchHtml(url)))
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      NetworkResult.Error(mapFailure(e))
+    }
+  }
+
+  /** Cards of one listing/search page, deduped by URL. */
+  private fun parseEpisodeCards(body: String): List<HentaiPlayEpisode> {
+    val doc = Jsoup.parse(body, HENTAIPLAY_BASE)
+    val byUrl = LinkedHashMap<String, HentaiPlayEpisode>()
+    for (element in doc.select("a.clip-link[href]")) {
+      val link = element.absUrl("href").substringBefore("#").trim()
+      if (link.isBlank() || !link.startsWith(HENTAIPLAY_BASE)) continue
+      val number = episodeNumberFromSlug(link) ?: continue
+      val title =
+        element.attr("title").trim().takeIf { it.isNotBlank() }
+          ?.let(::cleanEpisodeTitle)
+          ?.takeIf { it.isNotBlank() }
+          ?: titleFromSlug(link)
+          ?: continue
+      val meta = adultCardMeta(element)
+      byUrl.getOrPut(link) {
+        HentaiPlayEpisode(
+            title = title,
+            url = link,
+            episodeNumber = number,
+            thumbUrl = adultCardThumbUrl(element),
+            publishedAtUnix = meta.publishedAtUnix,
+            views = meta.views,
+          )
+      }
+    }
+    return byUrl.values.toList()
   }
 
   /**
