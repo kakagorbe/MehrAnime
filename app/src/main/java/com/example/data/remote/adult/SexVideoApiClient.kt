@@ -658,8 +658,13 @@ class SexVideoApiClient(
         }
       }
     }
-    // Transient failure: no negative cache (fetched page
-    // with no valid og:image only).
+    // Transient failure: no negative cache. fix239: an
+    // empty-shell page is not a real answer either - only
+    // a page that looks like the video page (og:title or a
+    // title tag) may negative-cache. A poster cannot be
+    // built from the video id alone (the broken API
+    // template is missing its signed hash segment), so
+    // the page stays the source, with more candidates.
     var fetched = false
     val poster =
       try {
@@ -667,10 +672,21 @@ class SexVideoApiClient(
           val html = fetchTextWithReferer(
             item.pageUrl, item.source.baseUrl + "/",
           )
-          fetched = true
           val doc = Jsoup.parse(html, item.pageUrl)
-          validThumbUrl(
-            doc.selectFirst("meta[property=og:image]")?.attr("content"),
+          fetched =
+            doc.selectFirst("meta[property=og:title]") != null ||
+              doc.title().isNotBlank()
+          firstValidThumb(
+            doc.selectFirst("meta[property=og:image]")
+              ?.attr("content"),
+            doc.selectFirst("meta[name=twitter:image]")
+              ?.attr("content"),
+            doc.selectFirst("link[rel=image_src]")
+              ?.attr("href"),
+            doc.selectFirst("video[poster]")?.attr("poster"),
+            Regex("\"thumbnailUrl\"?\\s*:\\s*\"([^\"]+)\"")
+              .find(html)?.groupValues?.getOrNull(1)
+              ?.replace("\\/", "/"),
           )
         }
       } catch (e: CancellationException) {
