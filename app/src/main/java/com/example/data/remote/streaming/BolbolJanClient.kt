@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -226,15 +227,29 @@ class BolbolJanClient(
         val entry = index.firstOrNull { it.postId == postId.toLong() }
           ?: throw NoSuchElementException("Bolbol post $postId not found in the search index.")
         val pageUrl = BOLBOL_BASE + entry.link
-        val html = fetchText(pageUrl)
+        // fix229: metadata comes from the index; a dead/slow post
+        // page only means no episode links yet, never a dead
+        // details page (the card title/poster are already known).
+        val html =
+          try {
+            withTimeoutOrNull(15_000) { fetchText(pageUrl) }
+          } catch (e: CancellationException) {
+            throw e
+          } catch (_: Exception) {
+            null
+          }
         val links =
-          parsePostMp4Links(
-            html = html,
+          if (html == null) {
+            emptyList()
+          } else {
+            parsePostMp4Links(
+              html = html,
             entry = entry,
             audioType = StreamAudioType.PERSIAN_SUB,
             // Details wants every season, not one narrowed season.
-            expectedSeason = null,
-          )
+              expectedSeason = null,
+            )
+          }
         val episodes =
           links
             .groupBy { it.season to it.episode }
