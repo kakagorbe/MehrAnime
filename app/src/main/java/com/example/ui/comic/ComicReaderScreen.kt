@@ -511,10 +511,31 @@ private fun ReaderPageImage(
   // Bound the decode size so a very tall strip cannot allocate a
   // screen-width bitmap thousands of pixels high; Coil keeps the
   // aspect inside these bounds and the draw scales it back up.
+  // fix230: full image first; the same page's thumbnail
+  // only after the full image failed — a broken page CDN
+  // no longer leaves a placeholder hole in the chapter.
+  val pageCandidates =
+    remember(page.imageUrl, page.thumbnailUrl) {
+      listOfNotNull(
+        page.imageUrl.takeIf { it.isNotBlank() },
+        page.thumbnailUrl?.takeIf { it.isNotBlank() },
+      ).distinct()
+    }
+  var candidateIndex by remember(page.imageUrl, page.thumbnailUrl) {
+    mutableStateOf(0)
+  }
+  val currentPageUrl =
+    pageCandidates.getOrNull(candidateIndex) ?: page.imageUrl
+  val onPageError: (coil.compose.AsyncImagePainter.State.Error) -> Unit =
+    {
+      if (candidateIndex < pageCandidates.lastIndex) {
+        candidateIndex += 1
+      }
+    }
   val request =
-    remember(page.imageUrl) {
+    remember(currentPageUrl) {
       ImageRequest.Builder(context)
-        .data(page.imageUrl)
+        .data(currentPageUrl)
         .size(1440, 8192)
         .build()
     }
@@ -567,6 +588,7 @@ private fun ReaderPageImage(
           error = placeholder,
           fallback = placeholder,
           onSuccess = onLoaded,
+          onError = onPageError,
           modifier =
             Modifier.width(900.dp).aspectRatio(aspect)
               .graphicsLayer(
@@ -592,6 +614,7 @@ private fun ReaderPageImage(
         error = placeholder,
         fallback = placeholder,
         onSuccess = onLoaded,
+        onError = onPageError,
         modifier =
           Modifier.fillMaxSize()
             .graphicsLayer(
@@ -885,14 +908,11 @@ private fun ReaderThumbnailStrip(
             ),
           modifier = Modifier.width(54.dp).aspectRatio(2f / 3f),
         ) {
-          val placeholder = rememberPosterPlaceholderPainter()
-          AsyncImage(
-            model = page.thumbnailUrl ?: page.imageUrl,
+          // fix230: thumbnail first, full image only on
+          // its error — the strip twin of the page rule.
+          ComicCoverImage(
+            candidates = listOf(page.thumbnailUrl, page.imageUrl),
             contentDescription = null,
-            contentScale = ContentScale.Crop,
-            placeholder = placeholder,
-            error = placeholder,
-            fallback = placeholder,
             modifier = Modifier.fillMaxSize(),
           )
         }
