@@ -2,10 +2,13 @@ package com.example.data.remote.common
 
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -41,7 +44,18 @@ import okhttp3.Request
  */
 object VpnDetector {
 
-  private const val TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+  // fix227: three trace endpoints raced in parallel. On Amin's
+  // phone (vc119 diag log) the single www.cloudflare.com check
+  // timed out at exactly the 3 s cap (InterruptedIOException,
+  // ms=3006) with a VPN on, so the bypass decision and the home
+  // error message had no country to go on. 1.1.1.1 needs no DNS;
+  // first answer wins, worst case is still one 3 s timeout.
+  private val TRACE_URLS =
+    listOf(
+      "https://www.cloudflare.com/cdn-cgi/trace",
+      "https://1.1.1.1/cdn-cgi/trace",
+      "https://cloudflare.com/cdn-cgi/trace",
+    )
   private const val CHECK_TIMEOUT_MS = 3_000L
 
   /** Session cache TTL: re-check at most once per 10 minutes. */
@@ -95,6 +109,17 @@ object VpnDetector {
   /** Last known public IP (Settings adult-traffic section), null until known. */
   val ipFlow: StateFlow<String?> = _ipFlow.asStateFlow()
 
+  private val _checkFailedFlow = MutableStateFlow(false)
+
+  /**
+   * fix227: true when the last check failed (or the network
+   * changed since), so [countryCodeFlow] may be stale or missing.
+   * The home error message uses this to avoid confidently giving
+   * the wrong VPN advice.
+   */
+  val checkFailedFlow: StateFlow<Boolean> =
+    _checkFailedFlow.asStateFlow()
+
   /**
    * Re-checks the IP country when the cached answer is older than
    * [CACHE_TTL_MS] (or [force] is true) and applies the bypass.
@@ -117,6 +142,7 @@ object VpnDetector {
     // not add a 3 s delay to every Adults entry — but the next
     // entry retries instead of waiting out the 10 min TTL.
     if (countryCode == null) {
+      _checkFailedFlow.value = true
       lastFailureAtMs = now
       DiagLogger.log(
         "VPN",
@@ -124,6 +150,7 @@ object VpnDetector {
       )
       return
     }
+    _checkFailedFlow.value = false
     lastCheckAtMs = now
     lastCountryCode = countryCode
     _countryCodeFlow.value = countryCode
@@ -138,6 +165,8 @@ object VpnDetector {
 
   /** Drops the cached answer — the next Adults entry re-checks. */
   fun invalidate() {
+    // fix227: until the re-check lands, the country is uncertain.
+    _checkFailedFlow.value = true
     lastCheckAtMs = 0L
     // 1.0.45: a network change is exactly when a retry is most
     // likely to succeed, so it clears the failure backoff too.
@@ -145,19 +174,40 @@ object VpnDetector {
     DiagLogger.log("VPN", "invalidate (network changed, cache cleared)")
   }
 
-  /** (country code, public IP) from the trace, null on any failure. */
+  /**
+   * (country code, public IP) from the first trace endpoint that
+   * answers, null when every endpoint fails. fix227: endpoints
+   * race in parallel (see [TRACE_URLS]).
+   */
   private suspend fun detectCountryCode(): Pair<String, String?>? =
-    withContext(Dispatchers.IO) {
-      try {
+    supervisorScope {
+      val results = Channel<Pair<String, String?>?>(TRACE_URLS.size)
+      TRACE_URLS.forEach { url ->
+        launch(Dispatchers.IO) { results.send(detectFrom(url)) }
+      }
+      var answer: Pair<String, String?>? = null
+      for (i in TRACE_URLS.indices) {
+        val result = results.receive()
+        if (result != null) {
+          answer = result
+          break
+        }
+      }
+      coroutineContext.cancelChildren()
+      answer
+    }
+
+  private fun detectFrom(traceUrl: String): Pair<String, String?>? {
+    return try {
         val request =
           Request.Builder()
-            .url(TRACE_URL)
+            .url(traceUrl)
             .header("User-Agent", "MehrAnime")
             .build()
         directClient.newCall(request).execute().use { response ->
           if (!response.isSuccessful) {
             lastFailureName = "http-${response.code}"
-            return@withContext null
+            return null
           }
           val body = response.body?.string().orEmpty()
           val loc =
@@ -184,5 +234,5 @@ object VpnDetector {
         lastFailureName = e::class.simpleName
         null
       }
-    }
+  }
 }
