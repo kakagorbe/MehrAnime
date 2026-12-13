@@ -185,7 +185,7 @@ class AnimeRepositoryImpl(
   // clients are wired. Null-safe by construction: any missing client
   // means the adult functions below return SourceUnavailable/NotFound
   // instead of crashing.
-  private val adultResolver: AdultResolver? by lazy {
+  internal val adultResolver: AdultResolver? by lazy {
     val hanime = hanimeApiClient
     val watchHentai = watchHentaiApiClient
     val signer = hanimeSigner
