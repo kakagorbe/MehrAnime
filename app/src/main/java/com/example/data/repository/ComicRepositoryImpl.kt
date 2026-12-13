@@ -11,6 +11,7 @@ import com.example.data.remote.comic.ComicVocabulary
 import com.example.data.remote.comic.parseComicId
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
+import com.example.data.remote.streaming.TitleNormalizer
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicChapterProgress
 import com.example.domain.model.ComicContinueReading
@@ -523,10 +524,27 @@ class ComicRepositoryImpl(
           bestSourcePosition = Int.MAX_VALUE,
           displayIndex = Int.MAX_VALUE,
         )
-    if (filters.sort != ComicSort.NEWEST ||
-      filters.query.isNotBlank()
-    ) {
-      return result.items.sortedBy { keyOf(it).displayIndex }
+    if (filters.sort == ComicSort.POPULAR) {
+      // fix236: one honest popular unit across sources —
+      // the work's best rank inside a source's own popular
+      // feed (views, likes or the site's top order, whatever
+      // that source really sorts by). Raw views/favorites
+      // exist on only a few cards, so a numeric sort would
+      // exile the rest; rank invents no number and no source
+      // drops out. Ties keep the old round-robin order.
+      return result.items.sortedWith(
+        compareBy<ComicSummary> { keyOf(it).bestSourcePosition }
+          .thenBy { keyOf(it).displayIndex },
+      )
+    }
+    if (filters.query.isNotBlank()) {
+      // fix236: typed search — relevance band first, then
+      // freshness (newest copy date); round-robin tiebreak.
+      return TitleNormalizer.rankByRelevanceThenFreshness(
+        result.items.sortedBy { keyOf(it).displayIndex },
+        score = { TitleNormalizer.score(filters.query, it.title) },
+        dateEpochSec = { keyOf(it).dateEpochSec },
+      )
     }
     val datesByPosition =
       candidates.groupBy { it.sourcePosition }
@@ -1365,10 +1383,20 @@ class ComicRepositoryImpl(
               identityGuardsPass(known, item)
           }
           .distinctBy { it.id }
-          .sortedBy { item ->
-            clients.indexOfFirst { it.kind == item.source }
-              .let { if (it < 0) Int.MAX_VALUE else it }
-          }
+          // fix236: most complete / freshest card first
+          // (chapter count, then sane date, then pages);
+          // client priority is only the tiebreak now.
+          .sortedWith(
+            compareByDescending<ComicSummary> { it.chapterCount ?: 0 }
+              .thenByDescending {
+                saneDateEpochSec(it.updatedAtEpochSec) ?: Long.MIN_VALUE
+              }
+              .thenByDescending { it.pageCount ?: 0 }
+              .thenBy { item ->
+                clients.indexOfFirst { it.kind == item.source }
+                  .let { if (it < 0) Int.MAX_VALUE else it }
+              },
+          )
       if (candidates.isNotEmpty()) {
         rememberSummaries(candidates)
         return candidates
@@ -1520,6 +1548,79 @@ class ComicRepositoryImpl(
     return result
   }
 
+  /**
+   * fix236: completeness key of PROVEN details — chapter
+   * rows, then highest chapter number, then gallery pages,
+   * then freshness (newest sane summary/chapter date).
+   * Compared only between proven copies; identity proof is
+   * unchanged and runs first for every candidate.
+   */
+  private fun ComicDetails.completenessKey(): List<Double> =
+    listOf(
+      chapters.size.toDouble(),
+      chapters.maxOfOrNull { it.number } ?: 0.0,
+      (summary.pageCount ?: 0).toDouble(),
+      maxOf(
+        saneDateEpochSec(summary.updatedAtEpochSec) ?: 0L,
+        chapters.maxOfOrNull {
+          saneDateEpochSec(it.publishedAtEpochSec) ?: 0L
+        } ?: 0L,
+      ).toDouble(),
+    )
+
+  private fun bestOfProven(
+    proven: List<ComicDetails>,
+  ): ComicDetails? =
+    proven.maxWithOrNull { a, b ->
+      val ka = a.completenessKey()
+      val kb = b.completenessKey()
+      var result = 0
+      for (i in ka.indices) {
+        result = ka[i].compareTo(kb[i])
+        if (result != 0) break
+      }
+      result
+    }
+
+  /**
+   * fix236: prove the top-ranked candidates (up to 3, one
+   * per source) in parallel and keep the most complete /
+   * freshest proven copy instead of the first that answers;
+   * if none of them proves itself, the rest of the list is
+   * walked sequentially exactly as before, so coverage
+   * never shrinks. [accept] narrows proven copies further
+   * (chapter path); identity proof itself is untouched.
+   */
+  private suspend fun bestProvenDetails(
+    candidates: List<ComicSummary>,
+    known: ComicSummary?,
+    key: String,
+    deadlineMs: Long,
+    accept: (ComicDetails) -> Boolean = { true },
+  ): ComicDetails? {
+    if (candidates.isEmpty()) return null
+    val head = candidates.distinctBy { it.source }.take(3)
+    val proven =
+      coroutineScope {
+        head.map { candidate ->
+          async {
+            fetchCandidateDetails(candidate, known, key, deadlineMs)
+          }
+        }.map { it.await() }
+      }.filterNotNull().filter(accept)
+    bestOfProven(proven)?.let { return it }
+    val headIds = head.map { it.id }.toSet()
+    for (candidate in candidates) {
+      if (candidate.id in headIds) continue
+      if (System.currentTimeMillis() >= deadlineMs) return null
+      val data =
+        fetchCandidateDetails(candidate, known, key, deadlineMs)
+          ?: continue
+      if (accept(data)) return data
+    }
+    return null
+  }
+
   private suspend fun crossSourceDetailsInternal(
     comicId: String,
     ownKind: ComicSourceKind,
@@ -1532,18 +1633,16 @@ class ComicRepositoryImpl(
       ?: return null
     val key = titleDedupeKey(title)
     if (key.isBlank()) return null
-    for (candidate in crossSourceCandidates(comicId, ownKind, deadlineMs)) {
-      if (System.currentTimeMillis() >= deadlineMs) return null
-      val data =
-        fetchCandidateDetails(candidate, known, key, deadlineMs)
-          ?: continue
-      synchronized(knownSummariesLock) {
-        fallbackByOriginalId[comicId] = data.summary
-      }
-      rememberSummaries(listOf(data.summary))
-      return data
+    val data =
+      bestProvenDetails(
+        crossSourceCandidates(comicId, ownKind, deadlineMs),
+        known, key, deadlineMs,
+      ) ?: return null
+    synchronized(knownSummariesLock) {
+      fallbackByOriginalId[comicId] = data.summary
     }
-    return null
+    rememberSummaries(listOf(data.summary))
+    return data
   }
 
   /**
@@ -1571,11 +1670,45 @@ class ComicRepositoryImpl(
     val key = titleDedupeKey(title)
     if (key.isBlank()) return null
     val knownCount = known?.chapterCount
-    for (candidate in crossSourceCandidates(comicId, ownKind, deadlineMs)) {
+    // fix236: most complete proven copy that actually holds
+    // the requested chapter first; the sequential walk below
+    // still covers every other candidate if its content
+    // fetch fails.
+    val allCandidates =
+      crossSourceCandidates(comicId, ownKind, deadlineMs)
+    fun holdsChapter(data: ComicDetails): Boolean {
+      val sameNumber =
+        if (chapterNumber == null) {
+          emptyList()
+        } else {
+          data.chapters.filter {
+            kotlin.math.abs(it.number - chapterNumber) < 0.0001
+          }
+        }
+      return data.chapters.any { it.id == chapterId } ||
+        sameNumber.size == 1 ||
+        (data.chapters.size == 1 &&
+          (knownCount == null || knownCount == 1))
+    }
+    val best =
+      bestProvenDetails(allCandidates, known, key, deadlineMs) {
+        holdsChapter(it)
+      }
+    val orderedCandidates =
+      if (best == null) {
+        allCandidates
+      } else {
+        allCandidates.sortedByDescending { it.id == best.summary.id }
+      }
+    for (candidate in orderedCandidates) {
       if (System.currentTimeMillis() >= deadlineMs) return null
       val data =
-        fetchCandidateDetails(candidate, known, key, deadlineMs)
-          ?: continue
+        if (best != null && candidate.id == best.summary.id) {
+          best
+        } else {
+          fetchCandidateDetails(candidate, known, key, deadlineMs)
+            ?: continue
+        }
       val sameNumber =
         if (chapterNumber == null) {
           emptyList()
