@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import com.example.domain.model.repairStoredPosterUrl
 
 class DetailsViewModel(
   private val initialAnimeId: Int,
@@ -55,8 +56,8 @@ class DetailsViewModel(
             id = initialAnimeId,
             romajiTitle = title,
             displayTitle = title,
-            coverImageUrl = seedPosterUrl,
-            bannerImageUrl = seedPosterUrl,
+            coverImageUrl = repairStoredPosterUrl(seedPosterUrl),
+            bannerImageUrl = repairStoredPosterUrl(seedPosterUrl),
           ),
         selectedSeasonAnimeId = initialAnimeId,
       )
@@ -130,7 +131,16 @@ class DetailsViewModel(
         // CrashLogger, so the exact cause is no longer lost.
         val result =
           try {
-            animeRepository.getAnimeDetails(animeId, forceRefresh = forceRefresh)
+            animeRepository.getAnimeDetails(
+              animeId,
+              forceRefresh = forceRefresh,
+              // fix230: seed title rescues a fresh card whose
+              // source died (before any saved DB title). Only
+              // for the initially opened id — a season switch
+              // is a different title.
+              seedTitle =
+                seedTitle.takeIf { animeId == initialAnimeId },
+            )
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
             if (_uiState.value !is DetailsUiState.Success) {
@@ -168,7 +178,22 @@ class DetailsViewModel(
             // — the newest-episode row arrived late or, if the
             // user left meanwhile, never. They load in the
             // background below and update the page in place.
-            val anime = result.data
+            // fix230: the seed poster stays candidate #2
+            // (right after the details cover): if the details
+            // poster host is dead, the card poster the user
+            // just saw is tried before any other alternate.
+            val anime =
+              result.data.copy(
+                posterAlternates =
+                  (
+                    listOfNotNull(
+                      repairStoredPosterUrl(seedPosterUrl)
+                        .takeIf { animeId == initialAnimeId }
+                    ) + result.data.posterAlternates
+                    )
+                    .filter { it != result.data.coverImageUrl }
+                    .distinct(),
+              )
             cachedSeasonTabs = buildSeasonTabs(anime)
             val availableSeasons =
               anime.episodes.mapNotNull { it.seasonNumber }.distinct().sorted()
@@ -192,39 +217,71 @@ class DetailsViewModel(
       }
   }
 
-  // 1.0.48: details-page-only poster borrow. The details already
-  // emitted above — this never delays them. Only for sex videos
-  // whose poster is missing (coverImageUrl null): ask the other
-  // sources for the same title (identity-proven, see the
-  // repository) and, if one answers with a valid thumb, update
-  // this screen's anime in place — the hero and the episode row
-  // pick the new URL up on the next recomposition. The borrowed
-  // thumb is also persisted by the resolver, so the next open
-  // shows it even if this screen is gone by then. A stale result
-  // (another anime opened meanwhile) is dropped by the id guard,
-  // and leaving the screen cancels the job via viewModelScope.
-  private fun maybeBorrowPoster(anime: Anime) {
+  // 1.0.48/fix230: details-page-only poster borrow, now for
+  // every kind. The details already emitted above — this never
+  // delays them. On a real poster failure (missing cover, or
+  // the hero reporting every candidate dead) ask the next
+  // source for the same title (identity-proven, see the
+  // repository) and update this screen's anime in place — the
+  // hero and the episode row pick the new URL up on the next
+  // recomposition. A stale result (another anime opened
+  // meanwhile) is dropped by the id guard, and leaving the
+  // screen cancels the job via viewModelScope.
+  // fix230: one borrow attempt per (anime, dead-cover) pair,
+  // so a borrowed poster that also fails cannot loop.
+  private var borrowAttemptedFor: Pair<Int, String?>? = null
+
+  /**
+   * fix230: the hero reported every poster candidate dead —
+   * borrow from the next source even though a (dead) cover
+   * URL exists. Wired from DetailsHeroHeader via the screen.
+   */
+  fun onHeroPosterFailed() {
+    val current = _uiState.value as? DetailsUiState.Success ?: return
+    maybeBorrowPoster(current.anime, force = true)
+  }
+
+  private fun maybeBorrowPoster(anime: Anime, force: Boolean = false) {
+    // fix230: every kind borrows now (the repository dispatches
+    // by kind), and only on a real failure: a missing cover,
+    // or the hero's all-candidates-dead signal ([force]).
+    if (!force && !anime.coverImageUrl.isNullOrBlank()) return
+    val attemptKey = anime.id to anime.coverImageUrl
+    if (borrowAttemptedFor == attemptKey) return
+    borrowAttemptedFor = attemptKey
     borrowPosterJob?.cancel()
-    if (SourceIds.kindOf(anime.id) != SourceIds.SourceKind.SEXVIDEO) return
-    if (!anime.coverImageUrl.isNullOrBlank()) return
     borrowPosterJob =
       viewModelScope.launch {
         val borrowed =
           try {
-            animeRepository.borrowSexVideoPoster(anime.id)
+            animeRepository.borrowSexVideoPoster(
+              anime.id,
+              seedTitle = anime.displayTitle
+                .takeIf { it.isNotBlank() } ?: seedTitle,
+              seedYear = anime.seasonYear,
+            )
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
             null
           } ?: return@launch
+        val repaired = repairStoredPosterUrl(borrowed) ?: return@launch
         _uiState.update { current ->
           if (current is DetailsUiState.Success && current.anime.id == anime.id) {
             current.copy(
               anime =
                 current.anime.copy(
-                  coverImageUrl = borrowed,
+                  coverImageUrl = repaired,
+                  // The dead candidates stay as later fallbacks.
+                  posterAlternates =
+                    (
+                      listOfNotNull(current.anime.coverImageUrl) +
+                        current.anime.posterAlternates
+                      )
+                      .filter { it != repaired }
+                      .distinct(),
                   episodes =
                     current.anime.episodes.map { episode ->
-                      episode.copy(thumbnailUrl = episode.thumbnailUrl ?: borrowed)
+                      episode.copy(thumbnailUrl = episode.thumbnailUrl ?: repaired)
                     },
                 ),
             )
