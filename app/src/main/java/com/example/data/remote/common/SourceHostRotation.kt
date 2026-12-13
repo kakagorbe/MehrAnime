@@ -51,13 +51,19 @@ import kotlinx.coroutines.sync.withLock
  *   Persian HTML. There is NO alternate host — the single-host rotator
  *   still retries transient failures and records host health, and the
  *   framework is ready the day a mirror appears.
- * - animex: `https://animex.pro` (verified: search returns real JSON)
- *   + `https://animex.click` (UNVERIFIED from here: `aiofilm.com` —
- *   documented same-site alias, 2026-12-01 — now 301-redirects to it,
- *   but the host itself answers Cloudflare 403 from this VM). It is
- *   only ever tried after the primary fails, and only kept when it
- *   answers real JSON ([HostRotator.jsonOnly] gate) — a challenge page
- *   or a hijacked domain can never become the active host.
+ * - animex: `https://animex.click` first, `https://animex.pro`
+ *   second, `https://aiofilm.com` third (fix228, temporary order).
+ *   Verified 2026-12-13: animex.pro now resolves to a server that
+ *   presents another domain's certificate (`*.lumenlink.vip`) and a
+ *   placeholder page — every correct client rejects it, so it must
+ *   not be tried first while that lasts; it stays in the list so
+ *   the site coming back is picked up automatically. animex.click
+ *   has a valid certificate (Cloudflare 403 from this VM; whether
+ *   it serves JSON from an Iranian IP is a phone test). aiofilm.com
+ *   only 301-redirects to click, which OkHttp follows. Every host
+ *   is kept only when it answers real JSON ([HostRotator.jsonOnly]
+ *   gate) — a challenge page or a hijacked domain can never become
+ *   the active host. TLS verification is never bypassed.
  * - Bolbol Jan: only `https://uuploadi.ir`. `www.uuploadi.ir` and
  *   `euploadi.ir` are both dead from here. File hosts are NOT rotated:
  *   each .mp4 lives on one specific `dlN.tcenteri.ir` host (dl1 404s a
@@ -219,7 +225,14 @@ class HostRotator(
   suspend fun fetchText(block: suspend (base: String) -> String): String =
     attemptBases { base ->
       val body = block(base)
-      if (jsonOnly && base != primary && body.firstOrNull { !it.isWhitespace() } != '{') {
+      // fix228: the gate applies to EVERY host, not just mirrors —
+      // with click as the temporary primary, a Cloudflare challenge
+      // page from it must rotate on instead of being parsed as
+      // data. Arrays count as JSON too: the WP country/taxonomy
+      // endpoints answer `[...]`, which the old '{'-only gate
+      // wrongly rejected on every non-primary host.
+      val first = body.firstOrNull { !it.isWhitespace() }
+      if (jsonOnly && first != '{' && first != '[') {
         throw InvalidHostResponseException(base)
       }
       body
@@ -330,10 +343,13 @@ object SourceHostRegistry {
 
   private val animexCandidates =
     listOf(
-      "https://animex.pro",
-      // UNVERIFIED from this VM (Cloudflare 403) — see the file KDoc.
-      // Only tried after the primary fails, only kept on real JSON.
+      // fix228 temporary order — see the file KDoc. pro's server
+      // currently presents another domain's certificate plus a
+      // placeholder; click first, pro kept for its return,
+      // aiofilm last (it only redirects to click).
       "https://animex.click",
+      "https://animex.pro",
+      "https://aiofilm.com",
     )
 
   private val anivaultCandidates =
