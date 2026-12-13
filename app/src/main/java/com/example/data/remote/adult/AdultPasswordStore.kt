@@ -144,7 +144,11 @@ class AdultPasswordStore {
       unlocked = true
       // Fixed password: no expiry, even over an old subscription.
       unlockExpiresAtMs = null
-      assistantToken = null
+      // fix228: keep an existing assistant token — entering the
+      // fixed password after a subscription unlock used to
+      // silently kill adult assistant search until the key was
+      // entered again. A fresh subscription check still
+      // replaces the token; lock() still clears it.
     }
     return ok
   }
