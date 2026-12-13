@@ -10,6 +10,7 @@ import com.example.data.remote.common.fetchTextCancellable
 import com.example.data.remote.streaming.StreamAudioType
 import com.example.data.remote.streaming.StreamLink
 import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.streaming.TitleNormalizer
 import com.example.data.remote.streaming.normalizeQualityLabel
 import java.io.File
 import java.io.IOException
@@ -1144,12 +1145,28 @@ class AnimationApiClient(
       roundRobin(Int.MAX_VALUE, Int.MAX_VALUE)
     }
     val tokens = queryTokens(query)
-    if (tokens.isEmpty()) return out
-    return out.sortedByDescending { item ->
-      val titleTokens =
-        AnimationBlacklist.normalize(item.title).split(' ').toSet()
-      tokens.count { it in titleTokens }
+    if (tokens.isEmpty()) {
+      // fix236: blank search/feed sorts freshest first
+      // (dateless = page median, ordering only); the
+      // per-source caps above kept the mix diverse.
+      val nowSec = System.currentTimeMillis() / 1000L
+      val dates =
+        out.mapNotNull {
+          it.publishedAtUnix?.takeIf { d -> d in 1..nowSec + 86_400L }
+        }.sorted()
+      if (dates.isEmpty()) return out
+      val median = dates[dates.size / 2]
+      return out.sortedByDescending {
+        it.publishedAtUnix?.takeIf { d -> d in 1..nowSec + 86_400L }
+          ?: median
+      }
     }
+    // fix236: typed search — relevance, then freshness.
+    return TitleNormalizer.rankByRelevanceThenFreshness(
+      out,
+      score = { TitleNormalizer.score(query, it.title) },
+      dateEpochSec = { it.publishedAtUnix },
+    )
   }
 
 
