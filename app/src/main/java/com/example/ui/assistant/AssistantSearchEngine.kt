@@ -82,20 +82,37 @@ class AssistantSearchEngine(
         Attempt("", genres, plan.year, status),
       ).distinct()
     var relaxed = false
-    for (attempt in attempts) {
-      if (attempt.query.isBlank() && attempt.genres.isEmpty() &&
-        attempt.year == null && attempt.status == null
+    // fix227: if EVERY attempt errored, that is a network failure
+    // ("search could not reach the sources"), not "nothing found".
+    var attempted = 0
+    var errored = 0
+    for ((index, attempt) in attempts.withIndex()) {
+      // The first blank attempt still runs: an empty query means
+      // browse (newest / most popular), in source order.
+      if (index > 0 && attempt.query.isBlank() &&
+        attempt.genres.isEmpty() && attempt.year == null &&
+        attempt.status == null
       ) {
         continue
       }
+      attempted++
       val items = fetchAnime(attempt, plan)
+      if (items == null) {
+        errored++
+        relaxed = true
+        continue
+      }
       val cards = rankAnime(items, plan, AssistantSection.ANIME)
       if (cards.isNotEmpty()) {
         return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
       }
       relaxed = true
     }
-    return Outcome(emptyList(), nearestOnly = true)
+    return Outcome(
+      emptyList(),
+      nearestOnly = true,
+      failed = attempted > 0 && errored == attempted,
+    )
   }
 
   private data class Attempt(
@@ -105,7 +122,8 @@ class AssistantSearchEngine(
     val status: String?,
   )
 
-  private suspend fun fetchAnime(attempt: Attempt, plan: AssistantPlan): List<Anime> {
+  /** Null on a source error (distinct from a successful empty page). */
+  private suspend fun fetchAnime(attempt: Attempt, plan: AssistantPlan): List<Anime>? {
     val sort =
       when (plan.sort?.uppercase()) {
         "RATING", "POPULAR" -> listOf("SCORE_DESC")
@@ -133,7 +151,7 @@ class AssistantSearchEngine(
       }
     return when (result) {
       is NetworkResult.Success -> result.data.items
-      is NetworkResult.Error -> emptyList()
+      is NetworkResult.Error -> null
     }
   }
 
@@ -210,21 +228,30 @@ class AssistantSearchEngine(
     if (results.isEmpty()) {
       results = probeData.results
     }
+    var fallbackFailed = false
     if (plan.query.isNotBlank() && genreTags.isEmpty() &&
       brandNames.isEmpty() && studioNames.isEmpty()
     ) {
       // Same second phase as the adults search tab: the six
       // fallback sources append their episode rows.
       val fallbacks =
-        runCatching {
+        try {
           animeRepository.searchHentaiFallbacks(plan.query, results)
-        }.getOrDefault(emptyList())
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          fallbackFailed = true
+          emptyList()
+        }
       results = results + fallbacks
     }
     val cards = rankAnime(results, plan, AssistantSection.HENTAI)
     return Outcome(
       cards,
       nearestOnly = relaxed || (cards.isNotEmpty() && !isExact(plan, cards)),
+      // fix227: catalog gave nothing and the fallback sources
+      // could not be reached either — a failure, not no-results.
+      failed = cards.isEmpty() && fallbackFailed,
     )
   }
 
@@ -256,13 +283,17 @@ class AssistantSearchEngine(
           emptySet<String>()) to emptySet<AdultChannelOption>(),
       ).distinct()
     var relaxed = false
-    for ((triple, attemptChannels) in attempts) {
+    var attempted = 0
+    var errored = 0
+    for ((index, attempt) in attempts.withIndex()) {
+      val (triple, attemptChannels) = attempt
       val (query, genres, countries) = triple
-      if (query.isBlank() && genres.isEmpty() && countries.isEmpty() &&
-        attemptChannels.isEmpty()
+      if (index > 0 && query.isBlank() && genres.isEmpty() &&
+        countries.isEmpty() && attemptChannels.isEmpty()
       ) {
         continue
       }
+      attempted++
       val result =
         animeRepository.searchSexVideoCatalog(
           query = query,
@@ -270,15 +301,24 @@ class AssistantSearchEngine(
           countries = countries,
           channels = attemptChannels,
         )
-      val items =
-        (result as? NetworkResult.Success)?.data?.results.orEmpty()
+      val success = result as? NetworkResult.Success
+      if (success == null) {
+        errored++
+        relaxed = true
+        continue
+      }
+      val items = success.data.results
       val cards = rankAnime(items, plan, AssistantSection.SEX_VIDEO)
       if (cards.isNotEmpty()) {
         return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
       }
       relaxed = true
     }
-    return Outcome(emptyList(), nearestOnly = true)
+    return Outcome(
+      emptyList(),
+      nearestOnly = true,
+      failed = attempted > 0 && errored == attempted,
+    )
   }
 
   // ---------- ANIMATION ----------
@@ -304,12 +344,16 @@ class AssistantSearchEngine(
         ),
       ).distinct()
     var relaxed = false
-    for ((query, selected, attemptChannels) in attempts) {
-      if (query.isBlank() && selected.isEmpty() &&
+    var attempted = 0
+    var errored = 0
+    for ((index, attempt) in attempts.withIndex()) {
+      val (query, selected, attemptChannels) = attempt
+      if (index > 0 && query.isBlank() && selected.isEmpty() &&
         attemptChannels.isEmpty()
       ) {
         continue
       }
+      attempted++
       val result =
         animeRepository.searchAnimationCatalog(
           query = query,
@@ -317,15 +361,24 @@ class AssistantSearchEngine(
           page = 1,
           channels = attemptChannels,
         )
-      val items =
-        (result as? NetworkResult.Success)?.data?.results.orEmpty()
+      val success = result as? NetworkResult.Success
+      if (success == null) {
+        errored++
+        relaxed = true
+        continue
+      }
+      val items = success.data.results
       val cards = rankAnime(items, plan, AssistantSection.ANIMATION)
       if (cards.isNotEmpty()) {
         return Outcome(cards, nearestOnly = relaxed || !isExact(plan, cards))
       }
       relaxed = true
     }
-    return Outcome(emptyList(), nearestOnly = true)
+    return Outcome(
+      emptyList(),
+      nearestOnly = true,
+      failed = attempted > 0 && errored == attempted,
+    )
   }
 
   private suspend fun resolveAnimationOptions(
@@ -397,21 +450,37 @@ class AssistantSearchEngine(
         ComicFilters(genres = genreOptions, sort = sort),
       ).distinct()
     var relaxed = false
-    for (filters in attempts) {
-      if (filters.query.isBlank() && filters.genres.isEmpty() &&
-        filters.status == null
+    var attempted = 0
+    var errored = 0
+    for ((index, filters) in attempts.withIndex()) {
+      if (index > 0 && filters.query.isBlank() &&
+        filters.genres.isEmpty() && filters.status == null
       ) {
         continue
       }
+      attempted++
       val result = comicRepository.search(filters, page = 1)
-      val items =
-        (result as? NetworkResult.Success)?.data?.items.orEmpty()
+      val success = result as? NetworkResult.Success
+      if (success == null) {
+        errored++
+        relaxed = true
+        continue
+      }
+      val items = success.data.items
       val excluded =
         plan.excludeTitles.map { normalize(it) }.toSet()
+      // fix227: an empty query keeps the source order (newest /
+      // most popular); only a real query re-ranks by similarity.
+      val ordered =
+        if (plan.query.isBlank()) {
+          items.filter { normalize(it.title) !in excluded }
+        } else {
+          items
+            .filter { normalize(it.title) !in excluded }
+            .sortedByDescending { similarity(plan.query, it.title) }
+        }
       val cards =
-        items
-          .filter { normalize(it.title) !in excluded }
-          .sortedByDescending { similarity(plan.query, it.title) }
+        ordered
           .take(plan.limit)
           .map { AssistantCard.ComicCard(it) }
       if (cards.isNotEmpty()) {
@@ -422,7 +491,11 @@ class AssistantSearchEngine(
       }
       relaxed = true
     }
-    return Outcome(emptyList(), nearestOnly = true)
+    return Outcome(
+      emptyList(),
+      nearestOnly = true,
+      failed = attempted > 0 && errored == attempted,
+    )
   }
 
   private suspend fun resolveComicGenres(
@@ -517,6 +590,14 @@ class AssistantSearchEngine(
       val filtered =
         pool.filter { (it.episodesCount ?: Int.MAX_VALUE) <= max }
       if (filtered.isNotEmpty()) pool = filtered
+    }
+    // fix227: an empty query (newest / most popular) keeps the
+    // source order exactly; score-sorting it scrambled the
+    // newest-first / popular-first list the source returned.
+    if (plan.query.isBlank()) {
+      return pool
+        .take(plan.limit)
+        .map { AssistantCard.AnimeCard(it, section) }
     }
     val scored =
       pool.map { anime ->
