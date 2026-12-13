@@ -304,6 +304,21 @@ fun AssistantScreen(
               color = MangaMuted,
               style = MaterialTheme.typography.bodyMedium,
             )
+            Spacer(Modifier.width(12.dp))
+            // fix228: cancel a stuck turn (the wait could reach
+            // ~105 s with no way out but clearing the chat).
+            Text(
+              text = stringResource(R.string.action_cancel),
+              color = MangaRed,
+              style = MaterialTheme.typography.bodyMedium,
+              modifier =
+                Modifier
+                  .clip(RoundedCornerShape(50))
+                  .border(1.dp, MangaRed.copy(alpha = 0.6f),
+                    RoundedCornerShape(50))
+                  .clickable { viewModel.cancelTurn() }
+                  .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
           }
         }
       }
