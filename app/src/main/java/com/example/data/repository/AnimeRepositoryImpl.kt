@@ -17,6 +17,7 @@ import com.example.data.remote.adult.HentaiMamaApiClient
 import com.example.data.remote.adult.HentaiPlayApiClient
 import com.example.data.remote.adult.HentaigasmApiClient
 import com.example.data.remote.adult.OppaiStreamApiClient
+import com.example.data.remote.adult.fetchDetailsWithoutCatalog
 import com.example.data.remote.adult.SexVideoApiClient
 import com.example.data.remote.adult.SexVideoResolver
 import com.example.data.remote.adult.WatchHentaiApiClient
@@ -56,11 +57,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 class AnimeRepositoryImpl(
-  private val titleMappingDao: TitleMappingDao,
+  // fix228: internal — AnimeRepositoryHomeFallback reads the
+  // saved titles for the details rescue through this.
+  internal val titleMappingDao: TitleMappingDao,
   private val streamingFallbackResolver: StreamingFallbackResolver = StreamingFallbackResolver(),
   // 1.0.2: new — "broken link" reports. Wiring (MainShell.kt,
   // PlayerActivity.kt) must pass database.brokenLinkReportDao(); see NOTES.md.
@@ -73,7 +75,9 @@ class AnimeRepositoryImpl(
   // as filmjooApiClient above: MainShell passes the real clients and
   // search merges them; without them search is source-less.
   internal val animexApiClient: AnimexApiClient? = null,
-  private val bolbolJanClient: BolbolJanClient? = null,
+  // fix228: internal (like animexApiClient) — the home/browse
+  // fallback extensions live in AnimeRepositoryHomeFallback.
+  internal val bolbolJanClient: BolbolJanClient? = null,
   // fix213: AniVault joins the details-page episode union as a
   // proven-episode probe (see enrichNormalEpisodes). Same
   // nullable-optional pattern; MainShell wires it with a long
@@ -83,8 +87,8 @@ class AnimeRepositoryImpl(
   // watchlist / history row (see [legacyDetails]). Null when the caller
   // does not provide one; legacy details then fall back to title
   // mappings only, and to NotFound when there is no title anywhere.
-  private val watchlistDao: WatchlistDao? = null,
-  private val continueWatchingDao: ContinueWatchingDao? = null,
+  internal val watchlistDao: WatchlistDao? = null,
+  internal val continueWatchingDao: ContinueWatchingDao? = null,
   // 1.0.17: adults section. Same nullable-optional pattern as the
   // other source clients: MainShell passes the real clients; without
   // them the adult functions degrade (see [adultResolver]) instead of
@@ -275,9 +279,13 @@ class AnimeRepositoryImpl(
       }
     }
     val client = animexApiClient
-      ?: return NetworkResult.Error(
+    if (client == null) {
+      // fix228: no Animex wired — Bolbol rows or the old error.
+      bolbolHomeFeeds()?.let { return NetworkResult.Success(it) }
+      return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
+    }
     // All five fetches run in parallel and fail independently: one dead
     // section must not fail the home screen. The whole call fails only
     // when ALL sections fail.
@@ -389,13 +397,6 @@ class AnimeRepositoryImpl(
         sections.airing,
         sections.completed,
       )
-    if (results.none { it is NetworkResult.Success }) {
-      val firstError = results.firstOrNull { it is NetworkResult.Error } as? NetworkResult.Error
-      return firstError
-        ?: NetworkResult.Error(
-          NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
-        )
-    }
     val feeds =
       sourceHomeFeeds(
         home = sections.home,
@@ -404,8 +405,87 @@ class AnimeRepositoryImpl(
         airing = sections.airing,
         completed = sections.completed,
       )
-    cachedHomeFeeds = feeds
-    cachedHomeFeedsAtMs = System.currentTimeMillis()
+    if (results.all { it is NetworkResult.Success }) {
+      // Healthy Animex: zero fallback work, and only this full
+      // result is cached (the cache comment always promised that;
+      // a partial result used to be cached too, pinning its empty
+      // rows for the whole TTL).
+      cachedHomeFeeds = feeds
+      cachedHomeFeedsAtMs = System.currentTimeMillis()
+      return NetworkResult.Success(feeds)
+    }
+    // fix228: at least one section errored — fill ONLY the rows
+    // whose section died, from the Bolbol catalog, beside (never
+    // instead of) whatever Animex did answer. The merged result
+    // is NOT cached: the next load retries Animex first, so its
+    // return is seen immediately.
+    val fallback = bolbolHomeFeeds()
+    if (fallback != null) {
+      val merged =
+        feeds.copy(
+          trending =
+            if (sections.home is NetworkResult.Error) {
+              fallback.trending
+            } else {
+              feeds.trending
+            },
+          latest =
+            if (sections.home is NetworkResult.Error) {
+              fallback.latest
+            } else {
+              feeds.latest
+            },
+          topRated =
+            if (sections.topRated is NetworkResult.Error) {
+              fallback.topRated
+            } else {
+              feeds.topRated
+            },
+          weekly =
+            if (sections.schedule is NetworkResult.Error) {
+              fallback.weekly
+            } else {
+              feeds.weekly
+            },
+          airing =
+            if (sections.airing is NetworkResult.Error) {
+              fallback.airing
+            } else {
+              feeds.airing
+            },
+          completed =
+            if (sections.completed is NetworkResult.Error) {
+              fallback.completed
+            } else {
+              feeds.completed
+            },
+          featured =
+            if (sections.home is NetworkResult.Error) {
+              fallback.featured
+            } else {
+              feeds.featured
+            },
+        )
+      val anyRow =
+        listOf(
+          merged.trending, merged.latest, merged.topRated,
+          merged.weekly, merged.airing, merged.completed,
+        ).any { it.isNotEmpty() }
+      if (anyRow) {
+        onPartial?.invoke(merged)
+        return NetworkResult.Success(merged)
+      }
+    }
+    if (results.none { it is NetworkResult.Success }) {
+      val firstError = results.firstOrNull { it is NetworkResult.Error } as? NetworkResult.Error
+      return firstError
+        ?: NetworkResult.Error(
+          NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+        )
+    }
+    // Partial Animex success and no fallback catalog: the answered
+    // rows stand, the dead rows stay empty (retry in the UI), and
+    // nothing is cached so the next load retries the dead sections.
     return NetworkResult.Success(feeds)
   }
 
@@ -455,9 +535,6 @@ class AnimeRepositoryImpl(
     // compatibility; browse is fetched fresh on every call (no page
     // cache in the repository).
     val client = animexApiClient
-      ?: return NetworkResult.Error(
-        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
-      )
     // Animex has no popularity/trending sort: SCORE_DESC /
     // POPULARITY_DESC -> rating, START_DATE_DESC / TRENDING_DESC ->
     // latest (the closest server sorts). An unknown sort value falls
@@ -488,15 +565,36 @@ class AnimeRepositoryImpl(
     // deeper in the catalogue (Amin's vc81 bug), so these go
     // through the full intersection scan below.
     if (includedGenres.size > 1 || excludedGenres.isNotEmpty()) {
-      return browseGenreIntersection(
-        client = client,
-        sort = animexSort,
-        airing = airing,
-        year = seasonYear,
-        includedGenres = includedGenres,
-        excludedGenres = excludedGenres,
-        page = page,
-        forceRefresh = forceRefresh,
+      if (client == null) {
+        return bolbolBrowseResult(
+          sort, status, includedGenres, excludedGenres, seasonYear, page,
+        )
+      }
+      val intersection =
+        browseGenreIntersection(
+          client = client,
+          sort = animexSort,
+          airing = airing,
+          year = seasonYear,
+          includedGenres = includedGenres,
+          excludedGenres = excludedGenres,
+          page = page,
+          forceRefresh = forceRefresh,
+        )
+      // fix228: a dead Animex scan falls back to the same AND over
+      // the Bolbol catalog; the fallback page is never cached under
+      // the Animex key, so Animex's return is not masked.
+      return if (intersection is NetworkResult.Error) {
+        bolbolBrowseResult(
+          sort, status, includedGenres, excludedGenres, seasonYear, page,
+        ).takeIf { it is NetworkResult.Success } ?: intersection
+      } else {
+        intersection
+      }
+    }
+    if (client == null) {
+      return bolbolBrowseResult(
+        sort, status, includedGenres, excludedGenres, seasonYear, page,
       )
     }
     // 1.0.88: brief page cache (see browsePageCache) — section
@@ -537,9 +635,64 @@ class AnimeRepositoryImpl(
         }
         NetworkResult.Success(paged)
       }
-      is NetworkResult.Error -> result
+      // fix228: same fallback as the multi-genre path above.
+      is NetworkResult.Error ->
+        bolbolBrowseResult(
+          sort, status, includedGenres, excludedGenres, seasonYear, page,
+        ).takeIf { it is NetworkResult.Success } ?: result
     }
   }
+
+  /** fix228: one Bolbol browse page as a result (error = no catalog). */
+  private suspend fun bolbolBrowseResult(
+    sort: List<String>,
+    status: String?,
+    includedGenres: List<String>,
+    excludedGenres: List<String>,
+    seasonYear: Int?,
+    page: Int,
+    countries: List<String> = emptyList(),
+    countryExclude: Boolean = false,
+  ): NetworkResult<PagedAnimeResult> =
+    bolbolBrowse(
+      sort = sort,
+      status = status,
+      includedGenres = includedGenres,
+      excludedGenres = excludedGenres,
+      year = seasonYear,
+      page = page,
+      countries = countries,
+      countryExclude = countryExclude,
+    )?.let { NetworkResult.Success(it) }
+      ?: NetworkResult.Error(
+        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+      )
+
+  /**
+   * fix228: country-filter fallback — called by the search screen
+   * only after the Animex WP country endpoint already errored, so
+   * the healthy path pays nothing. The Bolbol index carries a
+   * countries list per post, so the same ANY-of / NONE-of country
+   * rule plus genre/status/year runs over the local catalog.
+   */
+  override suspend fun browseCountryFallback(
+    countries: List<String>,
+    countryExclude: Boolean,
+    genres: List<String>,
+    status: String?,
+    seasonYear: Int?,
+    page: Int,
+  ): NetworkResult<PagedAnimeResult> =
+    bolbolBrowseResult(
+      sort = listOf("START_DATE_DESC"),
+      status = status,
+      includedGenres = genres,
+      excludedGenres = emptyList(),
+      seasonYear = seasonYear,
+      page = page,
+      countries = countries,
+      countryExclude = countryExclude,
+    )
 
   /**
    * 1.0.81: the multi-genre AND. Fetches page 1 (50 items, the
@@ -817,7 +970,26 @@ class AnimeRepositoryImpl(
       }
     val filtered =
       if (includedGenres.isEmpty()) yearFiltered
-      else {
+      else if (animexHits == null) {
+        // fix228: Animex did not answer, so genre enrichment (an
+        // Animex lookup) cannot run and a card whose genres stay
+        // UNKNOWN (Filmjoo hits carry none) must not be dropped
+        // for data nobody could fetch — only a card with known,
+        // non-matching genres is excluded. Bolbol hits carry real
+        // genres and are still filtered strictly.
+        yearFiltered.filter { anime ->
+          val usableNorms =
+            anime.genres.map(::normalizeGenreName)
+              .filter { it !in GENERIC_GENRE_NAMES }
+              .toSet()
+          // Alias-aware: Bolbol spells some genres differently
+          // (معمایی on Animex, رازآلود on Bolbol).
+          usableNorms.isEmpty() ||
+            includedGenres.all { selected ->
+              bolbolGenreNormsFor(selected).any { it in usableNorms }
+            }
+        }
+      } else {
         val selectedNorms = includedGenres.map(::normalizeGenreName).toSet()
         enrichSearchGenres(yearFiltered, animexHits.orEmpty())
           .filter { anime ->
@@ -825,7 +997,9 @@ class AnimeRepositoryImpl(
             selectedNorms.all { it in norms }
           }
       }
-    if (filtered.isNotEmpty()) {
+    // fix228: a merge Animex never joined is not cached — replaying
+    // it after Animex returns would hide its hits for the TTL.
+    if (filtered.isNotEmpty() && animexHits != null) {
       storeCached(searchResultCache, searchCacheKey, filtered)
     }
     // Page > 1 repeats the same merge (sources are cheap; dedupe within
@@ -953,39 +1127,6 @@ class AnimeRepositoryImpl(
         episodesCount = result.episodesAired,
         seasonYear = result.year,
         coverImageUrl = result.poster,
-      )
-    }
-  }
-
-  /** Bolbol Jan search over the downloaded index (best-match first). */
-  private suspend fun searchBolbol(query: String): List<Anime>? {
-    val client = bolbolJanClient ?: return null
-    val hits =
-      try {
-        client.searchIndex(query)
-      } catch (e: CancellationException) {
-        throw e
-      } catch (_: Exception) {
-        return null
-      }.take(MAX_SEARCH_HITS_PER_SOURCE)
-    return hits.mapNotNull { entry ->
-      // postId is a Long in the index; the id scheme only fits post ids
-      // below 1_000_000 — anything larger cannot be encoded and is
-      // dropped rather than truncated into a colliding id.
-      val postId = entry.postId
-      if (postId < 1 || postId > 999_999) return@mapNotNull null
-      val display = entry.faTitle.takeIf { it.isNotBlank() } ?: entry.title
-      Anime(
-        id = SourceIds.bolbolDomainId(postId.toInt()),
-        romajiTitle = entry.title.takeIf { it.isNotBlank() } ?: display,
-        englishTitle = entry.title.takeIf { it.isNotBlank() },
-        displayTitle = display,
-        synonyms =
-          listOf(entry.faTitle, entry.normalizedTitle)
-            .filter { it.isNotBlank() && it != entry.title && it != display },
-        // fix215/218: genres + thumb.
-        genres = entry.genres,
-        coverImageUrl = bolbolPosterUrl(entry.thumb),
       )
     }
   }
@@ -1464,7 +1605,8 @@ class AnimeRepositoryImpl(
     // 1.0.10: dispatch on the id's source. `forceRefresh` is accepted
     // for signature compatibility; details are fetched fresh on every
     // call (no per-item cache in the repository).
-    return when (SourceIds.kindOf(animeId)) {
+    val kind = SourceIds.kindOf(animeId)
+    val result = when (kind) {
       SourceIds.SourceKind.FILMJOO -> filmjooDetails(animeId)
       SourceIds.SourceKind.ANIMEX ->
         animexDetails(
@@ -1472,9 +1614,22 @@ class AnimeRepositoryImpl(
             ?: return NetworkResult.Error(NetworkFailure.NotFound())
         )
       SourceIds.SourceKind.BOLBOL_JAN -> bolbolDetails(animeId)
-      SourceIds.SourceKind.HANIME ->
-        adultResolver?.fetchDetails(animeId)
-          ?: NetworkResult.Error(NetworkFailure.NotFound())
+      SourceIds.SourceKind.HANIME -> {
+        val resolver = adultResolver
+        if (resolver == null) {
+          NetworkResult.Error(NetworkFailure.NotFound())
+        } else {
+          when (val result = resolver.fetchDetails(animeId)) {
+            is NetworkResult.Success -> result
+            // fix228: catalog down but the title is known
+            // from library/history — open the known card.
+            is NetworkResult.Error ->
+              legacyTitlesFor(animeId).firstOrNull()
+                ?.let { resolver.fetchDetailsWithoutCatalog(animeId, it) }
+                ?: result
+          }
+        }
+      }
       // 1.0.59: a hentai fallback id (minted by the multi-source
       // search) opens from the fallback registry, same resolver.
       SourceIds.SourceKind.HENTAI_FALLBACK,
@@ -1487,6 +1642,20 @@ class AnimeRepositoryImpl(
       SourceIds.SourceKind.LEGACY_ANILIST -> legacyDetails(animeId)
       null -> NetworkResult.Error(NetworkFailure.NotFound())
     }
+    // fix228: a normal-source details error (Animex down, dead
+    // slug/post) is rescued from the saved titles through another
+    // source when identity is proven — continue-watching and
+    // watchlist rows keep opening. Adult/legacy errors stand.
+    if (result is NetworkResult.Error && kind != null &&
+      (
+        kind == SourceIds.SourceKind.FILMJOO ||
+          kind == SourceIds.SourceKind.ANIMEX ||
+          kind == SourceIds.SourceKind.BOLBOL_JAN
+        )
+    ) {
+      return rescueDetailsFromSavedTitle(animeId, kind, result)
+    }
+    return result
   }
 
   override suspend fun borrowSexVideoPoster(animeId: Int): String? {
@@ -2108,9 +2277,14 @@ class AnimeRepositoryImpl(
         is NetworkResult.Error -> return detailsResult
       }
     val queryGenres = usableGenres(base)
-    if (queryGenres.isEmpty()) return NetworkResult.Success(emptyList())
+    if (queryGenres.isEmpty()) {
+      // fix228: no genre data from the details or Animex — the
+      // Bolbol identity hit may still carry the genres.
+      return NetworkResult.Success(bolbolSimilar(base, queryGenres))
+    }
     val baseGenreNorms = queryGenres.map(::normalizeGenreName).toSet()
-    val client = animexApiClient ?: return NetworkResult.Success(emptyList())
+    val client = animexApiClient
+      ?: return NetworkResult.Success(bolbolSimilar(base, queryGenres))
     // One top-rated page per base genre, in parallel — a failing genre
     // contributes nothing instead of failing the whole lookup.
     val pages =
@@ -2133,8 +2307,17 @@ class AnimeRepositoryImpl(
         }
       } catch (t: Throwable) {
         if (t is CancellationException) throw t
-        return NetworkResult.Success(emptyList())
+        return NetworkResult.Success(bolbolSimilar(base, queryGenres))
       }
+    // fix228: every genre page errored (Animex down) — same
+    // shared-genre ranking over the Bolbol catalog instead of an
+    // empty tab. A healthy-but-empty Animex answer stays empty.
+    val answeredPages = pages.filterNotNull()
+    if (answeredPages.isNotEmpty() &&
+      answeredPages.all { it is NetworkResult.Error }
+    ) {
+      return NetworkResult.Success(bolbolSimilar(base, queryGenres))
+    }
     val baseForms = titleForms(base)
     val scored =
       pages
@@ -2164,80 +2347,6 @@ class AnimeRepositoryImpl(
         .distinctBy { TitleNormalizer.normalizeSearchText(it.first.displayTitle) }
         .map { it.first }
     return NetworkResult.Success(scored.take(MAX_SIMILAR_ANIME))
-  }
-
-  /**
-   * 1.0.34: the base genres for [getSimilarAnime], as the server
-   * spells them (Persian, e.g. "اکشن") — the details' own genres when
-   * the source reported any, otherwise resolved through Animex (see
-   * [resolveAnimexGenres]). Generic tags carry no signal and are
-   * dropped. Empty means "no genre data anywhere": the Similar tab
-   * stays empty rather than guessing.
-   */
-  private suspend fun usableGenres(base: Anime): List<String> {
-    val direct =
-      base.genres
-        .map { it.trim() }
-        .filter { it.isNotBlank() && normalizeGenreName(it) !in GENERIC_GENRE_NAMES }
-        .distinct()
-    if (direct.isNotEmpty()) return direct
-    return resolveAnimexGenres(base)
-  }
-
-  /**
-   * 1.0.34: resolve the base title's genres through Animex when the
-   * details carry none (Filmjoo/AniVault). Search by the cleaned
-   * title, take the first hit whose title is the same title in any
-   * script ([TitleNormalizer.isDuplicate]), then read its genres from
-   * the item details. Nothing matched, or any failure, is an empty
-   * list — never a guessed genre.
-   */
-  internal suspend fun resolveAnimexGenres(
-    base: Anime,
-    keepGeneric: Boolean = false,
-  ): List<String> {
-    val client = animexApiClient ?: return emptyList()
-    val queries =
-      listOf(base.displayTitle, base.romajiTitle, base.englishTitle)
-        .mapNotNull { it?.takeIf { title -> title.isNotBlank() } }
-        .map { TitleCleaner.cleanTitleForDisplay(it) }
-        .filter { it.isNotBlank() }
-        .distinct()
-    for (query in queries) {
-      val hits =
-        try {
-          client.search(query)
-        } catch (t: Throwable) {
-          if (t is CancellationException) throw t
-          continue
-        }
-      val best =
-        hits.firstOrNull { hit ->
-          listOf(base.displayTitle, base.romajiTitle, base.englishTitle).any { baseTitle ->
-            baseTitle != null &&
-              (
-                TitleNormalizer.isDuplicate(hit.title, baseTitle) ||
-                  (
-                    hit.titleFa.isNotBlank() &&
-                      TitleNormalizer.isDuplicate(hit.titleFa, baseTitle)
-                  )
-              )
-          }
-        } ?: continue
-      val details = client.fetchItemDetails(best.id)
-      if (details is NetworkResult.Success) {
-        val genres =
-          details.data.genres
-            .map { it.trim() }
-            .filter {
-              it.isNotBlank() &&
-                (keepGeneric || normalizeGenreName(it) !in GENERIC_GENRE_NAMES)
-            }
-            .distinct()
-        if (genres.isNotEmpty()) return genres
-      }
-    }
-    return emptyList()
   }
 
   /**
@@ -2365,13 +2474,13 @@ class AnimeRepositoryImpl(
    * forms: a Persian display and a Latin romaji are the same title in
    * two scripts, and the gate must be able to match on either.
    */
-  private data class TitleForm(
+  internal data class TitleForm(
     val cleanNorm: String,
     val rawNorm: String,
     val tokens: Set<String>,
   )
 
-  private fun titleForms(anime: Anime): List<TitleForm> =
+  internal fun titleForms(anime: Anime): List<TitleForm> =
     listOf(anime.displayTitle, anime.romajiTitle, anime.englishTitle)
       .mapNotNull { it?.takeIf { title -> title.isNotBlank() } }
       .map { raw ->
@@ -2388,7 +2497,7 @@ class AnimeRepositoryImpl(
       .filter { it.cleanNorm.isNotBlank() }
       .distinctBy { it.cleanNorm }
 
-  private fun isRelativeTitlePair(base: TitleForm, hit: TitleForm): Boolean {
+  internal fun isRelativeTitlePair(base: TitleForm, hit: TitleForm): Boolean {
     if (hit.cleanNorm == base.cleanNorm) {
       // Same base name: only a real season distinction makes it
       // a relative (a different season entry), not the same title
@@ -2411,7 +2520,7 @@ class AnimeRepositoryImpl(
    * a title cannot be recovered from the mediaId alone and none is
    * invented.
    */
-  private suspend fun filmjooDetails(domainId: Int): NetworkResult<Anime> {
+  internal suspend fun filmjooDetails(domainId: Int): NetworkResult<Anime> {
     val client = filmjooApiClient
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
@@ -2678,7 +2787,7 @@ class AnimeRepositoryImpl(
    * a missing extras fetch leaves the Anime exactly as the item mapping
    * built it, and the details UI hides both sections then).
    */
-  private suspend fun animexDetails(animexId: Int): NetworkResult<Anime> {
+  internal suspend fun animexDetails(animexId: Int): NetworkResult<Anime> {
     val client = animexApiClient
       ?: return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
@@ -2766,112 +2875,6 @@ class AnimeRepositoryImpl(
         characters = extras?.characters.orEmpty().ifEmpty { base.characters },
       )
     )
-  }
-
-  /**
-   * 1.0.10: Bolbol Jan details — `fetchPostDetails` (title/thumb/year/
-   * imdb/genres + episode list parsed from post-page links). No
-   * synopsis: the post details carry none, so the description stays
-   * null rather than guessed.
-   */
-  private suspend fun bolbolDetails(domainId: Int): NetworkResult<Anime> {
-    val client = bolbolJanClient
-      ?: return NetworkResult.Error(
-        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
-      )
-    val postId = SourceIds.bolbolPostId(domainId)
-      ?: return NetworkResult.Error(NetworkFailure.NotFound())
-    return when (val result = client.fetchPostDetails(postId)) {
-      is NetworkResult.Success -> {
-        val details = result.data
-        val display = details.faTitle.takeIf { it.isNotBlank() } ?: details.title
-        val episodes =
-          details.episodes
-            .distinctBy { it.season to it.number }
-            .filter { it.number > 0 }
-            .sortedWith(compareBy({ it.season }, { it.number }))
-            .map { ref ->
-              Episode(
-                animeId = domainId,
-                episodeNumber = ref.number,
-                title = "",
-                seasonNumber = ref.season,
-              )
-            }
-        NetworkResult.Success(
-          Anime(
-            id = domainId,
-            romajiTitle = details.title.takeIf { it.isNotBlank() } ?: display,
-            englishTitle = details.title.takeIf { it.isNotBlank() },
-            displayTitle = display,
-            synonyms =
-              listOf(details.faTitle, details.title)
-                .filter { it.isNotBlank() && it != display },
-            seasonYear = details.year,
-            averageScore = details.imdbRate?.let { (it * 10).toInt().coerceIn(0, 100) },
-            genres = details.genres,
-            coverImageUrl = details.thumb,
-            episodesCount = episodes.size.takeIf { it > 0 },
-            episodes = episodes,
-          )
-        )
-      }
-      is NetworkResult.Error -> result
-    }
-  }
-
-  /**
-   * 1.0.10: legacy details (positive id — an old watchlist/history row
-   * from the AniList era). The title is looked up from the watchlist
-   * row, the history row and the user's title mappings, then
-   * source-searched; the matched source Anime (its negative id) is
-   * returned. No title anywhere -> Error NotFound (nothing is
-   * invented). A source-search error is returned as-is — "sources
-   * unreachable" is not "not found".
-   */
-  private suspend fun legacyDetails(animeId: Int): NetworkResult<Anime> {
-    val titles = legacyTitlesFor(animeId)
-    if (titles.isEmpty()) return NetworkResult.Error(NetworkFailure.NotFound())
-    for (query in titles.take(MAX_LEGACY_TITLE_CANDIDATES)) {
-      when (val result = searchAnime(query = query, page = 1)) {
-        is NetworkResult.Success -> {
-          val first = result.data.items.firstOrNull() ?: continue
-          return NetworkResult.Success(first)
-        }
-        is NetworkResult.Error -> return result
-      }
-    }
-    return NetworkResult.Error(NetworkFailure.NotFound())
-  }
-
-  /**
-   * Titles known for a legacy anime, best first: the user's own
-   * mappings (preferred source query, English, Romaji, Persian), then
-   * the watchlist row (English, Romaji, display title), then the
-   * history row's title. A DAO failure degrades to "that row has no
-   * title" — a dead DAO must not fail the details call.
-   */
-  private suspend fun legacyTitlesFor(animeId: Int): List<String> {
-    val watchlist =
-      runCatching { watchlistDao?.getByAnimeId(animeId) }.getOrNull()
-    val mappings =
-      runCatching { titleMappingDao.getForAnime(animeId) }.getOrNull().orEmpty()
-    val historyTitle =
-      runCatching {
-        continueWatchingDao?.observeForAnime(animeId)?.first()?.animeTitle
-      }.getOrNull()
-    return buildList {
-      mappings.forEach { mapping ->
-        mapping.preferredSourceQuery?.takeIf { it.isNotBlank() }?.let(::add)
-        mapping.englishTitle?.takeIf { it.isNotBlank() }?.let(::add)
-        mapping.romajiTitle?.takeIf { it.isNotBlank() }?.let(::add)
-        mapping.persianTitle.takeIf { it.isNotBlank() }?.let(::add)
-      }
-      watchlist?.englishTitle?.takeIf { it.isNotBlank() }?.let(::add)
-      watchlist?.romajiTitle?.takeIf { it.isNotBlank() }?.let(::add)
-      watchlist?.title?.takeIf { it.isNotBlank() }?.let(::add)
-      historyTitle?.takeIf { it.isNotBlank() }?.let(::add)
-    }.distinct()
   }
 
   /**
