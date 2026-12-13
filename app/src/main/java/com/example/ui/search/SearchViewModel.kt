@@ -937,7 +937,19 @@ class SearchViewModel(
             hasNextPage = result.data.hasNextPage,
           ),
         )
-      is NetworkResult.Error -> NetworkResult.Error(result.failure)
+      // fix228: the Animex country endpoint errored (host down) —
+      // the same country/genre/status/year rule over the Bolbol
+      // catalog instead of an error page. Only reached on Error,
+      // so the healthy country path is unchanged.
+      is NetworkResult.Error ->
+        animeRepository.browseCountryFallback(
+          countries = countries.map { it.name },
+          countryExclude = countryExclude,
+          genres = genreNames,
+          status = status,
+          seasonYear = year,
+          page = page,
+        )
     }
   }
 
