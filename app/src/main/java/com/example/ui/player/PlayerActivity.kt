@@ -2336,6 +2336,9 @@ class PlayerActivity : ComponentActivity() {
 
   override fun onPause() {
     super.onPause()
+    // fix229: the up-next countdown must not start the next
+    // episode while the app is in the background.
+    dismissUpNext()
     persistContinueWatchingProgress()
     persistEpisodeProgress()
     if (::exoPlayer.isInitialized) {
