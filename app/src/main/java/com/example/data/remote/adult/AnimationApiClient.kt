@@ -1084,41 +1084,45 @@ class AnimationApiClient(
     aiSelected: Boolean,
   ): List<AnimationItem> {
     val seenIds = HashSet<String>()
-    val seenTitles = HashSet<String>()
-    val seenStrongTitles = HashSet<String>()
+    val keptTitle = HashMap<String, Int>()
+    val keptStrong = HashMap<String, Int>()
     val seriesCounts = HashMap<String, Int>()
     val sourceCounts = HashMap<StreamingSource, Int>()
     val out = ArrayList<AnimationItem>()
     var aiCount = 0
-
     fun tryAdd(
       item: AnimationItem,
       sourceCap: Int,
       aiCap: Int,
     ): Boolean {
+      val idKey = item.source.name + "|" + item.rawId.ifBlank { item.pageUrl }
+      if (idKey in seenIds) return false
+      val tk = AnimationBlacklist.normalize(item.title)
+      val sk = strongTitleKey(item.title)
+      val keptIdx = (if (tk.isNotBlank()) keptTitle[tk] else null)
+        ?: if (sk.length >= 12) keptStrong[sk] else null
+      if (keptIdx != null) {
+        val kept = out[keptIdx]
+        val gift = (listOfNotNull(item.posterUrl) + item.posterAlternates)
+          .filter { it.isNotBlank() && it != kept.posterUrl }
+        if (gift.isNotEmpty()) out[keptIdx] = kept.copy(
+          posterAlternates = (kept.posterAlternates + gift).distinct())
+        return false
+      }
       val sourceCount = sourceCounts[item.source] ?: 0
       if (sourceCount >= sourceCap) return false
       val ai = isAiItem(item)
       if (ai && !aiSelected && aiCount >= aiCap) return false
-      val idKey =
-        item.source.name + "|" + item.rawId.ifBlank { item.pageUrl }
-      if (idKey in seenIds) return false
-      val titleKey = AnimationBlacklist.normalize(item.title)
-      if (titleKey.isNotBlank() && titleKey in seenTitles) return false
-      val strongKey = strongTitleKey(item.title)
-      if (strongKey.length >= 12 && strongKey in seenStrongTitles) {
-        return false
-      }
       val seriesKey =
-        strongKey.split(' ').filter { it.isNotBlank() }
+        sk.split(' ').filter { it.isNotBlank() }
           .take(3).joinToString(" ")
       val seriesCount = seriesCounts[seriesKey] ?: 0
       if (seriesKey.isNotBlank() && seriesCount >= MAX_PER_SERIES) {
         return false
       }
       seenIds.add(idKey)
-      if (titleKey.isNotBlank()) seenTitles.add(titleKey)
-      if (strongKey.length >= 12) seenStrongTitles.add(strongKey)
+      if (tk.isNotBlank()) keptTitle[tk] = out.size
+      if (sk.length >= 12) keptStrong[sk] = out.size
       if (seriesKey.isNotBlank()) {
         seriesCounts[seriesKey] = seriesCount + 1
       }
