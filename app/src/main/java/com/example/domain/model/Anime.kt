@@ -135,6 +135,14 @@ data class Anime(
   val countryOfOrigin: String? = null,
   val coverImageUrl: String? = null,
   val bannerImageUrl: String? = null,
+  /**
+   * fix230: poster URLs for the SAME item from other sources
+   * (duplicate search hits, seed card), in fallback order.
+   * The card tries [coverImageUrl] first and these only after
+   * a real load error, so a dead poster host no longer means
+   * a black card while another source's poster was known.
+   */
+  val posterAlternates: List<String> = emptyList(),
   val accentColorHex: String? = null,
   val nextAiringEpisode: NextAiringInfo? = null,
   val studioName: String? = null,
@@ -156,6 +164,14 @@ data class Anime(
   /** fix209 workB: premium/paid sex video. */
   val isPremium: Boolean = false,
 ) {
+  /** fix230: poster candidates in try-order (cover, alternates, banner). */
+  val posterCandidates: List<String?>
+    get() =
+      (listOf(coverImageUrl) + posterAlternates + listOf(bannerImageUrl))
+        .map { repairStoredPosterUrl(it) }
+        .filterNotNull()
+        .distinct()
+
   val titleCandidates: List<String>
     get() =
       buildList {
