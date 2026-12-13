@@ -524,31 +524,35 @@ fun HomeScreen(
                   }
                 }
 
-                // 1.0.17: adults section — manual-only, password-gated;
-                // it never auto-loads with the normal feeds.
-                AdultsHomeSection(
-                  state = uiState,
-                  onRefreshClick = { viewModel.onAdultsRefreshClicked() },
-                  onOpenAnimeDetails = onOpenAnimeDetails,
-                  adultsTitle = adultsTitle,
-                  adultsNewestTitle = adultsNewestTitle,
-                  sexVideoTitle = sexVideoTitle,
-                  sexVideoNewestTitle = sexVideoNewestTitle,
-                  sexVideoFullVideoTitle = sexVideoFullVideoTitle,
-                  sexVideoBrazzersTitle = sexVideoBrazzersTitle,
-                  parallaxOffset = parallaxOffset,
-                  sharedTransitionScope = sharedTransitionScope,
-                  animatedVisibilityScope = animatedVisibilityScope,
-                  onOpenAdultsSection = { kind -> onNavigateToSection(kind, "") },
-                  comicsTitle = comicsTitle,
-                  animationTitle = animationTitle,
-                  onOpenComicsSection = onOpenComicsSection,
-                  onOpenComicDetails = onOpenComicDetails,
-                )
               }
             }
           }
 
+          // fix228: adults section — manual-only, password-gated;
+          // it never auto-loads with the normal feeds. It sits
+          // OUTSIDE the feed when (loading / feed-error / genre
+          // branches included) so a dead anime feed can never
+          // hide the adults entry; the rows themselves still
+          // render only after the password gate opens.
+          AdultsHomeSection(
+            state = uiState,
+            onRefreshClick = { viewModel.onAdultsRefreshClicked() },
+            onOpenAnimeDetails = onOpenAnimeDetails,
+            adultsTitle = adultsTitle,
+            adultsNewestTitle = adultsNewestTitle,
+            sexVideoTitle = sexVideoTitle,
+            sexVideoNewestTitle = sexVideoNewestTitle,
+            sexVideoFullVideoTitle = sexVideoFullVideoTitle,
+            sexVideoBrazzersTitle = sexVideoBrazzersTitle,
+            parallaxOffset = parallaxOffset,
+            sharedTransitionScope = sharedTransitionScope,
+            animatedVisibilityScope = animatedVisibilityScope,
+            onOpenAdultsSection = { kind -> onNavigateToSection(kind, "") },
+            comicsTitle = comicsTitle,
+            animationTitle = animationTitle,
+            onOpenComicsSection = onOpenComicsSection,
+            onOpenComicDetails = onOpenComicDetails,
+          )
         }
       }
     }
