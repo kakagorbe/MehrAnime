@@ -223,6 +223,10 @@ data class SexVideoSearchOutcome(
 data class SexVideoFeedPage(
   val items: List<Anime>,
   val hasMore: Boolean,
+  // fix234: animation only — the separate newest row (dated
+  // proven-fresh sources, globally date-sorted). Default
+  // empty keeps every sex-video constructor unchanged.
+  val newest: List<Anime> = emptyList(),
 )
 
 /**
