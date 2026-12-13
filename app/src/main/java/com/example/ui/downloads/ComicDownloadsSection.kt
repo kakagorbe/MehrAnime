@@ -41,20 +41,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.DownloadStatus
+import com.example.ui.comic.ComicCoverImage
 import com.example.ui.comic.comicDownloadSizeText
 import com.example.ui.comic.comicDownloadStatusText
 import com.example.ui.home.components.HomeSectionHeader
-import com.example.ui.home.components.rememberPosterPlaceholderPainter
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.theme.LocalMehrColors
 
@@ -299,14 +297,14 @@ private fun ComicDownloadCard(
         shape = RoundedCornerShape(10.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
       ) {
-        val placeholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = item.coverUrl,
+        // fix230: stored cover file first (offline-honest),
+        // then the row URL, then the same item's covers on
+        // the next sources — each only on the previous error.
+        ComicCoverImage(
+          candidates =
+            listOf(item.localCoverUrl, item.coverUrl) +
+              item.coverFallbackUrls,
           contentDescription = item.comicTitle,
-          contentScale = ContentScale.Crop,
-          placeholder = placeholder,
-          error = placeholder,
-          fallback = placeholder,
           modifier = Modifier.fillMaxSize(),
         )
       }
