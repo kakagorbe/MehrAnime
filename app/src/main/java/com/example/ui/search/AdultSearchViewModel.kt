@@ -2147,6 +2147,45 @@ class AdultSearchViewModel(
       is NetworkResult.Error -> {
         if (generation != searchGeneration) return
         if (silent && allResults.isNotEmpty()) return
+        // fix228: the primary catalog is down, but a typed
+        // query can still be answered by the six fallback
+        // sources — run them with no catalog rows to dedupe
+        // against. The unreachable state stays only when
+        // they also come back empty. With a genre pick the
+        // catalog fallback already tried the genre archives;
+        // a brand pick keeps the honest error.
+        if (state.query.isNotBlank() &&
+          state.selectedGenres.isEmpty() &&
+          state.selectedChannels.isEmpty()
+        ) {
+          val fresh =
+            try {
+              animeRepository.searchHentaiFallbacks(
+                query = state.query,
+                hanimeResults = emptyList(),
+              )
+            } catch (e: CancellationException) {
+              throw e
+            } catch (_: Exception) {
+              emptyList()
+            }
+          if (generation != searchGeneration) return
+          if (fresh.isNotEmpty()) {
+            currentTabLoadedAtMs = System.currentTimeMillis()
+            allResults = fresh
+            _uiState.update {
+              it.copy(
+                isLoading = false,
+                isCatalogLoading = false,
+                results = allResults.take(window),
+                hasMoreResults = allResults.size > window,
+                isUnreachable = false,
+                errorKind = AdultSearchErrorKind.NONE,
+              )
+            }
+            return
+          }
+        }
         allResults = emptyList()
         _uiState.update {
           it.copy(
