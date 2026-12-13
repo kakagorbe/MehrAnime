@@ -593,6 +593,9 @@ class AdultResolver(
     forceRefresh: Boolean = false,
     onPartial: ((List<Anime>) -> Unit)? = null,
     onTitlesUpdated: ((List<Anime>) -> Unit)? = null,
+    // fix234: staged snapshots of the separate newest row,
+    // beside the diversity-row snapshots above.
+    onNewestPartial: ((List<Anime>) -> Unit)? = null,
   ): NetworkResult<SexVideoFeedPage> {
     return try {
       val client = animation
@@ -603,13 +606,19 @@ class AdultResolver(
             page,
             forceRefresh,
             onPartial =
-              if (onPartial == null) {
+              if (onPartial == null && onNewestPartial == null) {
                 null
               } else {
                 { partial ->
-                  onPartial(
+                  onPartial?.invoke(
                     registerAnimationItems(
                       partial.items,
+                      saveDisk = false,
+                    ),
+                  )
+                  onNewestPartial?.invoke(
+                    registerAnimationItems(
+                      partial.newest,
                       saveDisk = false,
                     ),
                   )
@@ -623,6 +632,7 @@ class AdultResolver(
             SexVideoFeedPage(
               items = registerAnimationItems(result.data.items),
               hasMore = result.data.hasMore,
+              newest = registerAnimationItems(result.data.newest),
             ),
           )
         is NetworkResult.Error -> NetworkResult.Error(result.failure)
@@ -753,10 +763,32 @@ class AdultResolver(
   internal val animationClient: AnimationApiClient? get() = animation
   internal val watchHentaiClient: WatchHentaiApiClient get() = watchHentai
   internal val hentaiMamaClient: HentaiMamaApiClient? get() = hentaiMama
+  // fix234: newest-pool bridges for AdultCrossFallback.
+  internal val hentaiPlayClient: HentaiPlayApiClient? get() = hentaiPlay
+  internal val hentaiNewestPoolLock = Any()
+  internal var hentaiNewestPoolCache: HentaiNewestPool? = null
+  internal var hentaiNewestPoolCachedAtMs = 0L
+  internal var hentaiNewestPoolTtlMs = 0L
 
-  internal fun registerHentaiWpItems(items: List<AnimationItem>): List<Anime> {
+  internal fun hentaiUrlSlugStem(pageUrl: String): String =
+    urlSlugStem(pageUrl)
+
+  internal fun registerHentaiWpItems(items: List<AnimationItem>): List<Anime> =
+    registerHentaiWpItemPairs(items).map { it.second }
+
+  /**
+   * fix234: same registration, keeping each source item paired
+   * with its own registered card so the newest merge can sort
+   * by that item's own date/views without ever moving a title,
+   * poster or episode number between rows.
+   */
+  internal fun registerHentaiWpItemPairs(
+    items: List<AnimationItem>,
+    saveDisk: Boolean = true,
+  ): List<Pair<AnimationItem, Anime>> {
     val out = items.filter { it.title.isNotBlank() && it.pageUrl.isNotBlank() }
       .distinctBy { it.pageUrl }.map { item ->
+        item to
         registerFallback(HentaiFallbackEntry(
           domainId = SourceIds.hentaiFallbackDomainId(item.source, item.pageUrl),
           source = item.source, displayTitle = item.title,
@@ -765,7 +797,7 @@ class AdultResolver(
           durationSeconds = item.durationSeconds, views = item.views,
           tags = item.tags, publishedAtUnix = item.publishedAtUnix,
           description = item.description)).toAnime() }
-    if (out.isNotEmpty()) saveFallbackRegistryToDisk()
+    if (saveDisk && out.isNotEmpty()) saveFallbackRegistryToDisk()
     return out
   }
 
@@ -841,26 +873,45 @@ class AdultResolver(
     forceRefresh: Boolean = false,
   ): NetworkResult<AdultFeeds> {
     return try {
-      when (
-        val result =
-          if (forceRefresh) hanime.fetchCatalogManual()
-          else hanime.fetchCatalog()
-      ) {
-        is NetworkResult.Error ->
-          wpFallbackFeeds(limit = 20)
-            ?.let { NetworkResult.Success(it) }
-            ?: NetworkResult.Error(result.failure)
-        is NetworkResult.Success -> {
-          val items = result.data
-          val trending =
-            items.sortedByDescending { it.views }.take(20).map { it.toAnime() }
-          val newest =
-            items.sortedByDescending { it.releasedAtUnix }.take(20)
-              .map { it.toAnime() }
-          NetworkResult.Success(
-            AdultFeeds(trending = trending, newest = newest),
-            result.fromCache,
-          )
+      // fix234: the catalog and the multi-source newest pool
+      // load in parallel. Trending stays Hanime-only by real
+      // views; newest merges Hanime + HentaiPlay + the three
+      // WordPress sources by each row's own publish date, so
+      // the freshest real release leads the row. A slow pool
+      // source is capped inside the pool and simply
+      // contributes nothing this load.
+      coroutineScope {
+        val hanimeDeferred =
+          async {
+            if (forceRefresh) hanime.fetchCatalogManual()
+            else hanime.fetchCatalog()
+          }
+        val poolDeferred =
+          async { hentaiNewestPool(forceRefresh) }
+        val result = hanimeDeferred.await()
+        val pool = poolDeferred.await()
+        when (result) {
+          is NetworkResult.Error ->
+            hentaiPoolFeeds(pool, limit = 20)
+              ?.let { NetworkResult.Success(it) }
+              ?: NetworkResult.Error(result.failure)
+          is NetworkResult.Success -> {
+            val items = result.data
+            val trending =
+              items.sortedByDescending { it.views }.take(20).map { it.toAnime() }
+            val newest =
+              mergeHentaiNewest(
+                hanimeDatedRows(
+                  items.sortedByDescending { it.releasedAtUnix }.take(60),
+                ),
+                pool,
+                limit = 20,
+              )
+            NetworkResult.Success(
+              AdultFeeds(trending = trending, newest = newest),
+              result.fromCache && pool.fromCache,
+            )
+          }
         }
       }
     } catch (e: CancellationException) {
@@ -875,32 +926,45 @@ class AdultResolver(
    * whole catalog in each list (trending by views desc, newest by
    * released_at desc), no cap. The home section pages over these
    * locally; [fetchFeeds] keeps its take(20) for the capped home
-   * rows.
+   * rows. fix234: newest also carries the multi-source pool,
+   * date-merged into the whole catalog; trending is unchanged.
    */
   suspend fun fetchFullFeeds(
     forceRefresh: Boolean = false,
   ): NetworkResult<AdultFeeds> {
     return try {
-      when (
-        val result =
-          if (forceRefresh) hanime.fetchCatalogManual()
-          else hanime.fetchCatalog()
-      ) {
-        is NetworkResult.Error ->
-          wpFallbackFeeds(limit = null)
-            ?.let { NetworkResult.Success(it) }
-            ?: NetworkResult.Error(result.failure)
-        is NetworkResult.Success -> {
-          val items = result.data
-          val trending =
-            items.sortedByDescending { it.views }.map { it.toAnime() }
-          val newest =
-            items.sortedByDescending { it.releasedAtUnix }
-              .map { it.toAnime() }
-          NetworkResult.Success(
-            AdultFeeds(trending = trending, newest = newest),
-            result.fromCache,
-          )
+      coroutineScope {
+        val hanimeDeferred =
+          async {
+            if (forceRefresh) hanime.fetchCatalogManual()
+            else hanime.fetchCatalog()
+          }
+        val poolDeferred =
+          async { hentaiNewestPool(forceRefresh) }
+        val result = hanimeDeferred.await()
+        val pool = poolDeferred.await()
+        when (result) {
+          is NetworkResult.Error ->
+            hentaiPoolFeeds(pool, limit = null)
+              ?.let { NetworkResult.Success(it) }
+              ?: NetworkResult.Error(result.failure)
+          is NetworkResult.Success -> {
+            val items = result.data
+            val trending =
+              items.sortedByDescending { it.views }.map { it.toAnime() }
+            val newest =
+              mergeHentaiNewest(
+                hanimeDatedRows(
+                  items.sortedByDescending { it.releasedAtUnix },
+                ),
+                pool,
+                limit = null,
+              )
+            NetworkResult.Success(
+              AdultFeeds(trending = trending, newest = newest),
+              result.fromCache && pool.fromCache,
+            )
+          }
         }
       }
     } catch (e: CancellationException) {
