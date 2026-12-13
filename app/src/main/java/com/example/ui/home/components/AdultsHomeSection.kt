@@ -80,6 +80,8 @@ fun LazyListScope.AdultsHomeSection(
   comicsTitle: String = "",
   // 1.0.83: the single animation row.
   animationTitle: String = "",
+  // fix234: separate newest-animation row title.
+  animationNewestTitle: String = "",
   onOpenComicsSection: (() -> Unit)? = null,
   onOpenComicDetails: (ComicSummary) -> Unit = {},
 ) {
@@ -299,6 +301,22 @@ fun LazyListScope.AdultsHomeSection(
             onOpenAdultsSection?.let { openSection ->
               { openSection(SectionKind.SEXVIDEO_BRAZZERS) }
             },
+          onAnimeClick = onOpenAnimeDetails,
+        )
+      }
+      // fix234: newest animation — only dated proven-fresh
+      // sources, globally date-sorted. No see-all: the
+      // section page is the diversity list, and sending this
+      // row there would call that list newest when it is not.
+      if (state.adultsAnimationNewest.isNotEmpty()) {
+        animationCarouselSection(
+          sectionKey = "adults_animation_newest",
+          title = animationNewestTitle,
+          items = state.adultsAnimationNewest,
+          maxItems = 30,
+          sharedTransitionScope = sharedTransitionScope,
+          animatedVisibilityScope = animatedVisibilityScope,
+          onSeeAllClick = null,
           onAnimeClick = onOpenAnimeDetails,
         )
       }
