@@ -35,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -48,9 +49,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
+import kotlinx.coroutines.delay
 
 /**
  * fix220 sample 1 + 2: the assistant chat page in the Manga theme
@@ -124,6 +129,27 @@ fun AssistantScreen(
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val listState = rememberLazyListState()
+  // fix227: the gate state must not go stale — refresh it when
+  // returning to this page (e.g. back from unlocking) and every
+  // 15 s while the page stays open, so a subscription expiring
+  // mid-page hides adult cards at once.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshAdultGate()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+  LaunchedEffect(Unit) {
+    viewModel.refreshAdultGate()
+    while (true) {
+      delay(15_000L)
+      viewModel.refreshAdultGate()
+    }
+  }
   LaunchedEffect(state.messages.size, state.isThinking) {
     if (state.messages.isNotEmpty()) {
       listState.animateScrollToItem(state.messages.lastIndex)
