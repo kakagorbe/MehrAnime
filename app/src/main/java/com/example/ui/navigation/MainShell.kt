@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -397,7 +398,20 @@ fun MainShell(
     }
   }
 
-  fun openDetails(animeId: Int, sharedKey: String) {
+  // fix229: last clicked card's title/poster per id, so the
+  // details page opens with the known title at once.
+  val detailsSeeds =
+    remember { mutableStateMapOf<Int, Pair<String, String?>>() }
+
+  fun openDetails(
+    animeId: Int,
+    sharedKey: String,
+    seedTitle: String? = null,
+    seedPosterUrl: String? = null,
+  ) {
+    if (!seedTitle.isNullOrBlank()) {
+      detailsSeeds[animeId] = seedTitle to seedPosterUrl
+    }
     navController.navigate(MehrRoutes.detailsRoute(animeId, sharedKey)) {
       launchSingleTop = true
     }
@@ -571,8 +585,12 @@ fun MainShell(
                 navigateToTab(MehrRoutes.libraryRoute(LibraryTab.HISTORY))
               },
               onNavigateToSettings = { navigateToTab(MehrRoutes.SETTINGS) },
-              onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
-              onPlayAnime = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
+              onOpenAnimeDetails = { anime, sharedKey ->
+                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+              },
+              onPlayAnime = { anime, sharedKey ->
+                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+              },
               onResumeWatching = { progress ->
                 openDetails(progress.animeId, "continue_poster_${progress.animeId}")
               },
@@ -595,7 +613,9 @@ fun MainShell(
               onNavigateToSearch = {
                 navController.navigate(MehrRoutes.searchRoute()) { launchSingleTop = true }
               },
-              onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
+              onOpenAnimeDetails = { anime, sharedKey ->
+                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+              },
               animatedVisibilityScope = this@composable,
             )
           }
@@ -647,7 +667,9 @@ fun MainShell(
             SearchScreen(
               viewModel = searchViewModel,
               onBackClick = { navController.popBackStack() },
-              onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
+              onOpenAnimeDetails = { anime, sharedKey ->
+                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+              },
               // 1.0.23: the adults search entry → the locked adults
               // search screen (password gate there).
               onOpenAdultSearch = { navController.navigate(MehrRoutes.ADULT_SEARCH) },
@@ -677,7 +699,9 @@ fun MainShell(
             AdultSearchScreen(
               viewModel = adultSearchViewModel,
               onBackClick = { navController.popBackStack() },
-              onOpenAnimeDetails = { anime, sharedKey -> openDetails(anime.id, sharedKey) },
+              onOpenAnimeDetails = { anime, sharedKey ->
+                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+              },
               comicViewModel = comicSearchViewModel,
               onOpenComicDetails = { comic -> openComicDetails(comic.id) },
               onDontKnowPassword = {
@@ -750,7 +774,12 @@ fun MainShell(
                   viewModel = sectionViewModel,
                   onBackClick = { navController.popBackStack() },
                   onOpenAnimeDetails = { anime, sharedKey ->
-                    openDetails(anime.id, sharedKey)
+                    openDetails(
+                      anime.id,
+                      sharedKey,
+                      anime.displayTitle,
+                      anime.coverImageUrl,
+                    )
                   },
                   onDontKnowPassword = {
                     val intent =
@@ -831,6 +860,8 @@ fun MainShell(
                         animeRepository = animeRepository,
                         libraryRepository = libraryRepository,
                         downloadRepository = downloadRepository,
+                        seedTitle = detailsSeeds[animeId]?.first,
+                        seedPosterUrl = detailsSeeds[animeId]?.second,
                       ),
                   )
                 DetailsScreen(
@@ -857,6 +888,8 @@ fun MainShell(
                       animeRepository = animeRepository,
                       libraryRepository = libraryRepository,
                       downloadRepository = downloadRepository,
+                      seedTitle = detailsSeeds[animeId]?.first,
+                      seedPosterUrl = detailsSeeds[animeId]?.second,
                     ),
                 )
               DetailsScreen(
