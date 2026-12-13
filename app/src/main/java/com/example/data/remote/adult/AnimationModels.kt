@@ -18,6 +18,10 @@ data class AnimationItem(
   val episodeNumber: Int = 1,
   val description: String? = null,
   val isAiGenerated: Boolean = false,
+  // fix240: same-title posters from the other sources the
+  // merge deduped away, in merge order — the card tries
+  // them sequentially when the kept poster fails to load.
+  val posterAlternates: List<String> = emptyList(),
 )
 
 data class AnimationPage(
