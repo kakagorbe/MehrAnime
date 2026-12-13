@@ -18,14 +18,18 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -45,7 +49,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -54,6 +62,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.R
 import com.example.data.local.SettingsDataStoreRepository
 import com.example.data.local.db.MehrAnimeDatabase
 import com.example.data.remote.common.AdultProxyBackup
@@ -393,14 +402,41 @@ fun MainShell(
     }
   }
 
+  // fix227: comic details/reader are adult content — every entry
+  // (home, search, library, downloads, assistant) re-checks the
+  // gate live; a locked session goes to the gated adult search.
   fun openComicDetails(comicId: String) {
+    if (!adultPasswordStore.isUnlockedThisSession) {
+      navController.navigate(MehrRoutes.ADULT_SEARCH) {
+        launchSingleTop = true
+      }
+      return
+    }
     navController.navigate(MehrRoutes.comicDetailsRoute(comicId)) {
       launchSingleTop = true
     }
   }
 
   fun openComicReader(comicId: String, chapterId: String, page: Int) {
+    if (!adultPasswordStore.isUnlockedThisSession) {
+      navController.navigate(MehrRoutes.ADULT_SEARCH) {
+        launchSingleTop = true
+      }
+      return
+    }
     navController.navigate(MehrRoutes.comicReaderRoute(comicId, chapterId, page)) {
+      launchSingleTop = true
+    }
+  }
+
+  fun openComicList() {
+    if (!adultPasswordStore.isUnlockedThisSession) {
+      navController.navigate(MehrRoutes.ADULT_SEARCH) {
+        launchSingleTop = true
+      }
+      return
+    }
+    navController.navigate(MehrRoutes.COMIC_LIST) {
       launchSingleTop = true
     }
   }
@@ -539,11 +575,7 @@ fun MainShell(
               onResumeWatching = { progress ->
                 openDetails(progress.animeId, "continue_poster_${progress.animeId}")
               },
-              onOpenComicsSection = {
-                navController.navigate(MehrRoutes.COMIC_LIST) {
-                  launchSingleTop = true
-                }
-              },
+              onOpenComicsSection = { openComicList() },
               onOpenComicDetails = { comic -> openComicDetails(comic.id) },
               animatedVisibilityScope = this@composable,
             )
@@ -742,9 +774,19 @@ fun MainShell(
             )
           }
           // 1.0.71: comics — see-all list, classic details, reader.
-          // All three are reached only from inside the unlocked
-          // Adults section (home row / search tab / library).
+          // fix227: all three routes are gated here too (not only
+          // by their entry points): locked = generic locked page,
+          // expiry mid-page re-locks. Adult content lives only
+          // behind the password gate.
           composable(MehrRoutes.COMIC_LIST) {
+            AdultGateContent(
+              adultPasswordStore = adultPasswordStore,
+              onOpenGate = {
+                navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                  launchSingleTop = true
+                }
+              },
+            ) {
             val comicListViewModel: ComicBrowseViewModel =
               viewModel(
                 key = "comic_list_vm",
@@ -755,6 +797,7 @@ fun MainShell(
               onBackClick = { navController.popBackStack() },
               onOpenComicDetails = { comic -> openComicDetails(comic.id) },
             )
+            }
           }
           composable(
             route = MehrRoutes.COMIC_DETAILS,
@@ -763,6 +806,14 @@ fun MainShell(
                 navArgument(MehrRoutes.COMIC_ARG_ID) { type = NavType.StringType }
               ),
           ) { backStackEntry ->
+            AdultGateContent(
+              adultPasswordStore = adultPasswordStore,
+              onOpenGate = {
+                navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                  launchSingleTop = true
+                }
+              },
+            ) {
             val comicId =
               backStackEntry.arguments?.getString(MehrRoutes.COMIC_ARG_ID).orEmpty()
             val comicDetailsViewModel: ComicDetailsViewModel =
@@ -782,6 +833,7 @@ fun MainShell(
                 openComicReader(comicId, chapterId, page)
               },
             )
+            }
           }
           composable(
             route = MehrRoutes.COMIC_READER,
@@ -797,6 +849,14 @@ fun MainShell(
                 },
               ),
           ) { backStackEntry ->
+            AdultGateContent(
+              adultPasswordStore = adultPasswordStore,
+              onOpenGate = {
+                navController.navigate(MehrRoutes.ADULT_SEARCH) {
+                  launchSingleTop = true
+                }
+              },
+            ) {
             val comicId =
               backStackEntry.arguments?.getString(MehrRoutes.COMIC_ARG_ID).orEmpty()
             val chapterId =
@@ -820,6 +880,7 @@ fun MainShell(
               viewModel = comicReaderViewModel,
               onBackClick = { navController.popBackStack() },
             )
+            }
           }
           composable(MehrRoutes.DOWNLOADS) {
             val downloadsViewModel: DownloadsViewModel =
@@ -833,6 +894,7 @@ fun MainShell(
               )
             DownloadsScreen(
               viewModel = downloadsViewModel,
+              isAdultUnlocked = { adultPasswordStore.isUnlockedThisSession },
               onDiscoverAnimeClick = { navigateToTab(MehrRoutes.ANIME) },
               onOpenComicReader = { comicId, chapterId, page ->
                 openComicReader(comicId, chapterId, page)
@@ -1061,6 +1123,66 @@ fun MainShell(
             MehrAnimeLogo(size = MehrAnimeLogoSize.LARGE, showWordmark = true)
           }
         }
+      }
+    }
+  }
+}
+
+/**
+ * fix227: gate wrapper for the comic routes (list / details /
+ * reader). Locked: only a generic locked page with a button into
+ * the existing password gate — no title, no cover, and the wrapped
+ * ViewModel is not even created, so nothing loads behind the lock.
+ * The gate is re-checked on ON_RESUME (returning from the gate)
+ * and every 15 s while the page stays open, so a subscription
+ * expiring mid-page re-locks immediately.
+ */
+@Composable
+private fun AdultGateContent(
+  adultPasswordStore: AdultPasswordStore,
+  onOpenGate: () -> Unit,
+  content: @Composable () -> Unit,
+) {
+  var gateOpen by remember {
+    mutableStateOf(adultPasswordStore.isUnlockedThisSession)
+  }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        gateOpen = adultPasswordStore.isUnlockedThisSession
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+  LaunchedEffect(Unit) {
+    while (true) {
+      delay(15_000L)
+      gateOpen = adultPasswordStore.isUnlockedThisSession
+    }
+  }
+  if (gateOpen) {
+    content()
+  } else {
+    Column(
+      modifier = Modifier.fillMaxSize().padding(24.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
+    ) {
+      Text(
+        text = stringResource(R.string.adults_locked_title),
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onBackground,
+      )
+      Text(
+        text = stringResource(R.string.adults_locked_hint),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
+      )
+      Button(onClick = onOpenGate) {
+        Text(text = stringResource(R.string.assistant_open_gate))
       }
     }
   }
