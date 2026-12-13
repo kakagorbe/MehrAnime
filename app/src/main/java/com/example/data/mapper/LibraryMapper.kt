@@ -13,6 +13,7 @@ import com.example.domain.model.TitleMapping
 import com.example.domain.model.WatchlistAnime
 import com.example.domain.model.WatchlistStatus
 import com.example.domain.repository.EpisodeProgress
+import com.example.domain.model.repairStoredPosterUrl
 
 object LibraryMapper {
 
@@ -22,8 +23,9 @@ object LibraryMapper {
       title = title,
       romajiTitle = romajiTitle,
       englishTitle = englishTitle,
-      coverImageUrl = coverImageUrl,
-      bannerImageUrl = bannerImageUrl,
+      // fix230: heal stored Bolbol poster hosts on read.
+      coverImageUrl = repairStoredPosterUrl(coverImageUrl),
+      bannerImageUrl = repairStoredPosterUrl(bannerImageUrl),
       averageScore = averageScore,
       episodesCount = episodesCount,
       format = AnimeFormat.fromRaw(format),
@@ -49,8 +51,8 @@ object LibraryMapper {
       title = displayTitle,
       romajiTitle = romajiTitle,
       englishTitle = englishTitle,
-      coverImageUrl = coverImageUrl,
-      bannerImageUrl = bannerImageUrl,
+      coverImageUrl = repairStoredPosterUrl(coverImageUrl),
+      bannerImageUrl = repairStoredPosterUrl(bannerImageUrl),
       averageScore = averageScore,
       episodesCount = episodesCount,
       format = format.raw,
@@ -66,7 +68,7 @@ object LibraryMapper {
     ContinueWatchingProgress(
       animeId = animeId,
       animeTitle = animeTitle,
-      coverImageUrl = coverImageUrl,
+      coverImageUrl = repairStoredPosterUrl(coverImageUrl),
       episodeNumber = episodeNumber,
       episodeTitle = episodeTitle,
       positionMs = positionMs,
@@ -82,7 +84,7 @@ object LibraryMapper {
     ContinueWatchingItemEntity(
       animeId = animeId,
       animeTitle = animeTitle,
-      coverImageUrl = coverImageUrl,
+      coverImageUrl = repairStoredPosterUrl(coverImageUrl),
       episodeNumber = episodeNumber,
       episodeTitle = episodeTitle,
       positionMs = positionMs,
