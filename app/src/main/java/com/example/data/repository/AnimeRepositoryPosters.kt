@@ -80,6 +80,10 @@ internal fun Anime.withDuplicateHit(
       .filter { it != cover && it != banner }
       .distinct()
   return copy(
+    // fix236: borrow the duplicate copy's year/date so the
+    // freshness tiebreak sees it (identity already proven).
+    seasonYear = seasonYear ?: hit.seasonYear,
+    publishedAtUnix = publishedAtUnix ?: hit.publishedAtUnix,
     synonyms = mergedSynonyms,
     genres = (genres + hit.genres)
       .map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
