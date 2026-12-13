@@ -292,6 +292,9 @@ data class SexVideoLink(
   val isDirectMp4: Boolean,
 )
 
+/** fix235: the three home feed kinds (most-viewed / newest / top-rated). */
+enum class SexVideoFeedKind { TRENDING, NEWEST, TOP_RATED }
+
 data class SexVideoFeeds(
   val trending: List<SexVideoItem>,
   val newest: List<SexVideoItem>,
@@ -303,6 +306,8 @@ data class SexVideoFeeds(
   val fullVideo: List<SexVideoItem> = emptyList(),
   /** 1.0.42: "Brazzers" studio row — FreePornVideos ONLY, its /networks/brazzers-com/ feed (all full-length studio videos). */
   val brazzers: List<SexVideoItem> = emptyList(),
+  /** fix235: top-rated row — real top-rated pages only, page order kept. */
+  val topRated: List<SexVideoItem> = emptyList(),
 )
 
 /**
@@ -335,7 +340,7 @@ class SexVideoApiClient(
    * earlier. Order is preserved for the merge. When few
    * sources answered, the page still waits for the full cap.
    */
-  private suspend fun awaitSourceLists(
+  internal suspend fun awaitSourceLists(
     deferreds: List<Deferred<List<SexVideoItem>>>,
     minDone: Int,
     minItems: Int,
@@ -1004,298 +1009,6 @@ class SexVideoApiClient(
   }
 
   /**
-   * 1.0.43: one feed fetch with the per-source cap (see
-   * [SOURCE_TIMEOUT_MS]) — a timed-out source reads as empty
-   * instead of holding awaitAll hostage. Only coroutine
-   * cancellation propagates; every other failure is an empty list.
-   */
-  /**
-   * 1.0.46: [source] labels the caller for the diagnostics log — a
-   * capped-out or failed source used to vanish silently as an empty
-   * list, which is exactly how a home row disappeared with no
-   * trace. The log line says which source, how many items, how long
-   * it took, and why it failed (timeout / exception class).
-   */
-  private suspend fun cappedFeedFetch(
-    source: String,
-    fetch: suspend () -> List<SexVideoItem>,
-  ): List<SexVideoItem> {
-    val startMs = System.currentTimeMillis()
-    return try {
-      val result = withTimeoutOrNull(SOURCE_TIMEOUT_MS) { fetch() }
-      if (result == null) {
-        DiagLogger.log("FEED", "source=$source result=TIMEOUT ms=$SOURCE_TIMEOUT_MS")
-        emptyList()
-      } else {
-        DiagLogger.log(
-          "FEED",
-          "source=$source result=OK n=${result.size} ms=${System.currentTimeMillis() - startMs}",
-        )
-        result
-      }
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      DiagLogger.log(
-        "FEED",
-        "source=$source result=FAIL err=${e::class.simpleName} " +
-          "ms=${System.currentTimeMillis() - startMs}",
-      )
-      emptyList()
-    }
-  }
-
-  /**
-   * Home feeds, one parallel round. Trending = each source's
-   * most-viewed page, internally views-sorted, round-robin merged
-   * (cross-source view counts are not comparable). Newest = each
-   * source's latest page, internally date-sorted, round-robin merged.
-   * XNXX has no verified browse page, so it is search-only and never
-   * appears in the feeds — documented, not faked.
-   */
-  /**
-   * Home-row derivations from the 16 source pages, shared
-   * by staged snapshots and the final feeds. Pending
-   * sources are empty lists, so their rows simply grow
-   * when they land. Cheap title strengthening applied.
-   */
-  private fun buildFeeds(
-    pages: List<List<SexVideoItem>>,
-  ): SexVideoFeeds {
-    val trending =
-      roundRobinMerge(
-        listOf(
-          pages[0].sortedByDescending { it.views },
-          pages[2].sortedByDescending { it.views },
-          pages[3].sortedByDescending { it.views },
-          // 1.0.39: HQPorner cards carry no views — the list keeps
-          // page order (views 0) and round-robin still shows it.
-          pages[4].sortedByDescending { it.views },
-          pages[6].sortedByDescending { it.views },
-          pages[10].sortedByDescending { it.views },
-          // 1.0.58: the five new feeds join the trending merge
-          // like pages[10] (their own lists, views-sorted;
-          // Tube8/Thumbzilla cards carry no views, so they keep
-          // page order — views 0 — like HQPorner).
-          pages[11].sortedByDescending { it.views },
-          pages[12].sortedByDescending { it.views },
-          pages[13].sortedByDescending { it.views },
-          pages[14].sortedByDescending { it.views },
-          pages[15].sortedByDescending { it.views },
-        ),
-      ).take(FEED_SIZE)
-    val newest =
-      roundRobinMerge(
-        listOf(pages[1], pages[2], pages[3], pages[5], pages[7], pages[9], pages[10], pages[11], pages[12], pages[13], pages[14], pages[15]).map { list ->
-          list.sortedWith(
-            compareByDescending<SexVideoItem> { it.publishedAtUnix ?: Long.MIN_VALUE }
-              .thenByDescending { it.views },
-          )
-        },
-      ).take(FEED_SIZE)
-    // 1.0.40: "full video 18+" row — FreePornVideos ONLY, latest
-    // feed filtered to the site's own "Full Video"-marked cards.
-    val fullVideo = pages[7].filter { it.isFullVideo }.take(FEED_SIZE)
-    // 1.0.42: "Brazzers" studio row — FreePornVideos ONLY, its
-    // /networks/brazzers-com/ feed (all full-length studio videos,
-    // page order = the site's own Popular order).
-    val brazzers = pages[8].take(FEED_SIZE)
-    val candidates = pages.flatten().map { it.title }
-    return SexVideoFeeds(
-      trending = cheapTitles(trending, candidates),
-      newest = cheapTitles(newest, candidates),
-      fullVideo = cheapTitles(fullVideo, candidates),
-      brazzers = cheapTitles(brazzers, candidates),
-    )
-  }
-
-  suspend fun fetchFeeds(
-    // Staged loading: home rows as each source lands.
-    onPartial: ((SexVideoFeeds) -> Unit)? = null,
-    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
-  ): NetworkResult<SexVideoFeeds> {
-    return try {
-      // One parallel round: each source page is fetched exactly once
-      // and shared by the trending + newest derivations below.
-      val (pages, feedsComplete) =
-        coroutineScope {
-          val phMv = async { cappedFeedFetch("PORNHUB-MV") { pornhubFeed(orderingMostViewed = true) } }
-          val phNew = async { cappedFeedFetch("PORNHUB-NEW") { pornhubFeed(orderingMostViewed = false) } }
-          val rt = async { cappedFeedFetch("REDTUBE") { redTubeFeed() } }
-          val ep = async { cappedFeedFetch("EPORNER") { epornerFeed() } }
-          val hqT = async { cappedFeedFetch("HQPORNER-TOP") { hqpornerTop() } }
-          val hqN = async { cappedFeedFetch("HQPORNER-NEW") { hqpornerNewest() } }
-          val fpvMp = async { cappedFeedFetch("FPV-POPULAR") { freePornVideosMostPopular() } }
-          val fpvLat = async { cappedFeedFetch("FPV-LATEST") { freePornVideosLatest() } }
-          val fpvBrz = async { cappedFeedFetch("FPV-BRAZZERS") { freePornVideosBrazzers() } }
-          val xv = async { cappedFeedFetch("XVIDEOS") { xVideosNew() } }
-          val xh = async { cappedFeedFetch("XHAMSTER") { xHamsterNewest() } }
-          // 1.0.58: five more feeds, same single-round pattern.
-          val pt = async { cappedFeedFetch("PORNTREX") { pornTrexFeed() } }
-          val yj = async { cappedFeedFetch("YOUJIZZ") { youJizzFeed() } }
-          val t8 = async { cappedFeedFetch("TUBE8") { tube8Feed() } }
-          val tz = async { cappedFeedFetch("THUMBZILLA") { thumbzillaFeed() } }
-          val tn = async { cappedFeedFetch("TNAFLIX") { tnaFlixFeed() } }
-          awaitSourceLists(
-            deferreds =
-              listOf(
-                phMv, phNew, rt, ep, hqT, hqN, fpvMp, fpvLat,
-                fpvBrz, xv, xh, pt, yj, t8, tz, tn,
-              ),
-            minDone = 11,
-            minItems = 120,
-            onSnapshot =
-              if (onPartial == null) {
-                null
-              } else {
-                { snapshot -> onPartial(buildFeeds(snapshot)) }
-              },
-          )
-        }
-      val feeds = buildFeeds(pages)
-      if (feeds.trending.isEmpty() && feeds.newest.isEmpty()) {
-        NetworkResult.Error(NetworkFailure.SourceUnavailable())
-      } else {
-        // One title-strengthening pass over every row
-        // together (deduped by page URL): free fixes now,
-        // every weak title fetched in the background.
-        val combined =
-          (feeds.trending + feeds.newest +
-            feeds.fullVideo + feeds.brazzers)
-            .distinctBy { it.pageUrl }
-        val strengthened =
-          strengthenTitles(combined, onTitlesUpdated)
-            .associateBy { it.pageUrl }
-        fun row(items: List<SexVideoItem>): List<SexVideoItem> =
-          items.map { strengthened[it.pageUrl] ?: it }
-        NetworkResult.Success(
-          SexVideoFeeds(
-            trending = row(feeds.trending),
-            newest = row(feeds.newest),
-            complete = feedsComplete,
-            fullVideo = row(feeds.fullVideo),
-            brazzers = row(feeds.brazzers),
-          ),
-        )
-      }
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /**
-   * One feed page for a «مشاهده همه» section page (1.0.36: the
-   * sex-video section pages page endlessly instead of slicing one
-   * fetched list). [trending] picks the most-viewed derivation,
-   * otherwise newest-first. Same source sets and merge rules as
-   * [fetchFeeds] (XNXX stays search-only — no browse page); only
-   * the pages its kind needs are fetched. [SexVideoPage.hasMore]
-   * is true while any source's raw page is non-empty.
-   */
-  suspend fun fetchFeedPage(
-    trending: Boolean,
-    page: Int,
-    // Staged loading: merged snapshot per landed source.
-    onPartial: ((SexVideoPage) -> Unit)? = null,
-    onTitlesUpdated: ((List<SexVideoItem>) -> Unit)? = null,
-  ): NetworkResult<SexVideoPage> {
-    return try {
-      val (rawLists, feedComplete) =
-        coroutineScope {
-          val jobs =
-            if (trending) {
-              listOf(
-                async { cappedFeedFetch("PORNHUB-MV") { pornhubFeed(orderingMostViewed = true, page) } },
-                async { cappedFeedFetch("REDTUBE") { redTubeFeed(page) } },
-                async { cappedFeedFetch("EPORNER") { epornerFeed(page) } },
-                async { cappedFeedFetch("HQPORNER-TOP") { hqpornerTop(page) } },
-                async { cappedFeedFetch("FPV-POPULAR") { freePornVideosMostPopular(page) } },
-                async { cappedFeedFetch("XHAMSTER") { xHamsterNewest(page) } },
-                async { cappedFeedFetch("PORNTREX") { pornTrexFeed(page) } },
-                async { cappedFeedFetch("YOUJIZZ") { youJizzFeed(page) } },
-                async { cappedFeedFetch("TUBE8") { tube8Feed(page) } },
-                async { cappedFeedFetch("THUMBZILLA") { thumbzillaFeed(page) } },
-                async { cappedFeedFetch("TNAFLIX") { tnaFlixFeed(page) } },
-              )
-            } else {
-              listOf(
-                async { cappedFeedFetch("PORNHUB-NEW") { pornhubFeed(orderingMostViewed = false, page) } },
-                async { cappedFeedFetch("REDTUBE") { redTubeFeed(page) } },
-                async { cappedFeedFetch("EPORNER") { epornerFeed(page) } },
-                async { cappedFeedFetch("HQPORNER-NEW") { hqpornerNewest(page) } },
-                async { cappedFeedFetch("FPV-LATEST") { freePornVideosLatest(page) } },
-                async { cappedFeedFetch("XVIDEOS") { xVideosNew(page) } },
-                async { cappedFeedFetch("XHAMSTER") { xHamsterNewest(page) } },
-                async { cappedFeedFetch("PORNTREX") { pornTrexFeed(page) } },
-                async { cappedFeedFetch("YOUJIZZ") { youJizzFeed(page) } },
-                async { cappedFeedFetch("TUBE8") { tube8Feed(page) } },
-                async { cappedFeedFetch("THUMBZILLA") { thumbzillaFeed(page) } },
-                async { cappedFeedFetch("TNAFLIX") { tnaFlixFeed(page) } },
-              )
-            }
-          awaitSourceLists(
-            deferreds = jobs,
-            minDone = (jobs.size * 2 + 2) / 3,
-            minItems = MIN_ITEMS_SOFT_DEADLINE,
-            onSnapshot =
-              if (onPartial == null) {
-                null
-              } else {
-                { snapshot ->
-                  onPartial(mergeFeedPage(snapshot, trending))
-                }
-              },
-          )
-        }
-      val mergedPage = mergeFeedPage(rawLists, trending)
-      NetworkResult.Success(
-        mergedPage.copy(
-          items = strengthenTitles(mergedPage.items, onTitlesUpdated),
-          complete = feedComplete,
-        ),
-      )
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      NetworkResult.Error(mapFailure(e))
-    }
-  }
-
-  /**
-   * The one feed-page merge, shared by staged snapshots and
-   * the final page: per-source sort (views or date), then
-   * round-robin, deduped by page URL, cheap titles applied.
-   * hasMore is true while any raw page is non-empty.
-   */
-  private fun mergeFeedPage(
-    rawLists: List<List<SexVideoItem>>,
-    trending: Boolean,
-  ): SexVideoPage {
-    val merged =
-      if (trending) {
-        roundRobinMerge(
-          rawLists.map { it.sortedByDescending { item -> item.views } },
-        )
-      } else {
-        roundRobinMerge(
-          rawLists.map { list ->
-            list.sortedWith(
-              compareByDescending<SexVideoItem> {
-                it.publishedAtUnix ?: Long.MIN_VALUE
-              }.thenByDescending { it.views },
-            )
-          },
-        )
-      }
-    return SexVideoPage(
-      items = cheapTitles(merged, rawLists.flatten().map { it.title }),
-      hasMore = rawLists.any { it.isNotEmpty() },
-    )
-  }
-
-  /**
    * One "full video 18+" page for its «مشاهده همه» section page
    * (1.0.40): FreePornVideos ONLY, latest feed filtered to the
    * site's own "Full Video"-marked cards, newest-first. Pages
@@ -1515,7 +1228,7 @@ class SexVideoApiClient(
   }
 
   /** Round-robin merge preserving each source's own order. */
-  private fun roundRobinMerge(lists: List<List<SexVideoItem>>): List<SexVideoItem> {
+  internal fun roundRobinMerge(lists: List<List<SexVideoItem>>): List<SexVideoItem> {
     val out = ArrayList<SexVideoItem>()
     val seen = HashSet<String>()
     var index = 0
@@ -1572,8 +1285,10 @@ class SexVideoApiClient(
     return parsePornhubVideos(body)
   }
 
-  private suspend fun pornhubFeed(orderingMostViewed: Boolean, page: Int = 1): List<SexVideoItem> {
-    val ordering = if (orderingMostViewed) "mostviewed" else "newest"
+  // fix235: ordering is the API's own — "mostviewed" / "newest" /
+  // "rating" all verified live 2026-12-13 (rating is a real
+  // top-rated ordering, not an ignored param).
+  internal suspend fun pornhubFeed(ordering: String, page: Int = 1): List<SexVideoItem> {
     val url = "https://www.pornhub.com/webmasters/search?search=&ordering=$ordering&page=${page.coerceAtLeast(1)}"
     return parsePornhubVideos(fetchText(url))
   }
@@ -1695,9 +1410,77 @@ class SexVideoApiClient(
     return parseRedTubeVideos(fetchText(url))
   }
 
-  private suspend fun redTubeFeed(page: Int = 1): List<SexVideoItem> {
+  // The API has NO ordering (every ordering param is ignored,
+  // verified live 2026-12-13) — its output is newest-first, so
+  // this feed serves NEWEST only.
+  internal suspend fun redTubeFeed(page: Int = 1): List<SexVideoItem> {
     val url = "https://api.redtube.com/?data=redtube.Videos.searchVideos&search=&output=json&page=${page.coerceAtLeast(1)}"
     return parseRedTubeVideos(fetchText(url))
+  }
+
+  // fix235: the real most-viewed listing is the HTML page
+  // (verified live 2026-12-13): /mostviewed?page=<1-based>.
+  // Cards carry no views — the page order IS the most-viewed
+  // order, so views stay 0 and the stable views sort in the
+  // trending merge keeps page order. Never faked.
+  internal suspend fun redTubeMostViewed(page: Int = 1): List<SexVideoItem> {
+    val url = "https://www.redtube.com/mostviewed?page=${page.coerceAtLeast(1)}"
+    return parseRedTubeMostViewedCards(fetchText(url))
+  }
+
+  /**
+   * `li.thumbnail-card[data-video-id]` cards (fix235, verified
+   * live 2026-12-13): link `href="/<id>"`, title in a `title`
+   * attr, thumb `img[data-o_thumb]`, duration text "21:00".
+   * No views / rating / date on the cards.
+   */
+  private fun parseRedTubeMostViewedCards(html: String): List<SexVideoItem> {
+    val doc = Jsoup.parse(html)
+    val byUrl = LinkedHashMap<String, SexVideoItem>()
+    for (block in doc.select("li.thumbnail-card[data-video-id]")) {
+      val rawId = block.attr("data-video-id").trim().takeIf { it.isNotBlank() } ?: continue
+      val link = block.selectFirst("a[href]") ?: continue
+      val rawHref = link.attr("href").trim()
+      val pageUrl =
+        when {
+          rawHref.startsWith("http") -> rawHref
+          rawHref.startsWith("/") -> "https://www.redtube.com" + rawHref
+          else -> ""
+        }.substringBefore("#").trim()
+      if (pageUrl.isBlank()) continue
+      val img = block.selectFirst("img[data-o_thumb]") ?: block.selectFirst("img")
+      val title =
+        link.attr("title").trim().takeIf { it.isNotBlank() }
+          ?: block.attr("title").trim().takeIf { it.isNotBlank() }
+          ?: block.selectFirst("a[title]")?.attr("title")?.trim()
+            ?.takeIf { it.isNotBlank() }
+          ?: img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+          ?: link.text().trim().takeIf { it.isNotBlank() }
+          ?: continue
+      val durationSeconds =
+        Regex("(\\d+:\\d{2}(?::\\d{2})?)").find(block.text())?.groupValues?.getOrNull(1)
+          ?.let { parseDuration(it) }
+      byUrl.getOrPut(pageUrl) {
+        SexVideoItem(
+          source = SexVideoSource.REDTUBE,
+          rawId = rawId,
+          title = title,
+          pageUrl = pageUrl,
+          thumbUrl =
+            firstValidThumb(
+              img?.attr("data-o_thumb"),
+              img?.attr("src"),
+              img?.attr("data-src"),
+            ),
+          durationSeconds = durationSeconds,
+          views = 0L,
+          ratingPercent = null,
+          publishedAtUnix = null,
+          tags = emptyList(),
+        )
+      }
+    }
+    return byUrl.values.toList()
   }
 
   private fun parseRedTubeVideos(body: String): List<SexVideoItem> {
@@ -1930,10 +1713,17 @@ class SexVideoApiClient(
     return parseEpornerVideos(fetchText(url))
   }
 
-  private suspend fun epornerFeed(page: Int = 1): List<SexVideoItem> {
+  // fix235: order is real (verified live 2026-12-13):
+  // "latest" = newest, "most-popular" = views in the millions,
+  // descending, "top-rated" = rating order. The old code used
+  // latest for the trending merge too — that was wrong.
+  internal suspend fun epornerFeed(
+    page: Int = 1,
+    order: String = "latest",
+  ): List<SexVideoItem> {
     val url =
       "https://www.eporner.com/api/v2/video/search/?query=&per_page=20&page=${page.coerceAtLeast(1)}" +
-        "&thumbsize=big&order=latest&gay=0&lq=0&format=json"
+        "&thumbsize=big&order=$order&gay=0&lq=0&format=json"
     return parseEpornerVideos(fetchText(url))
   }
 
@@ -2216,7 +2006,7 @@ class SexVideoApiClient(
     return parseHQPornerCards(fetchText(url))
   }
 
-  private suspend fun hqpornerTop(page: Int = 1): List<SexVideoItem> {
+  internal suspend fun hqpornerTop(page: Int = 1): List<SexVideoItem> {
     // 1.0.39: /top + /top/<n> — verified live 2026-12-04 (page 1
     // vs /2: 46 vs 46 cards, zero overlap).
     val url =
@@ -2225,7 +2015,7 @@ class SexVideoApiClient(
     return parseHQPornerCards(fetchText(url))
   }
 
-  private suspend fun hqpornerNewest(page: Int = 1): List<SexVideoItem> {
+  internal suspend fun hqpornerNewest(page: Int = 1): List<SexVideoItem> {
     // 1.0.39: the homepage IS the newest listing. 1.0.47: page 2+
     // is `/?p=<n>` — the old `/<n>` form now returns HTTP 404 (the
     // 1.0.39 probe read the 404 body with curl and counted cards,
@@ -2448,7 +2238,7 @@ class SexVideoApiClient(
     return parseFreePornVideosCards(fetchText(url))
   }
 
-  private suspend fun freePornVideosMostPopular(page: Int = 1): List<SexVideoItem> {
+  internal suspend fun freePornVideosMostPopular(page: Int = 1): List<SexVideoItem> {
     // 1.0.40: `/most-popular/<1-based>/` — verified live 2026-12-04
     // (page 1 vs 2: 24 vs 24 videos, zero overlap).
     val url =
@@ -2457,7 +2247,7 @@ class SexVideoApiClient(
     return parseFreePornVideosCards(fetchText(url))
   }
 
-  private suspend fun freePornVideosLatest(page: Int = 1): List<SexVideoItem> {
+  internal suspend fun freePornVideosLatest(page: Int = 1): List<SexVideoItem> {
     // 1.0.40: `/latest-updates/<1-based>/` — verified live 2026-12-04
     // (page 1 vs 2: 24 vs 24 videos, zero overlap; ~6,181 pages).
     val url =
@@ -2466,7 +2256,16 @@ class SexVideoApiClient(
     return parseFreePornVideosCards(fetchText(url))
   }
 
-  private suspend fun freePornVideosBrazzers(page: Int = 1): List<SexVideoItem> {
+  internal suspend fun freePornVideosTopRated(page: Int = 1): List<SexVideoItem> {
+    // fix235: `/top-rated/<1-based>/` — verified live
+    // 2026-12-13 (200, same div.item cards, rating order).
+    val url =
+      if (page <= 1) "https://www.freepornvideos.xxx/top-rated/"
+      else "https://www.freepornvideos.xxx/top-rated/${page.coerceAtLeast(1)}/"
+    return parseFreePornVideosCards(fetchText(url))
+  }
+
+  internal suspend fun freePornVideosBrazzers(page: Int = 1): List<SexVideoItem> {
     // 1.0.42: `/networks/brazzers-com/<1-based>/` — verified live
     // 2026-12-04 (page 1 vs 2: 24 vs 24 videos, zero overlap;
     // 258 pages; same `div.item` cards as the other FPV listings,
@@ -2640,6 +2439,9 @@ class SexVideoApiClient(
   // and TNAFlix live in SexVideoApiClientSources.kt as internal
   // extension functions on this class (split out in fix184b so
   // each file stays under the push size cap); behavior unchanged.
+  // fix235: the home-feed round (buildFeeds / fetchFeeds /
+  // fetchFeedPage / mergeFeedPage) lives the same way in
+  // SexVideoApiClientFeeds.kt.
 
   // ------------------------------------------------------------------
   // Helpers
