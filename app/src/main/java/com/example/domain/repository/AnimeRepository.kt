@@ -67,6 +67,10 @@ interface AnimeRepository {
     // newest first) + its own partial-failure flag.
     val animation: List<Anime> = emptyList(),
     val animationFailed: Boolean = false,
+    // fix234: separate newest-animation row (dated
+    // proven-fresh sources only, globally date-sorted);
+    // [animation] stays the all-source diversity row.
+    val animationNewest: List<Anime> = emptyList(),
   )
 
   /**
