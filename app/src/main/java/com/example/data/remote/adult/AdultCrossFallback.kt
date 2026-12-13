@@ -863,7 +863,13 @@ private fun provenCandidates(
         TitleNormalizer.isDuplicate(searchTitle, candidate.title)
     }
     .distinctBy { it.pageUrl }
-    .sortedByDescending { TitleNormalizer.score(searchTitle, it.title) }
+    // fix236: score first; completeness/freshness tiebreak.
+    .sortedWith(
+      compareByDescending<AnimationItem> {
+        TitleNormalizer.score(searchTitle, it.title)
+      }.thenByDescending { it.episodeNumber }
+        .thenByDescending { it.publishedAtUnix ?: Long.MIN_VALUE },
+    )
     .take(3)
 }
 
@@ -983,6 +989,10 @@ private fun mergeEntryFields(
   entry: HentaiFallbackEntry,
   details: AnimationDetails,
   forceRefresh: Boolean = false,
+  // fix236: a proven candidate that is more complete or
+  // fresher wins poster/description; id/title/source/pageUrl
+  // still never move.
+  candidateWins: Boolean = false,
 ): HentaiFallbackEntry {
   val item = details.item
   if (AnimationBlacklist.isBlockedText(item.title) ||
@@ -1021,7 +1031,7 @@ private fun mergeEntryFields(
   }
   return entry.copy(
     posterUrl =
-      if (forceRefresh) {
+      if (forceRefresh || candidateWins) {
         validAdultPosterUrl(item.posterUrl)
           ?: entry.posterUrl?.takeIf { it.isNotBlank() }
       } else {
@@ -1029,7 +1039,7 @@ private fun mergeEntryFields(
           ?: validAdultPosterUrl(item.posterUrl)
       },
     description =
-      if (forceRefresh) {
+      if (forceRefresh || candidateWins) {
         item.description?.takeIf { it.isNotBlank() }
           ?: entry.description?.takeIf { it.isNotBlank() }
       } else {
@@ -1044,15 +1054,118 @@ private fun mergeEntryFields(
         entry.durationSeconds ?: item.durationSeconds
       },
     views = maxOf(entry.views, item.views),
+    // fix236: freshest sane date wins, never first/last.
     publishedAtUnix =
-      if (forceRefresh) {
-        item.publishedAtUnix ?: entry.publishedAtUnix
-      } else {
-        entry.publishedAtUnix ?: item.publishedAtUnix
-      },
+      listOfNotNull(entry.publishedAtUnix, item.publishedAtUnix)
+        .filter {
+          it > 0L &&
+            it <= System.currentTimeMillis() / 1000L + 86_400L
+        }
+        .maxOrNull(),
     episodePageUrls = unionUrls,
     episodeTitles = unionTitles,
     detailsEnriched = true,
+  )
+}
+
+
+/** fix236: hentai details sources in playback-chain order. */
+private val HENTAI_DETAILS_SOURCES =
+  listOf(
+    StreamingSource.WATCHHENTAI,
+    StreamingSource.HENTAIMAMA,
+    StreamingSource.HSTREAM,
+    StreamingSource.HENTAIGASM,
+    StreamingSource.HENTAIPLAY,
+    StreamingSource.OPPAISTREAM,
+  )
+
+private data class EpisodeRow(
+  val title: String,
+  val url: String,
+  val episodeNumber: Int,
+  val thumbUrl: String?,
+  val views: Long = 0L,
+  val publishedAtUnix: Long? = null,
+)
+
+/**
+ * fix236: HStream/HentaiPlay/Oppai have no series page, only
+ * episode search. Their proven rows become the same
+ * AnimationDetails shape the merge already consumes:
+ * episode existence + poster only, no invented description
+ * or tags, and playback links are never fetched here.
+ * Identity is stricter than playback: the cleaned stem must
+ * match exactly, so a sequel's episodes never join the
+ * original (Bible Black vs New Testament).
+ */
+internal suspend fun AdultResolver.episodeOnlyHentaiDetails(
+  source: StreamingSource,
+  title: String,
+): AnimationDetails? {
+  val query = TitleNormalizer.stripTrailingNumber(title)
+  if (query.isBlank()) return null
+  val rows: List<EpisodeRow> =
+    when (source) {
+      StreamingSource.HSTREAM ->
+        (hStreamClient?.searchVideos(query)
+          as? NetworkResult.Success)?.data?.map {
+          EpisodeRow(it.title, it.url, it.episodeNumber, it.thumbUrl)
+        }
+      StreamingSource.HENTAIPLAY ->
+        (hentaiPlayClient?.searchEpisodes(query)
+          as? NetworkResult.Success)?.data?.map {
+          EpisodeRow(
+            it.title, it.url, it.episodeNumber, it.thumbUrl,
+            it.views, it.publishedAtUnix,
+          )
+        }
+      StreamingSource.OPPAISTREAM ->
+        (oppaiClient?.searchEpisodes(query)
+          as? NetworkResult.Success)?.data?.map {
+          EpisodeRow(it.title, it.url, it.episodeNumber, it.thumbUrl)
+        }
+      else -> null
+    } ?: return null
+  val stem =
+    TitleNormalizer.normalizeSearchText(
+      TitleNormalizer.stripTrailingNumber(title),
+    )
+  val proven =
+    rows.filter { row ->
+      row.url.isNotBlank() &&
+        row.episodeNumber in 1..500 &&
+        !AnimationBlacklist.isBlockedText(row.title) &&
+        TitleNormalizer.normalizeSearchText(
+          TitleNormalizer.stripTrailingNumber(row.title),
+        ) == stem
+    }.distinctBy { it.episodeNumber }
+      .sortedBy { it.episodeNumber }
+  if (proven.isEmpty()) return null
+  val maxEpisode = proven.maxOf { it.episodeNumber }
+  val urls = MutableList(maxEpisode) { "" }
+  proven.forEach { urls[it.episodeNumber - 1] = it.url }
+  DiagLogger.log(
+    "REFRESH236",
+    "episodeOnly source=$source proven=${proven.size} " +
+      "maxEpisode=$maxEpisode",
+  )
+  return AnimationDetails(
+    item = AnimationItem(
+      source = source,
+      rawId = "",
+      title = proven.first().title,
+      pageUrl = proven.first().url,
+      posterUrl =
+        proven.firstNotNullOfOrNull {
+          validAdultPosterUrl(it.thumbUrl)
+        },
+      views = proven.maxOf { it.views },
+      publishedAtUnix =
+        proven.mapNotNull { it.publishedAtUnix }.maxOrNull(),
+      episodeNumber = maxEpisode,
+    ),
+    episodePageUrls = urls,
   )
 }
 
@@ -1088,12 +1201,44 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
       ownSourceLast(ANIMATION_HEAL_SOURCES, entry.source)
         .take(HEAL_MAX_SOURCES)
     } else {
-      ownSourceLast(WP_HENTAI_SOURCES, entry.source)
+      ownSourceLast(HENTAI_DETAILS_SOURCES, entry.source)
     }
+  // fix236: animation entries whose metadata completed but
+  // whose episode list is still single keep walking only
+  // until both series sources (the only >1 episode lists)
+  // were tried — never the whole 17 for episodes alone.
+  val triedSeries = HashSet<StreamingSource>()
+  fun needsMore(): Boolean =
+    current.detailsIncomplete() ||
+      (entry.isAnimation &&
+        current.episodePageUrls.size <= 1 &&
+        triedSeries.size < 2)
   for (source in sources) {
-    if (!forceRefresh && !current.detailsIncomplete()) break
+    if (!forceRefresh && !needsMore()) break
+    if (source == StreamingSource.WATCHHENTAI ||
+      source == StreamingSource.HENTAIMAMA
+    ) {
+      triedSeries.add(source)
+    }
     val budget = healBudgetMs(deadlineMs)
     if (budget <= 0L) break
+    if (!entry.isAnimation && source !in WP_HENTAI_SOURCES) {
+      // fix236: episode-only source adapter (10 s cap).
+      val data =
+        withTimeoutOrNull(minOf(10_000L, budget)) {
+          episodeOnlyHentaiDetails(source, entry.displayTitle)
+        } ?: continue
+      if (AnimationBlacklist.isBlockedText(data.item.title)) {
+        continue
+      }
+      current = mergeEntryFields(
+        current, data, forceRefresh,
+        candidateWins =
+          data.episodePageUrls.count { it.isNotBlank() } >
+            current.episodePageUrls.count { it.isNotBlank() },
+      )
+      continue
+    }
     val candidates =
       withTimeoutOrNull(budget) {
         if (entry.isAnimation) {
@@ -1105,7 +1250,7 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
     for (candidate in provenCandidates(
       entry.displayTitle, candidates, entry.pageUrl,
     )) {
-      if (!forceRefresh && !current.detailsIncomplete()) break
+      if (!forceRefresh && !needsMore()) break
       val detailBudget = healBudgetMs(deadlineMs)
       if (detailBudget <= 0L) break
       val details =
@@ -1114,7 +1259,14 @@ internal suspend fun AdultResolver.crossMergeEntryDetails(
         }
       val data =
         (details as? NetworkResult.Success)?.data ?: continue
-      current = mergeEntryFields(current, data, forceRefresh)
+      // fix236: more episodes or a fresher date wins fields.
+      val candidateWins =
+        data.episodePageUrls.count { it.isNotBlank() } >
+          current.episodePageUrls.count { it.isNotBlank() } ||
+          (data.item.publishedAtUnix ?: 0L) >
+            (current.publishedAtUnix ?: 0L)
+      current =
+        mergeEntryFields(current, data, forceRefresh, candidateWins)
     }
   }
   DiagLogger.log(
@@ -1183,7 +1335,7 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
   val client = animationClient ?: return anime
   val deadlineMs = healDeadlineMs()
   var current = anime
-  for (source in WP_HENTAI_SOURCES) {
+  for (source in HENTAI_DETAILS_SOURCES) {
     val stillIncomplete =
       current.coverImageUrl.isNullOrBlank() ||
         current.description.isNullOrBlank() ||
@@ -1191,21 +1343,41 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
     if (!forceRefresh && !stillIncomplete) break
     val budget = healBudgetMs(deadlineMs)
     if (budget <= 0L) break
-    val candidates =
-      withTimeoutOrNull(budget) {
-        client.searchOneHentaiWpSource(source, anime.displayTitle)
-      } ?: continue
-    for (candidate in provenCandidates(
-      anime.displayTitle, candidates, null,
-    )) {
-      val detailBudget = healBudgetMs(deadlineMs)
-      if (detailBudget <= 0L) break
-      val details =
-        withTimeoutOrNull(detailBudget) {
-          client.fetchDetails(candidate)
+    // fix236: WP sources search+details; the three
+    // episode-only sources go through the adapter. Both
+    // yield the same AnimationDetails shape.
+    val provenDetails: List<AnimationDetails> =
+      if (source in WP_HENTAI_SOURCES) {
+        val candidates =
+          withTimeoutOrNull(budget) {
+            client.searchOneHentaiWpSource(source, anime.displayTitle)
+          } ?: continue
+        val out = ArrayList<AnimationDetails>()
+        for (candidate in provenCandidates(
+          anime.displayTitle, candidates, null,
+        )) {
+          val detailBudget = healBudgetMs(deadlineMs)
+          if (detailBudget <= 0L) break
+          val details =
+            withTimeoutOrNull(detailBudget) {
+              client.fetchDetails(candidate)
+            }
+          (details as? NetworkResult.Success)?.data?.let {
+            out.add(it)
+          }
+          // First proven candidate only, as before: no
+          // extra details requests on this path.
+          if (out.isNotEmpty()) break
         }
-      val data =
-        (details as? NetworkResult.Success)?.data ?: continue
+        out
+      } else {
+        listOfNotNull(
+          withTimeoutOrNull(minOf(10_000L, budget)) {
+            episodeOnlyHentaiDetails(source, anime.displayTitle)
+          },
+        )
+      }
+    for (data in provenDetails) {
       val item = data.item
       if (AnimationBlacklist.isBlockedText(item.title) ||
         AnimationBlacklist.isBlockedTags(item.tags)
@@ -1238,7 +1410,9 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
           episode.episodeNumber, episode,
         )
       }
-      data.episodePageUrls.forEachIndexed { index, _ ->
+      data.episodePageUrls.forEachIndexed { index, url ->
+        // fix236: gap padding is not an episode.
+        if (url.isBlank()) return@forEachIndexed
         val number = index + 1
         episodesByNumber.putIfAbsent(
           number,
@@ -1266,6 +1440,14 @@ internal suspend fun AdultResolver.mergeWpIntoHentaiAnime(
           genres = mergedGenres,
           episodes = episodes,
           episodesCount = episodes.size,
+          // fix236: freshest sane date wins.
+          publishedAtUnix =
+            listOfNotNull(current.publishedAtUnix, item.publishedAtUnix)
+              .filter {
+                it > 0L &&
+                  it <= System.currentTimeMillis() / 1000L + 86_400L
+              }
+              .maxOrNull(),
         )
       // A filled poster is stored under the original id so
       // home/search registry patching shows it on return.
