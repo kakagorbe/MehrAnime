@@ -1255,20 +1255,27 @@ class ComicRepositoryImpl(
     comicId: String,
     ownKind: ComicSourceKind,
     totalMs: Long = FALLBACK_TOTAL_TIMEOUT_MS,
+    // fix232: manual «آپدیت» bypasses the fallback cache
+    // (positive and negative) and any in-flight probe;
+    // the fresh verdict is still written back below.
+    forceRefresh: Boolean = false,
   ): ComicDetails? {
     val now = System.currentTimeMillis()
     val deferred: Deferred<ComicDetails?>
     synchronized(fallbackLock) {
-      fallbackCache[comicId]?.let { (atMs, cached) ->
-        val ttlMs =
-          if (cached != null) {
-            FALLBACK_POSITIVE_CACHE_MS
-          } else {
-            FALLBACK_NEGATIVE_CACHE_MS
-          }
-        if (now - atMs < ttlMs) return cached
+      if (!forceRefresh) {
+        fallbackCache[comicId]?.let { (atMs, cached) ->
+          val ttlMs =
+            if (cached != null) {
+              FALLBACK_POSITIVE_CACHE_MS
+            } else {
+              FALLBACK_NEGATIVE_CACHE_MS
+            }
+          if (now - atMs < ttlMs) return cached
+        }
       }
-      val inFlight = fallbackInFlight[comicId]
+      val inFlight =
+        if (forceRefresh) null else fallbackInFlight[comicId]
       if (inFlight != null) {
         deferred = inFlight
       } else {
@@ -1489,7 +1496,10 @@ class ComicRepositoryImpl(
     )
   }
 
-  override suspend fun getDetails(comicId: String): NetworkResult<ComicDetails> {
+  override suspend fun getDetails(
+    comicId: String,
+    forceRefresh: Boolean,
+  ): NetworkResult<ComicDetails> {
     val (kind, sourceKey) =
       parseComicId(comicId) ?: return NetworkResult.Error(NetworkFailure.NotFound())
     val client =
@@ -1538,7 +1548,7 @@ class ComicRepositoryImpl(
       // the local page still wins when no copy proves itself.
       val local = localDetails(comicId)
       val knownCount = knownSummary(comicId)?.chapterCount
-      if (local != null &&
+      if (local != null && !forceRefresh &&
         (knownCount == null || local.chapters.size >= knownCount)
       ) {
         return NetworkResult.Success(local)
@@ -1548,13 +1558,15 @@ class ComicRepositoryImpl(
           comicId,
           kind,
           totalMs = FALLBACK_SHORT_TIMEOUT_MS,
+          forceRefresh = forceRefresh,
         )?.let { return NetworkResult.Success(it) }
         return NetworkResult.Success(local)
       }
       // fix228: own source down — a proven same-title
       // copy on another source opens instead.
-      crossSourceDetails(comicId, kind)
-        ?.let { return NetworkResult.Success(it) }
+      crossSourceDetails(
+        comicId, kind, forceRefresh = forceRefresh,
+      )?.let { return NetworkResult.Success(it) }
       return result
     }
     // fix230: complete only the cover of a healthy payload.
