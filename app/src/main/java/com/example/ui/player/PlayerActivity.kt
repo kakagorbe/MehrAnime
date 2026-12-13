@@ -338,6 +338,10 @@ class PlayerActivity : ComponentActivity() {
                 if (s.playbackSource1Enabled) add(StreamingSource.FILMJOO)
                 if (s.playbackSource2Enabled) add(StreamingSource.BOLBOL_JAN)
                 if (s.playbackSource3Enabled) add(StreamingSource.ANIMEX)
+                // fix228: source 4 (AniVault) was missing here, so
+                // next-episode and mid-playback re-resolve never
+                // reached the AniVault phase (MainShell had it).
+                if (s.playbackSource4Enabled) add(StreamingSource.ANIVAULT)
               }
             },
           ),
@@ -2048,6 +2052,43 @@ class PlayerActivity : ComponentActivity() {
     okHttpDataSourceFactory.setDefaultRequestProperties(headers)
 
     val mediaItemBuilder = MediaItem.Builder().setUri(option.url)
+    // fix228: separate subtitle file (Filmjoo Persian; HStream /
+    // Oppai English) now loads in the internal player too, not
+    // only in the external one. Same data-source factory, so
+    // the Referer/UA headers and the adult-host routing above
+    // apply to the subtitle fetch as well. Unknown extensions
+    // are skipped instead of guessed; a subtitle load failure
+    // does not stop the video (Media3 reports it separately),
+    // and the existing text-track switch controls it.
+    val subtitleUrl = option.subtitleUrl?.takeIf { it.isNotBlank() }
+    if (subtitleUrl != null) {
+      val subtitleMime =
+        when (
+          subtitleUrl.substringBefore('?').substringBefore('#')
+            .substringAfterLast('.', "").lowercase()
+        ) {
+          "srt" -> MimeTypes.APPLICATION_SUBRIP
+          "vtt" -> MimeTypes.TEXT_VTT
+          "ass", "ssa" -> MimeTypes.TEXT_SSA
+          "ttml", "xml" -> MimeTypes.APPLICATION_TTML
+          else -> null
+        }
+      if (subtitleMime != null) {
+        mediaItemBuilder.setSubtitleConfigurations(
+          listOf(
+            MediaItem.SubtitleConfiguration.Builder(
+              android.net.Uri.parse(subtitleUrl)
+            )
+              .setMimeType(subtitleMime)
+              .setLanguage(
+                if (currentSource?.isAdultSource == true) "en" else "fa"
+              )
+              .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+              .build()
+          )
+        )
+      }
+    }
     if (option.url.contains(".m3u8", ignoreCase = true) ||
       option.url.startsWith("data:application/vnd.apple.mpegurl")
     ) {
