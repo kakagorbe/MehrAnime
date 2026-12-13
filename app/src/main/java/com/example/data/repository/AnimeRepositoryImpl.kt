@@ -65,13 +65,11 @@ class AnimeRepositoryImpl(
   internal val titleMappingDao: TitleMappingDao,
   private val streamingFallbackResolver: StreamingFallbackResolver = StreamingFallbackResolver(),
   // 1.0.2: new — "broken link" reports. Wiring (MainShell.kt,
-  // PlayerActivity.kt) must pass database.brokenLinkReportDao(); see NOTES.md.
   private val brokenLinkReportDao: BrokenLinkReportDao,
   // 1.0.3: Filmjoo knows Persian titles. Null when the caller does not
   // provide one; search/details then degrade (search returns an error
   // when no source client is wired at all).
   private val filmjooApiClient: FilmjooApiClient? = null,
-  // 1.0.5 (group F): multi-source search. Same nullable-optional pattern
   // as filmjooApiClient above: MainShell passes the real clients and
   // search merges them; without them search is source-less.
   internal val animexApiClient: AnimexApiClient? = null,
@@ -138,6 +136,9 @@ class AnimeRepositoryImpl(
   private val searchResultCache =
     LinkedHashMap<String, Pair<Long, List<Anime>>>()
   internal val searchGenreCache = LinkedHashMap<Int, List<String>>()
+
+  internal val borrowPosterCache =
+    LinkedHashMap<Int, Pair<Long, String?>>()
 
   private fun <T> freshCached(
     cache: LinkedHashMap<String, Pair<Long, T>>,
@@ -214,7 +215,6 @@ class AnimeRepositoryImpl(
     }
   }
 
-  // 1.0.10: Filmjoo search hits by mediaId, so [filmjooDetails] can build
   // metadata for a Filmjoo id without re-searching. The episodes API
   // carries no title and the media page needs the slug, so without a
   // cached hit (or a saved title mapping) a Filmjoo title cannot be
@@ -933,7 +933,6 @@ class AnimeRepositoryImpl(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
     }
-    // Canonical order is the priority order: Filmjoo first, then Animex,
     // then Bolbol Jan (see mergeSearchHits).
     val merged =
       mergeSearchHits(
@@ -1060,7 +1059,7 @@ class AnimeRepositoryImpl(
    * every mediaId fetch failed); an empty list = the source answered
    * with no hits.
    */
-  private suspend fun searchFilmjoo(query: String): List<Anime>? {
+  internal suspend fun searchFilmjoo(query: String): List<Anime>? {
     val client = filmjooApiClient ?: return null
     val hits =
       try {
@@ -1092,7 +1091,6 @@ class AnimeRepositoryImpl(
             // 1.0.11: persist the slug now, while it is known — after
             // a process restart the hit cache is empty and this saved
             // slug is what lets details recover the title (see
-            // filmjooDetailsFromSlug). Best-effort; never fails the search.
             saveFilmjooSlug(hit, mediaId)
             filmjooSearchResultToAnime(hit, mediaId)
           }
@@ -1103,7 +1101,7 @@ class AnimeRepositoryImpl(
   }
 
   /** Animex search: hits already carry their item id — no extra fetch. */
-  private suspend fun searchAnimex(query: String): List<Anime>? {
+  internal suspend fun searchAnimex(query: String): List<Anime>? {
     val client = animexApiClient ?: return null
     val hits =
       try {
@@ -1601,6 +1599,7 @@ class AnimeRepositoryImpl(
   override suspend fun getAnimeDetails(
     animeId: Int,
     forceRefresh: Boolean,
+    seedTitle: String?,
   ): NetworkResult<Anime> {
     // 1.0.10: dispatch on the id's source. `forceRefresh` is accepted
     // for signature compatibility; details are fetched fresh on every
@@ -1639,7 +1638,8 @@ class AnimeRepositoryImpl(
       SourceIds.SourceKind.SEXVIDEO ->
         adultResolver?.fetchSexVideoDetails(animeId)
           ?: NetworkResult.Error(NetworkFailure.NotFound())
-      SourceIds.SourceKind.LEGACY_ANILIST -> legacyDetails(animeId)
+      SourceIds.SourceKind.LEGACY_ANILIST ->
+        legacyDetails(animeId, seedTitle)
       null -> NetworkResult.Error(NetworkFailure.NotFound())
     }
     // fix228: a normal-source details error (Animex down, dead
@@ -1653,17 +1653,33 @@ class AnimeRepositoryImpl(
           kind == SourceIds.SourceKind.BOLBOL_JAN
         )
     ) {
-      return rescueDetailsFromSavedTitle(animeId, kind, result)
+      val rescued =
+        rescueDetailsFromSavedTitle(animeId, kind, result, seedTitle)
+      return if (rescued is NetworkResult.Success) {
+        NetworkResult.Success(fillEmptyNormalDetails(rescued.data))
+      } else {
+        rescued
+      }
+    }
+    if (result is NetworkResult.Success) {
+      val isNormal =
+        kind == SourceIds.SourceKind.FILMJOO ||
+          kind == SourceIds.SourceKind.ANIMEX ||
+          kind == SourceIds.SourceKind.BOLBOL_JAN ||
+          kind == SourceIds.SourceKind.LEGACY_ANILIST
+      return NetworkResult.Success(
+        if (isNormal) fillEmptyNormalDetails(result.data)
+        else result.data.withRepairedPosters()
+      )
     }
     return result
   }
 
-  override suspend fun borrowSexVideoPoster(animeId: Int): String? {
-    // 1.0.48: details-page only; non-sex-video ids have no poster
-    // to borrow and return null without touching any source.
-    if (SourceIds.kindOf(animeId) != SourceIds.SourceKind.SEXVIDEO) return null
-    return adultResolver?.borrowSexVideoPoster(animeId)
-  }
+  override suspend fun borrowSexVideoPoster(
+    animeId: Int,
+    seedTitle: String?,
+    seedYear: Int?,
+  ): String? = borrowPosterSequential(animeId, seedTitle, seedYear)
 
   override suspend fun enrichSexVideoDetails(animeId: Int): Anime? {
     // fix209 workB: details-page only, sex videos only.
@@ -2908,7 +2924,6 @@ class AnimeRepositoryImpl(
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.ANIMATION ||
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.SEXVIDEO
       ) {
-        // 1.0.22: forward the player's exclusion — the adult branch used
         // to drop it, so a failed Hanime re-resolve handed Hanime back
         // again and the player gave up with the error card.
         adultResolver?.resolveStreams(
@@ -2921,8 +2936,6 @@ class AnimeRepositoryImpl(
             NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
           )
       } else {
-        // 1.0.2: dub removed — the audioType argument is accepted for binary
-        // compatibility with existing callers and ignored; only Persian-subtitled
         // links are ever resolved (see StreamingFallbackResolver).
         streamingFallbackResolver.resolveWithFallback(
           titleCandidates = titleCandidatesFor(anime),
@@ -3080,13 +3093,11 @@ class AnimeRepositoryImpl(
     const val SOURCE_SEARCH_TIMEOUT_MS = 10_000L
     const val BOLBOL_SEARCH_TIMEOUT_MS = 15_000L
     // 1.0.11: after Filmjoo/Animex have answered, how long a search
-    // waits for Bolbol Jan before going on without it (see searchAnime).
     const val BOLBOL_SEARCH_GRACE_MS = 5_000L
     // 1.0.10: per-hit cap for the Filmjoo mediaId fetch, and the overall
     // cap for recovering a Filmjoo hit from saved titles in details.
     const val FILMJO0_MEDIA_ID_TIMEOUT_MS = 5_000L
     const val FILMJO0_DETAILS_SEARCH_TIMEOUT_MS = 15_000L
-    // 1.0.10: at most this many hits per source are kept per search page.
     const val MAX_SEARCH_HITS_PER_SOURCE = 10
     // 1.0.29: at most this many related titles are returned by
     // getRelatedAnime (see filterRelatedTitles).
