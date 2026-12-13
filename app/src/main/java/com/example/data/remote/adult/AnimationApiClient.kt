@@ -40,100 +40,6 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
-/** One animation video/series from one animation source. */
-data class AnimationItem(
-  val source: StreamingSource,
-  val rawId: String,
-  val title: String,
-  val pageUrl: String,
-  val posterUrl: String?,
-  val durationSeconds: Int? = null,
-  val views: Long = 0L,
-  val publishedAtUnix: Long? = null,
-  val tags: List<String> = emptyList(),
-  val episodeNumber: Int = 1,
-  val description: String? = null,
-  val isAiGenerated: Boolean = false,
-)
-
-data class AnimationPage(
-  val items: List<AnimationItem>,
-  val hasMore: Boolean,
-  // fix212: false when a source was cut/failed — the page
-  // cache then keeps this only 60 s (see storePage).
-  val complete: Boolean = true,
-)
-
-data class AnimationDetails(
-  val item: AnimationItem,
-  val episodePageUrls: List<String> = emptyList(),
-  val episodeTitles: List<String> = emptyList(),
-)
-
-/**
- * 1.0.83: hard blacklist for animation. List cards usually carry
- * no tags, so titles are checked in lists/search and the real
- * detail tags/categories are checked again before details or
- * playback are returned. Matching is normalised exact-phrase plus
- * whole-token stems, with elongated spellings collapsed, so
- * innocent words such as "grape" and "childhood friend" survive.
- */
-internal object AnimationBlacklist {
-  private val sourceNames =
-    setOf(
-      "rule34video", "porn3dx", "rulevid", "xvideos", "xhamster",
-      "hentaigasm", "watchhentai", "hentaimama", "eporner",
-      "rule34tube", "rule34 tube",
-      // Cross-section tubes (work7): their own names are
-      // stripped from displayed tags like every other source.
-      "pornhub", "redtube", "xnxx", "porntrex", "youjizz",
-      "tube8", "freepornvideos", "thumbzilla",
-    )
-
-  fun normalize(value: String): String =
-    AdultContentBlacklist.normalize(value)
-
-  fun isBlockedText(value: String): Boolean =
-    AdultContentBlacklist.isBlockedText(value)
-
-  fun isBlockedTags(tags: List<String>): Boolean =
-    AdultContentBlacklist.isBlockedTags(tags)
-
-  fun cleanTags(tags: List<String>): List<String> =
-    tags
-      .map { it.trim() }
-      .filter { it.isNotBlank() && it.length <= 60 }
-      .filter { normalize(it) !in sourceNames }
-      .filter { !isBlockedText(it) }
-      .distinctBy { normalize(it) }
-}
-
-/**
- * 1.0.83: animation sources merged into one newest-first list.
- * Dedicated sources (rule34video, porn3dx, rulevid), the
- * animation-tag feeds of XVideos/xHamster, and genre 3D of the
- * current hentai sources (Hentaigasm, WatchHentai, HentaiMama).
- * 1.0.84: Eporner (animation-tag feed only, xhr player path)
- * and rule34.tube (dedicated KVS source, license_code hash
- * decode) join — both playback paths proved live through the
- * old route 2026-12-07. Eporner keeps its real-film identity
- * (StreamingSource.EPORNER) with the same separate-mode
- * isolation as XVideos/xHamster; rule34.tube is RULE34TUBE.
- * Work7 (live 2026-12-10): six more real-film tubes join
- * through their own animation filters only (Pornhub hentai
- * category, RedTube cartoon tag, PornTrex hentai category,
- * XNXX/YouJizz/Tube8 anchored animation search with detail-
- * tag proof) — see SexVideoApiClient.fetchAnimationFeed.
- * Each keeps its own StreamingSource identity, so animation
- * domain ids (source + pageUrl) never collide with another
- * source or with the same video in the real-film section.
- *
- * Every source is failure-isolated and time-capped; one dead
- * source contributes nothing instead of failing the row/search.
- * All traffic uses the shared streaming client, whose worker
- * interceptor routes the registered adult hosts through the
- * worker — there is no direct fallback here.
- */
 class AnimationApiClient(
   private val okHttpClient: OkHttpClient,
   private val sexVideo: SexVideoApiClient? = null,
@@ -494,9 +400,11 @@ class AnimationApiClient(
           // apply now, every still-weak title keeps
           // strengthening behind the shown cards.
           val shown = cheapTitles(cached.items)
-          launchTitleFetches(shown, onTitlesUpdated)
-          launchPosterFetches(shown, onTitlesUpdated)
-          val refreshed = cached.copy(items = shown)
+          val shownNewest = cheapTitles(cached.newest)
+          launchTitleFetches(shown + shownNewest, onTitlesUpdated)
+          launchPosterFetches(shown + shownNewest, onTitlesUpdated)
+          val refreshed =
+            cached.copy(items = shown, newest = shownNewest)
           // fix212: re-storing an incomplete page would keep
           // pushing its 60 s expiry out on every hit.
           if (shown != cached.items && cached.complete) {
@@ -640,6 +548,13 @@ class AnimationApiClient(
                         cheapTitles(snapshotMerged)
                           .take(MAX_MERGED_PAGE_ITEMS),
                       hasMore = true,
+                      newest =
+                        cheapTitles(
+                          newestFreshItems(
+                            snapshotLists, query, cleanSelected,
+                            channels, safePage,
+                          ),
+                        ),
                     ),
                   )
                 }
@@ -678,13 +593,21 @@ class AnimationApiClient(
       // title left on it strengthens in the background.
       val shown =
         cheapTitles(merged).take(MAX_MERGED_PAGE_ITEMS)
-      launchTitleFetches(shown, onTitlesUpdated)
-      launchPosterFetches(shown, onTitlesUpdated)
+      val shownNewest =
+        cheapTitles(
+          newestFreshItems(
+            pages.map { it.items }, query, cleanSelected,
+            channels, safePage,
+          ),
+        )
+      launchTitleFetches(shown + shownNewest, onTitlesUpdated)
+      launchPosterFetches(shown + shownNewest, onTitlesUpdated)
       val resultPage =
         AnimationPage(
           items = shown,
           hasMore = pages.any { !it.failed && it.rawCount > 0 && it.hasMore },
           complete = pages.none { it.failed },
+          newest = shownNewest,
         )
       storePage(cacheKey, resultPage)
       if (prefetchNext && channels.isEmpty()) {
@@ -1119,7 +1042,7 @@ class AnimationApiClient(
     return false
   }
 
-  private fun isAiItem(item: AnimationItem): Boolean {
+  internal fun isAiItem(item: AnimationItem): Boolean {
     if (item.isAiGenerated) return true
     val forms = listOf("ai generated", "ai porn", "ai animation")
     val haystacks = listOf(item.title) + item.tags
@@ -1129,7 +1052,7 @@ class AnimationApiClient(
     }
   }
 
-  private fun strongTitleKey(title: String): String {
+  internal fun strongTitleKey(title: String): String {
     val stop =
       setOf(
         "episode", "ep", "part", "chapter", "volume", "vol",
@@ -1228,6 +1151,7 @@ class AnimationApiClient(
       tokens.count { it in titleTokens }
     }
   }
+
 
   // Dedicated animation sources
 
@@ -1872,9 +1796,15 @@ class AnimationApiClient(
           .filter { it.startsWith("tag-") }
           .map { it.removePrefix("tag-").replace('-', ' ') } +
           listOfNotNull(genreSlug?.replace('-', ' '))
+      // fix234: own-card date/views for the hentai newest
+      // merge; the animation 3D path keeps null/0 exactly.
+      val meta =
+        if (genreSlug == "3d") null else adultCardMeta(card)
       byUrl.getOrPut(pageUrl) {
         AnimationItem(
           source = StreamingSource.HENTAIGASM,
+          views = meta?.views ?: 0L,
+          publishedAtUnix = meta?.publishedAtUnix,
           rawId = pageUrl.trimEnd('/').substringAfterLast('/'),
           title = cleanTitle(title),
           pageUrl = pageUrl,
@@ -1945,13 +1875,23 @@ class AnimationApiClient(
           container?.selectFirst("img")?.attr("src"),
           link.selectFirst("img")?.attr("src"),
         )?.let { absoluteUrl(WATCHHENTAI_BASE, it) }
+      // fix234: own-card date/views for the hentai newest
+      // merge; the animation 3D path keeps null/0 exactly.
+      val meta =
+        if (genreSlug == "3d") null else adultCardMeta(link)
       byUrl.getOrPut(pageUrl) {
         AnimationItem(
           source = StreamingSource.WATCHHENTAI,
+          views = meta?.views ?: 0L,
+          publishedAtUnix = meta?.publishedAtUnix,
           rawId = pageUrl.trimEnd('/').substringAfterLast('/'),
           title = cleanTitle(title),
           pageUrl = pageUrl,
           posterUrl = poster?.takeIf { it.startsWith("http") },
+          // fix234: a real card date when the card carries one
+          // (data-timestamp / time[datetime] / relative text);
+          // null otherwise — never guessed.
+          publishedAtUnix = cardPublishedAtUnix(container),
           tags = listOfNotNull(genreSlug?.replace('-', ' ')),
         )
       }
@@ -2017,9 +1957,15 @@ class AnimationApiClient(
           container?.selectFirst("img")?.attr("src"),
           link.selectFirst("img")?.attr("src"),
         )?.let { absoluteUrl(HENTAIMAMA_BASE, it) }
+      // fix234: own-card date/views for the hentai newest
+      // merge; the animation 3D path keeps null/0 exactly.
+      val meta =
+        if (genreSlug == "3d") null else adultCardMeta(link)
       byUrl.getOrPut(pageUrl) {
         AnimationItem(
           source = StreamingSource.HENTAIMAMA,
+          views = meta?.views ?: 0L,
+          publishedAtUnix = meta?.publishedAtUnix,
           rawId = pageUrl.trimEnd('/').substringAfterLast('/'),
           title = cleanTitle(title),
           pageUrl = pageUrl,
@@ -3008,6 +2954,30 @@ class AnimationApiClient(
     return total.takeIf { it > 0 }
   }
 
+  /**
+   * fix234: publish date from a WordPress-style card, only
+   * when the card itself carries one: a data-timestamp
+   * (seconds or millis), a time[datetime] ISO value, or
+   * relative "x hours ago" text. Null when none is present.
+   */
+  private fun cardPublishedAtUnix(container: Element?): Long? {
+    if (container == null) return null
+    val stamp =
+      container.attr("data-timestamp").trim().toLongOrNull()
+        ?: container.selectFirst("[data-timestamp]")
+          ?.attr("data-timestamp")?.trim()?.toLongOrNull()
+    if (stamp != null && stamp > 0L) {
+      return if (stamp > 10_000_000_000L) stamp / 1000L else stamp
+    }
+    val dateTime =
+      container.selectFirst("time[datetime]")
+        ?.attr("datetime")?.trim().orEmpty()
+    if (dateTime.isNotBlank()) {
+      parsePublishedAt(dateTime)?.let { return it }
+    }
+    return parseRelativeUnix(container.text())
+  }
+
   private fun parseRelativeUnix(text: String): Long? {
     val match =
       Regex(
@@ -3131,7 +3101,7 @@ class AnimationApiClient(
       else -> NetworkFailure.Unknown(e)
     }
 
-  private companion object {
+  internal companion object {
     // fix204: cross-section tubes whose channel/model listings
     // serve the animation channel filter (proof from detail
     // tags). XNXX/XVideos have no proven server listing.
@@ -3161,6 +3131,21 @@ class AnimationApiClient(
     const val MAX_MERGED_PAGE_ITEMS = 80
     const val MIN_MERGED_PAGE_ITEMS = 20
     const val MAX_PER_SOURCE = 12
+    // fix234: proven-fresh sources for the newest row (live
+    // check 2026-12-13) + its caps. Membership alone is not
+    // enough: a card also needs a real parsed publish date.
+    val FRESH_ANIMATION_SOURCES =
+      setOf(
+        StreamingSource.PORN3DX,
+        StreamingSource.RULE34VIDEO,
+        StreamingSource.WATCHHENTAI,
+        StreamingSource.PORNTREX,
+        StreamingSource.REDTUBE,
+        StreamingSource.XVIDEOS,
+      )
+    const val MAX_NEWEST_ROW_ITEMS = 30
+    const val MAX_NEWEST_AGE_SECONDS = 90L * 86_400L
+    const val MAX_NEWEST_FUTURE_SECONDS = 86_400L
     const val MAX_PER_SERIES = 3
     const val MAX_AI_DEFAULT = 8
     const val MAX_VERIFY_CANDIDATES = 60
