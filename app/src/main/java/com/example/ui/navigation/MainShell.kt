@@ -161,9 +161,9 @@ fun MainShell(
 
   val splashTransitionState = remember { MutableTransitionState(false) }
   var splashFinished by rememberSaveable { mutableStateOf(false) }
-  // fix248: intro sample 1 - red manga wave first, then the app name
-  // is written fast (clip reveal keeps Persian letter joining), so
-  // the whole intro stays ~1.2s and never delays entry. A tap skips
+  // fix249: intro sample 1 - red manga wave first, then the app name
+  // is written at a readable pace (clip reveal keeps Persian letter
+  // joining); the whole intro is ~1.7s. A tap skips
   // it immediately; content underneath is composed from the start.
   val splashProgress = remember { Animatable(0f) }
   LaunchedEffect(splashFinished) {
@@ -171,7 +171,7 @@ fun MainShell(
       splashTransitionState.targetState = true
       splashProgress.animateTo(
         targetValue = 1f,
-        animationSpec = tween(durationMillis = 900, easing = LinearEasing),
+        animationSpec = tween(durationMillis = 1400, easing = LinearEasing),
       )
       splashTransitionState.targetState = false
       delay(300L)
@@ -1276,13 +1276,13 @@ fun MainShell(
       )
     }
 
-    // fix248: intro overlay - crescent moon, red manga wave first,
-    // then the name written fast right-to-left. Tap anywhere skips.
+    // fix249: intro overlay - crescent moon, red manga wave first,
+    // then the name written right-to-left. Tap anywhere skips.
     if (!splashFinished) {
       val progress = splashProgress.value
-      // Wave phase: first ~55% of the 900ms timeline.
+      // Wave phase: first ~55% of the 1400ms timeline.
       val waveProgress = (progress / 0.55f).coerceIn(0f, 1f)
-      // Name phase: starts at 35%, done by 90% (~500ms, fast).
+      // Name phase: starts at 35%, done by 90% (~770ms, readable).
       val nameProgress = ((progress - 0.35f) / 0.55f).coerceIn(0f, 1f)
       val moonProgress = (progress / 0.45f).coerceIn(0f, 1f)
       AnimatedVisibility(
@@ -1358,7 +1358,7 @@ fun MainShell(
                 ),
               )
             }
-            // Name written fast: clip reveal from the right keeps the
+            // Name written at a readable pace: clip reveal from the right keeps the
             // Persian letters joined while it appears letter by letter.
             Box(
               modifier =
