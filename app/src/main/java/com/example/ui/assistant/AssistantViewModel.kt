@@ -92,6 +92,13 @@ class AssistantViewModel(
       viewModelScope.launch {
         val history = _uiState.value.messages
         try {
+          // fix242: right after a fixed-password (admin key)
+          // unlock the assistant token may still be fetching in
+          // the background; wait briefly so this first turn is
+          // already authorized instead of answering locked.
+          if (adultUnlocked && adultPasswordStore.assistantToken == null) {
+            adultPasswordStore.awaitAssistantToken()
+          }
         when (
           val outcome =
             client.chat(
