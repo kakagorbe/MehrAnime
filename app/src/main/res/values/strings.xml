@@ -836,4 +836,17 @@
     <string name="details_refresh_chapters_added">آپدیت با موفقیت انجام شد؛ %1$s فصل تازه اضافه شد</string>
     <string name="details_refresh_none">نیازی به آپدیت نیست؛ همه‌چیز به‌روزه</string>
     <string name="details_refresh_error">آپدیت ارور خورد؛ دوباره امتحان کن</string>
+    <string name="app_update_section">بروزرسانی برنامه</string>
+    <string name="app_update_bubble">نسخه تازه اومده؛ بزن ببین</string>
+    <string name="app_update_checking">در حال بررسی نسخه تازه…</string>
+    <string name="app_update_up_to_date">برنامه‌ات به‌روزه</string>
+    <string name="app_update_available">نسخه تازه آماده‌ست</string>
+    <string name="app_update_downloading">در حال دانلود… %1$d٪</string>
+    <string name="app_update_downloaded">دانلود تموم شد؛ نصب کن</string>
+    <string name="app_update_install_permission">اول اجازه نصب رو بده، بعد دوباره نصب رو بزن</string>
+    <string name="app_update_error">نشد؛ اینترنت رو چک کن و دوباره امتحان کن</string>
+    <string name="app_update_check_button">بررسی دوباره</string>
+    <string name="app_update_download_button">دانلود نسخه تازه</string>
+    <string name="app_update_install_button">نصب</string>
+    <string name="app_update_retry_button">تلاش دوباره</string>
 </resources>
