@@ -29,6 +29,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +81,7 @@ data class AppUpdateState(
   val latestVersionCode: Int? = null,
   val progressPercent: Int = 0,
   val errorKind: String? = null,
+  val releaseNotes: String? = null,
 ) {
   val updateAvailable: Boolean
     get() =
@@ -110,7 +114,7 @@ object AppUpdateManager {
     _state.update { it.copy(status = AppUpdateStatus.CHECKING, errorKind = null) }
     scope.launch {
       val result = runCatching { fetchLatest() }
-      result.onSuccess { (code, url) ->
+      result.onSuccess { (code, url, notes) ->
         apkUrl = url
         if (code != null && url != null && code > BuildConfig.VERSION_CODE) {
           _state.update {
@@ -118,6 +122,7 @@ object AppUpdateManager {
               status = AppUpdateStatus.AVAILABLE,
               latestVersionCode = code,
               errorKind = null,
+              releaseNotes = notes,
             )
           }
         } else {
@@ -126,6 +131,7 @@ object AppUpdateManager {
               status = AppUpdateStatus.UP_TO_DATE,
               latestVersionCode = code,
               errorKind = null,
+              releaseNotes = null,
             )
           }
         }
@@ -137,7 +143,7 @@ object AppUpdateManager {
     }
   }
 
-  private fun fetchLatest(): Pair<Int?, String?> {
+  private fun fetchLatest(): Triple<Int?, String?, String?> {
     val connection =
       (URL(LATEST_RELEASE_URL).openConnection() as HttpURLConnection).apply {
         connectTimeout = 10_000
@@ -172,10 +178,31 @@ object AppUpdateManager {
         }
       }
       val code = parseVersionCode(tag) ?: parseVersionCode(apkName)
-      return code to apk
+      val notes = cleanReleaseNotes(json.optString("body"))
+      return Triple(code, apk, notes)
     } finally {
       connection.disconnect()
     }
+  }
+
+  // Release notes written by Amin on GitHub, shown in Settings so
+  // the user knows what the update is for. Empty stays empty: no
+  // invented text. Light markdown cleanup, hard length cap.
+  internal fun cleanReleaseNotes(raw: String?): String? {
+    val text = raw.orEmpty()
+      .replace("\r\n", "\n")
+      .lines()
+      .map { line ->
+        line.trim()
+          .removePrefix("### ").removePrefix("## ").removePrefix("# ")
+          .removePrefix("- ").removePrefix("* ")
+          .replace("**", "").replace("__", "").replace("`", "")
+      }
+      .joinToString("\n")
+      .replace(Regex("\n{3,}"), "\n\n")
+      .trim()
+    if (text.isBlank()) return null
+    return if (text.length > 2000) text.take(2000).trimEnd() + "…" else text
   }
 
   // Tag form is vc136 (the app versionCode). A plain number tag also
@@ -422,6 +449,53 @@ fun AppUpdateSettingsSection(modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.onSurface,
           )
+        }
+        val notes = state.releaseNotes
+        if (state.updateAvailable && !notes.isNullOrBlank()) {
+          var notesOpen by remember(state.latestVersionCode) {
+            mutableStateOf(false)
+          }
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier =
+              Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { notesOpen = !notesOpen }
+                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .testTag("app_update_notes_trigger"),
+          ) {
+            Text(
+              text = stringResource(R.string.app_update_notes),
+              style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = FontWeight.Bold
+              ),
+              color = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.weight(1f),
+            )
+            Text(
+              text = if (notesOpen) "▴" else "▾",
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          if (notesOpen) {
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+              border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.30f)
+              ),
+              modifier = Modifier.fillMaxWidth().testTag("app_update_notes_body"),
+            ) {
+              Text(
+                text = notes,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(12.dp),
+              )
+            }
+          }
         }
         if (state.status == AppUpdateStatus.DOWNLOADING) {
           LinearProgressIndicator(
