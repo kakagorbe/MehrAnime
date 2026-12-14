@@ -847,4 +847,5 @@
     <string name="app_update_download_button">Download new version</string>
     <string name="app_update_install_button">Install</string>
     <string name="app_update_retry_button">Try again</string>
+    <string name="app_update_notes">Update notes</string>
 </resources>
