@@ -10,14 +10,18 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,9 +47,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -154,14 +161,20 @@ fun MainShell(
 
   val splashTransitionState = remember { MutableTransitionState(false) }
   var splashFinished by rememberSaveable { mutableStateOf(false) }
-  var splashGlowExpanded by remember { mutableStateOf(false) }
+  // fix248: intro sample 1 - red manga wave first, then the app name
+  // is written fast (clip reveal keeps Persian letter joining), so
+  // the whole intro stays ~1.2s and never delays entry. A tap skips
+  // it immediately; content underneath is composed from the start.
+  val splashProgress = remember { Animatable(0f) }
   LaunchedEffect(splashFinished) {
     if (!splashFinished) {
       splashTransitionState.targetState = true
-      splashGlowExpanded = true
-      delay(750L) // 1.0.5 (group H): splash hold 1550 -> 750ms
+      splashProgress.animateTo(
+        targetValue = 1f,
+        animationSpec = tween(durationMillis = 900, easing = LinearEasing),
+      )
       splashTransitionState.targetState = false
-      delay(450L)
+      delay(300L)
       splashFinished = true
     }
   }
@@ -1263,74 +1276,108 @@ fun MainShell(
       )
     }
 
-    // 1.0.5 (group H): splash shortened from 2s to ~1.2s (750ms hold + 450ms
-    // exit); intro tweens scaled down to match so the animation still
-    // finishes before the exit. Content underneath is composed from the
-    // start, so an early exit only reveals Home's own loading state,
-    // never a blank screen. Cinematic Launch Splash Overlay: glows from
-    // center then slides up to reveal Home
+    // fix248: intro overlay - crescent moon, red manga wave first,
+    // then the name written fast right-to-left. Tap anywhere skips.
     if (!splashFinished) {
-      val logoScale by
-        animateFloatAsState(
-          targetValue = if (splashGlowExpanded) 1f else 0.84f,
-          animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
-          label = "splash_logo_scale",
-        )
-      val haloScale by
-        animateFloatAsState(
-          targetValue = if (splashGlowExpanded) 1.3f else 0.55f,
-          animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
-          label = "splash_halo_scale",
-        )
-      val haloAlpha by
-        animateFloatAsState(
-          targetValue = if (splashGlowExpanded) 0.42f else 0f,
-          animationSpec = tween(durationMillis = 600, easing = FastOutSlowInEasing),
-          label = "splash_halo_alpha",
-        )
-
+      val progress = splashProgress.value
+      // Wave phase: first ~55% of the 900ms timeline.
+      val waveProgress = (progress / 0.55f).coerceIn(0f, 1f)
+      // Name phase: starts at 35%, done by 90% (~500ms, fast).
+      val nameProgress = ((progress - 0.35f) / 0.55f).coerceIn(0f, 1f)
+      val moonProgress = (progress / 0.45f).coerceIn(0f, 1f)
       AnimatedVisibility(
         visibleState = splashTransitionState,
-        enter = fadeIn(animationSpec = tween(durationMillis = 300)),
+        enter = fadeIn(animationSpec = tween(durationMillis = 200)),
         exit =
           slideOutVertically(
-            animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
+            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
             targetOffsetY = { -it },
-          ) + fadeOut(animationSpec = tween(durationMillis = 420)),
+          ) + fadeOut(animationSpec = tween(durationMillis = 280)),
         modifier = Modifier.fillMaxSize().testTag("mehr_splash_overlay"),
       ) {
         Box(
           modifier =
             Modifier.fillMaxSize()
-              .background(
-                Brush.radialGradient(
-                  colors =
-                    listOf(
-                      primaryAmbient.copy(alpha = 0.34f),
-                      MaterialTheme.colorScheme.background,
-                    )
-                )
-              ),
+              .background(MaterialTheme.colorScheme.background)
+              .clickable { splashFinished = true },
           contentAlignment = Alignment.Center,
         ) {
-          Box(
-            modifier =
-              Modifier.size(280.dp)
-                .scale(haloScale)
-                .alpha(haloAlpha)
-                .background(
-                  Brush.radialGradient(
-                    colors =
-                      listOf(
-                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
-                        secondaryAmbient.copy(alpha = 0.25f),
-                        Color.Transparent,
-                      )
-                  )
+          // Red manga wave: three expanding rings from the center.
+          Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val maxRadius = size.maxDimension * 0.62f
+            for (ring in 0..2) {
+              val ringProgress =
+                (waveProgress - ring * 0.18f).coerceIn(0f, 1f)
+              if (ringProgress > 0f) {
+                drawCircle(
+                  color = Color(0xFFE53935).copy(
+                    alpha = (1f - ringProgress) * 0.55f
+                  ),
+                  radius = maxRadius * ringProgress,
+                  center = center,
+                  style = Stroke(width = 3.dp.toPx()),
                 )
-          )
-          Box(modifier = Modifier.scale(logoScale)) {
-            MehrAnimeLogo(size = MehrAnimeLogoSize.LARGE, showWordmark = true)
+              }
+            }
+          }
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+          ) {
+            // Crescent moon logo, drawn so it follows the dark theme.
+            val splashBackground = MaterialTheme.colorScheme.background
+            Canvas(
+              modifier =
+                Modifier.size(96.dp)
+                  .scale(0.8f + 0.2f * moonProgress)
+                  .alpha(moonProgress)
+            ) {
+              val radius = size.minDimension / 2f
+              val center = Offset(size.width / 2f, size.height / 2f)
+              drawCircle(
+                color = Color(0xFFF5F0E6),
+                radius = radius,
+                center = center,
+              )
+              // Offset cut-out turns the disc into a crescent.
+              drawCircle(
+                color = splashBackground,
+                radius = radius * 0.82f,
+                center = Offset(
+                  center.x + radius * 0.42f,
+                  center.y - radius * 0.28f,
+                ),
+              )
+              drawCircle(
+                color = Color(0xFFE53935),
+                radius = radius * 0.16f,
+                center = Offset(
+                  center.x + radius * 0.55f,
+                  center.y - radius * 0.45f,
+                ),
+              )
+            }
+            // Name written fast: clip reveal from the right keeps the
+            // Persian letters joined while it appears letter by letter.
+            Box(
+              modifier =
+                Modifier.drawWithContent {
+                  clipRect(
+                    left = size.width * (1f - nameProgress),
+                    top = 0f,
+                    right = size.width,
+                    bottom = size.height,
+                  ) {
+                    this@drawWithContent.drawContent()
+                  }
+                }
+            ) {
+              MehrAnimeLogo(
+                size = MehrAnimeLogoSize.LARGE,
+                showWordmark = true,
+              )
+            }
           }
         }
       }
