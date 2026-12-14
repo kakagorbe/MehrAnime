@@ -4,4 +4,6 @@
     <files-path name="downloads" path="downloads/" />
     <!-- 1.0.16: cached separate subtitle files handed to MX Player. -->
     <cache-path name="subtitles" path="subtitles/" />
+    <!-- fix246: downloaded update APK handed to the system installer. -->
+    <cache-path name="updates" path="updates/" />
 </paths>
