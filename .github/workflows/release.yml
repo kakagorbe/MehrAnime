@@ -59,13 +59,15 @@ jobs:
           VC=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts | grep -oE '[0-9]+$' | head -n 1)
           test -n "$VC"
           TAG="vc$VC"
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK_SRC" MehrAnime.apk
+          APK=MehrAnime.apk
           test -f "$APK"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
           else
             gh release create "$TAG" "$APK" \
               --draft \
-              --title "Mehr Anime $TAG" \
+              --title "Mehr Anime" \
               --notes "توضیحات آپدیت را اینجا بنویسید."
           fi
