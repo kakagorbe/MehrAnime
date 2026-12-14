@@ -129,6 +129,9 @@ import com.example.ui.search.SearchViewModel
 import com.example.ui.section.SectionScreen
 import com.example.ui.section.SectionViewModel
 import com.example.ui.settings.SettingsScreen
+import com.example.ui.update.AppUpdateBubble
+import com.example.ui.update.AppUpdateManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.theme.LocalGlassHazeState
 import com.example.ui.theme.LocalMehrColors
@@ -383,6 +386,11 @@ fun MainShell(
   val browseAnimexApiClient = remember(appContext) {
     AnimexApiClient(NetworkModule.provideStreamingOkHttpClient())
   }
+
+  // fix246: light background self-update check, once per launch.
+  LaunchedEffect(Unit) { AppUpdateManager.check(appContext) }
+  val appUpdateState by AppUpdateManager.state.collectAsStateWithLifecycle()
+  var appUpdateBubbleDismissed by rememberSaveable { mutableStateOf(false) }
 
   val navController = rememberNavController()
   val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -1227,6 +1235,31 @@ fun MainShell(
               end = 16.dp,
               bottom = if (showBottomBar) 96.dp else 22.dp,
             ),
+      )
+    }
+
+    // fix246 sample 1: floating update bubble at the bottom, only
+    // while an update waits, only on top-level pages (never over the
+    // player, details, search, assistant or Settings itself). Tap
+    // goes to Settings; closing hides it for this launch and the
+    // red dot in Settings stays.
+    val showUpdateBubble =
+      splashFinished &&
+        !appUpdateBubbleDismissed &&
+        appUpdateState.updateAvailable &&
+        currentRoute != MehrRoutes.SETTINGS &&
+        currentRoute != MehrRoutes.ASSISTANT &&
+        currentRoute?.startsWith(MehrRoutes.SEARCH_BASE) != true &&
+        currentRoute?.startsWith(MehrRoutes.SECTION_BASE) != true &&
+        currentRoute?.startsWith("details/") != true &&
+        currentRoute?.startsWith("comic/") != true
+    if (showUpdateBubble) {
+      AppUpdateBubble(
+        onOpenSettings = { navigateToTab(MehrRoutes.SETTINGS) },
+        onDismiss = { appUpdateBubbleDismissed = true },
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .padding(bottom = if (showBottomBar) 96.dp else 22.dp),
       )
     }
 
