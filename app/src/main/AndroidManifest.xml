@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- fix246: in-app self-update install (user confirms in the system installer). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Required for EpisodeDownloadWorker.setForeground() with type DATA_SYNC
          (targetSdk 36 / Android 14+): without the DATA_SYNC foreground-service
          permission, setForeground() throws on WorkManager's service thread and
