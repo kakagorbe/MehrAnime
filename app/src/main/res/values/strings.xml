@@ -849,4 +849,5 @@
     <string name="app_update_download_button">دانلود نسخه تازه</string>
     <string name="app_update_install_button">نصب</string>
     <string name="app_update_retry_button">تلاش دوباره</string>
+    <string name="app_update_notes">توضیحات آپدیت</string>
 </resources>
