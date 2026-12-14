@@ -816,6 +816,7 @@
     <string name="assistant_searching">دارم تو منبع‌ها می‌گردم…</string>
     <string name="assistant_nearest">دقیقش پیدا نشد؛ نزدیک‌ترین‌ها اینان:</string>
     <string name="assistant_no_results">چیزی پیدا نشد. یه کم دیگه توضیح بده یا اسمش رو جور دیگه بگو، دوباره می‌گردم.</string>
+    <string name="assistant_no_more_results">دیگه نتیجه تازه‌ای نمونده؛ هرچی بود نشونت دادم. یه کم فرقش بده یا موضوع تازه بگو، دوباره می‌گردم.</string>
     <string name="assistant_search_failed">جستجو به منبع‌ها نرسید. اینترنت یا فیلترشکن رو چک کن و دوباره بگو.</string>
     <string name="assistant_worker_unavailable">دستیار هنوز فعال نشده یا سرورش جواب نمی‌ده. بعداً دوباره امتحان کن.</string>
     <string name="assistant_open_gate">باز کردن بخش بزرگسالان</string>
