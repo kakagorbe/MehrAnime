@@ -102,6 +102,7 @@ import com.example.ui.player.PlayerSubtitleStyle
 import com.example.ui.player.SubtitleStyleEditor
 import com.example.ui.player.toPlayerSubtitleStyle
 import com.example.ui.theme.LocalMehrColors
+import com.example.ui.update.AppUpdateSettingsSection
 import com.example.ui.theme.themePreviewAccent
 import com.example.ui.theme.themePreviewSecondary
 import com.example.ui.theme.toFontFamily
@@ -276,6 +277,12 @@ fun SettingsScreen(
           color = MaterialTheme.colorScheme.onBackground,
           modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
         )
+      }
+
+      // fix246 sample 4: self-update states live here, red dot on
+      // the section while an update waits.
+      item(key = "section_app_update") {
+        AppUpdateSettingsSection()
       }
 
       // 1. Language & Display
