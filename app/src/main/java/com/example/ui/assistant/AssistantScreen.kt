@@ -474,6 +474,11 @@ private fun AssistantMessageBlock(
     if (message.noResults) {
       AssistantBubble(stringResource(R.string.assistant_no_results))
     }
+    if (message.noMoreResults) {
+      AssistantBubble(
+        stringResource(R.string.assistant_no_more_results),
+      )
+    }
     if (message.searchFailed) {
       AssistantBubble(stringResource(R.string.assistant_search_failed))
     }
