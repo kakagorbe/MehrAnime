@@ -174,6 +174,11 @@ data class AssistantMessage(
   val adultLocked: Boolean = false,
   val searchFailed: Boolean = false,
   val noResults: Boolean = false,
+  /**
+   * fix241: «یکی دیگه» ran out of fresh results in this
+   * session — everything matching was already shown.
+   */
+  val noMoreResults: Boolean = false,
 )
 
 data class AssistantUiState(
