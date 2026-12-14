@@ -47,6 +47,20 @@ class AssistantViewModel(
   private var lastPlan: AssistantPlan? = null
   private var turnJob: Job? = null
 
+  /**
+   * fix241: titles already shown in this assistant session, per
+   * section, so «یکی دیگه» / «بازم پیدا کن» never repeats the
+   * same cards. Session-only by construction: it lives in this
+   * ViewModel's memory and is never persisted. Closing the app
+   * kills the process, leaving the assistant pops its nav
+   * destination and clears this ViewModel, and the chat reset
+   * button clears it in [clearConversation] — all three wipe it.
+   * Per-section keys keep sections isolated: anime titles never
+   * exclude adult results or the other way round.
+   */
+  private val shownTitles =
+    mutableMapOf<AssistantSection, LinkedHashSet<String>>()
+
   /** True while the adults gate is open in this session. */
   val adultUnlocked: Boolean
     get() = adultPasswordStore.isUnlockedThisSession
@@ -152,14 +166,49 @@ class AssistantViewModel(
       _uiState.update { it.copy(isThinking = false) }
       return
     }
+    // fix241: a refine («یکی دیگه») or a repeat of the same
+    // search («بازم پیدا کن», which the model may return as a
+    // fresh SEARCH with the same terms) excludes every title
+    // already shown in this section during this session. A
+    // genuinely new search is not filtered by old results.
+    val previous = lastPlan
+    val sameSearch =
+      previous != null &&
+        previous.section == plan.section &&
+        previous.query.equals(plan.query, ignoreCase = true) &&
+        previous.genres.map { it.lowercase() }.toSet() ==
+          plan.genres.map { it.lowercase() }.toSet() &&
+        previous.countries.map { it.lowercase() }.toSet() ==
+          plan.countries.map { it.lowercase() }.toSet() &&
+        previous.channels.map { it.lowercase() }.toSet() ==
+          plan.channels.map { it.lowercase() }.toSet()
+    val sessionExclusions =
+      if (plan.action == AssistantAction.REFINE || sameSearch) {
+        shownTitles[plan.section].orEmpty()
+      } else {
+        emptySet()
+      }
+    val effectivePlan =
+      if (sessionExclusions.isEmpty()) {
+        plan
+      } else {
+        plan.copy(
+          excludeTitles =
+            (plan.excludeTitles + sessionExclusions).distinct(),
+        )
+      }
     lastPlan = plan
     _uiState.update { it.copy(isSearching = true) }
-    val outcome = engine.execute(plan)
+    val outcome = engine.execute(effectivePlan)
     // fix225: the subscription can expire during a long search;
     // adult cards are only delivered while the gate is still open.
     val gateStillOpen = !plan.section.isAdult || adultUnlocked
     refreshAdultGate()
     _uiState.update { it.copy(isThinking = false, isSearching = false) }
+    // fix241: only cards the user actually saw are remembered.
+    if (gateStillOpen && outcome.cards.isNotEmpty()) {
+      rememberShown(plan.section, outcome.cards)
+    }
     appendAssistant(
       text = plan.reply,
       cards = if (gateStillOpen) outcome.cards else emptyList(),
@@ -167,8 +216,43 @@ class AssistantViewModel(
       nearestOnly = outcome.nearestOnly,
       navigateTo = plan.navigateTo,
       searchFailed = outcome.failed,
-      noResults = outcome.cards.isEmpty() && !outcome.failed,
+      noResults = outcome.cards.isEmpty() && !outcome.failed &&
+        sessionExclusions.isEmpty(),
+      // fix241: fresh results ran out — say so honestly instead
+      // of repeating old cards or pretending nothing exists.
+      noMoreResults = outcome.cards.isEmpty() && !outcome.failed &&
+        sessionExclusions.isNotEmpty(),
     )
+  }
+
+  /**
+   * fix241: remember every title variant of the shown cards
+   * (display / romaji / english / native / synonyms) so the
+   * same item cannot slip back under another title. Capped so
+   * a long session cannot grow without bound; oldest go first.
+   */
+  private fun rememberShown(
+    section: AssistantSection,
+    cards: List<AssistantCard>,
+  ) {
+    val shown = shownTitles.getOrPut(section) { LinkedHashSet() }
+    for (card in cards) {
+      when (card) {
+        is AssistantCard.AnimeCard -> {
+          val anime = card.anime
+          shown.addAll(
+            listOfNotNull(
+              anime.displayTitle, anime.romajiTitle,
+              anime.englishTitle, anime.nativeTitle,
+            ) + anime.synonyms,
+          )
+        }
+        is AssistantCard.ComicCard -> shown.add(card.title)
+      }
+    }
+    while (shown.size > MAX_SHOWN_TITLES_PER_SECTION) {
+      shown.remove(shown.first())
+    }
   }
 
   private fun appendAssistant(
@@ -179,6 +263,7 @@ class AssistantViewModel(
     adultLocked: Boolean = false,
     searchFailed: Boolean = false,
     noResults: Boolean = false,
+    noMoreResults: Boolean = false,
   ) {
     _uiState.update {
       it.copy(
@@ -194,6 +279,7 @@ class AssistantViewModel(
               adultLocked = adultLocked,
               searchFailed = searchFailed,
               noResults = noResults,
+              noMoreResults = noMoreResults,
             ),
       )
     }
@@ -203,6 +289,8 @@ class AssistantViewModel(
     turnJob?.cancel()
     tasteNote = ""
     lastPlan = null
+    // fix241: chat reset also wipes the shown-title memory.
+    shownTitles.clear()
     _uiState.value = AssistantUiState(adultUnlocked = adultUnlocked)
   }
 
@@ -246,6 +334,11 @@ class AssistantViewModel(
         )
       }
     }
+  }
+
+  companion object {
+    /** fix241: bound on remembered titles per section. */
+    private const val MAX_SHOWN_TITLES_PER_SECTION = 600
   }
 
   class Factory(
