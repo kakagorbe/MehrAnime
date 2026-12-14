@@ -815,6 +815,7 @@
     <string name="assistant_searching">Searching the sources…</string>
     <string name="assistant_nearest">No exact match; here are the closest:</string>
     <string name="assistant_no_results">Nothing found. Describe it a bit more or say the name differently and I will search again.</string>
+    <string name="assistant_no_more_results">No fresh results left; I already showed you everything that matched. Change it a little or name a new topic and I will search again.</string>
     <string name="assistant_search_failed">The search could not reach the sources. Check your connection or VPN and ask again.</string>
     <string name="assistant_worker_unavailable">The assistant is not activated yet or its server is not answering. Try again later.</string>
     <string name="assistant_open_gate">Open the adults section</string>
