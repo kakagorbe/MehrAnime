@@ -834,4 +834,17 @@
     <string name="details_refresh_chapters_added">Update done; %1$s new chapter(s) added</string>
     <string name="details_refresh_none">No update needed; everything is up to date</string>
     <string name="details_refresh_error">Update failed; try again</string>
+    <string name="app_update_section">App update</string>
+    <string name="app_update_bubble">A new version is here; tap to see</string>
+    <string name="app_update_checking">Checking for a new version…</string>
+    <string name="app_update_up_to_date">Your app is up to date</string>
+    <string name="app_update_available">A new version is ready</string>
+    <string name="app_update_downloading">Downloading… %1$d%%</string>
+    <string name="app_update_downloaded">Download done; install it</string>
+    <string name="app_update_install_permission">Allow installs first, then tap install again</string>
+    <string name="app_update_error">It failed; check your internet and try again</string>
+    <string name="app_update_check_button">Check again</string>
+    <string name="app_update_download_button">Download new version</string>
+    <string name="app_update_install_button">Install</string>
+    <string name="app_update_retry_button">Try again</string>
 </resources>
