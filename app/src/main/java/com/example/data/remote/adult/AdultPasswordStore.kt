@@ -1,6 +1,13 @@
 package com.example.data.remote.adult
 
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Adults-section password check (1.0.21).
@@ -57,12 +64,26 @@ class AdultPasswordStore {
    * fix220: assistant token issued by the subscription Worker at
    * check time (same adult subscription — the assistant has no
    * separate subscription). Memory-only, never persisted, cleared
-   * on lock; the entered key itself is still never kept. A
-   * fixed-password unlock has no token, so adult assistant search
-   * stays off until a subscription key is entered.
+   * on lock; the entered key itself is still never kept.
+   *
+   * fix242: a fixed-password (admin key) unlock now ALSO gets an
+   * assistant token, so the admin key works everywhere including
+   * the assistant, exactly like a panel subscription key. The
+   * token is fetched in the background (see
+   * [fetchAssistantTokenForFixedPassword]) so unlocking stays
+   * instant and local; if the Worker cannot be reached the gate
+   * still opens and only adult assistant search waits for the
+   * next unlock entry.
    */
   var assistantToken: String? = null
     private set
+
+  /** fix242: background token fetch for a fixed-password unlock. */
+  private val tokenScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var assistantTokenJob: Job? = null
+
+  /** fix242: bumped on lock so a late token fetch never lands. */
+  private var unlockGeneration: Int = 0
 
   val isUnlockedThisSession: Boolean
     get() = unlocked && !isSubscriptionExpired()
@@ -81,6 +102,57 @@ class AdultPasswordStore {
     unlocked = false
     unlockExpiresAtMs = null
     assistantToken = null
+    unlockGeneration += 1
+    assistantTokenJob?.cancel()
+    assistantTokenJob = null
+  }
+
+  /**
+   * fix242: waits briefly for a background fixed-password token
+   * fetch (assistant send path), so asking the assistant right
+   * after unlocking does not race the token. No-op when a token
+   * is already held or no fetch is running.
+   */
+  suspend fun awaitAssistantToken(timeoutMs: Long = 5_000L) {
+    val job = assistantTokenJob ?: return
+    if (assistantToken != null || !job.isActive) return
+    withTimeoutOrNull(timeoutMs) { job.join() }
+  }
+
+  /**
+   * fix242: best-effort assistant-token fetch after a fixed
+   * password unlock. The entered text travels in the POST JSON
+   * body to the same subscription Worker check that subscription
+   * keys already use (HTTPS, never logged, never persisted, held
+   * only for this in-flight call); the Worker verifies it against
+   * the same salted hash and issues the same assistant token a
+   * panel key gets. Runs in the background: unlocking never waits
+   * on the network, and any failure (old Worker, unreachable)
+   * leaves the gate open with adult assistant search off until
+   * the key is entered again.
+   */
+  private fun fetchAssistantTokenForFixedPassword(password: String) {
+    if (assistantToken != null || !isSubscriptionConfigured) return
+    if (assistantTokenJob?.isActive == true) return
+    val generation = unlockGeneration
+    assistantTokenJob = tokenScope.launch {
+      try {
+        val result = subscriptionChecker.check(SUBSCRIPTION_URLS, password)
+        if (result is SubscriptionCheckResult.Valid &&
+          generation == unlockGeneration &&
+          unlocked &&
+          unlockExpiresAtMs == null
+        ) {
+          // Token only: a fixed unlock has no expiry, whatever
+          // expiry the Worker answer carried is ignored.
+          assistantToken = result.assistantToken ?: assistantToken
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        // Best effort only; the gate is already open.
+      }
+    }
   }
 
   /**
@@ -105,7 +177,12 @@ class AdultPasswordStore {
    * invalid key, never an unlock.
    */
   suspend fun verifyPasswordOrSubscription(password: String): PasswordCheckOutcome {
-    if (verify(password)) return PasswordCheckOutcome.OK
+    if (verify(password)) {
+      // fix242: admin key works for the assistant too — fetch
+      // its token in the background, unlock stays instant.
+      fetchAssistantTokenForFixedPassword(password)
+      return PasswordCheckOutcome.OK
+    }
     if (!isSubscriptionConfigured) return PasswordCheckOutcome.WRONG
     return when (
       val result = subscriptionChecker.check(SUBSCRIPTION_URLS, password)
