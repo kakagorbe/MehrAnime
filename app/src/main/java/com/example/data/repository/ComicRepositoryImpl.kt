@@ -8,6 +8,7 @@ import com.example.data.local.db.entity.ComicChapterProgressEntity
 import com.example.data.local.db.entity.ComicContinueReadingEntity
 import com.example.data.remote.comic.ComicSourceClient
 import com.example.data.remote.comic.ComicVocabulary
+import com.example.data.remote.comic.comicIdOf
 import com.example.data.remote.comic.parseComicId
 import com.example.data.remote.common.NetworkFailure
 import com.example.data.remote.common.NetworkResult
@@ -351,8 +352,15 @@ class ComicRepositoryImpl(
         // dedupe (so a covered same-title copy from another
         // source survives). hasMore below still comes from the
         // raw pages, so paging never stalls on a dropped card.
+        // fix252: a card whose id does not route back to its
+        // own source (blank / unknown prefix / mismatched
+        // sourceKey) drops here too — it used to render and
+        // its click could only ever NotFound.
         pageData.items
-          .filter { !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() }
+          .filter {
+            !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() &&
+              hasValidComicId(it)
+          }
           .mapIndexed { position, item ->
             ComicCandidate(
               item = item,
@@ -1160,9 +1168,25 @@ class ComicRepositoryImpl(
     )
   }
 
+  /**
+   * fix252: a card is only mergeable / rememberable when its
+   * id really routes back to its own source: known prefix,
+   * non-blank source key, and id == comicIdOf(source,
+   * sourceKey). Anything else can never open, so it must
+   * never be shown or remembered as a known title.
+   */
+  private fun hasValidComicId(item: ComicSummary): Boolean {
+    if (item.sourceKey.isBlank()) return false
+    val parsed = parseComicId(item.id) ?: return false
+    return parsed.first == item.source &&
+      parsed.second == item.sourceKey &&
+      item.id == comicIdOf(item.source, item.sourceKey)
+  }
+
   private fun rememberSummaries(items: List<ComicSummary>) {
     synchronized(knownSummariesLock) {
       for (item in items) {
+        if (!hasValidComicId(item)) continue
         // fix230: merge, never downgrade — a later bare copy
         // (details with no cover, a candidate card) must not
         // erase the cover candidates an earlier merge knew.
@@ -1378,6 +1402,8 @@ class ComicRepositoryImpl(
           .flatMap { it.data.items }
           .filter { item ->
             item.id != comicId &&
+              item.source != ownKind &&
+              hasValidComicId(item) &&
               item.title.isNotBlank() &&
               titleDedupeKey(item.title) == key &&
               identityGuardsPass(known, item)
@@ -1444,6 +1470,7 @@ class ComicRepositoryImpl(
       (result as? NetworkResult.Success<ComicDetails>)?.data
         ?: return null
     if (data.summary.id != candidate.id ||
+      !hasValidComicId(data.summary) ||
       data.summary.title.isBlank() ||
       titleDedupeKey(data.summary.title) != key ||
       data.chapters.isEmpty() ||
@@ -1554,19 +1581,227 @@ class ComicRepositoryImpl(
    * then freshness (newest sane summary/chapter date).
    * Compared only between proven copies; identity proof is
    * unchanged and runs first for every candidate.
+   * fix252: the hollow fields join the key AFTER the chapter
+   * evidence — a real synopsis, then authors/artists, then
+   * genres — so a copy with the same chapters but a filled
+   * synopsis is provably more complete than a hollow one,
+   * while no synopsis ever outranks a missing chapter.
    */
-  private fun ComicDetails.completenessKey(): List<Double> =
+  private fun ComicDetails.chapterCompletenessKey(): List<Double> =
     listOf(
       chapters.size.toDouble(),
       chapters.maxOfOrNull { it.number } ?: 0.0,
       (summary.pageCount ?: 0).toDouble(),
-      maxOf(
-        saneDateEpochSec(summary.updatedAtEpochSec) ?: 0L,
-        chapters.maxOfOrNull {
-          saneDateEpochSec(it.publishedAtEpochSec) ?: 0L
-        } ?: 0L,
-      ).toDouble(),
     )
+
+  private fun ComicDetails.completenessKey(): List<Double> {
+    val synopsisText = synopsis?.trim().orEmpty()
+    val synopsisScore =
+      if (synopsisText.isEmpty()) {
+        0.0
+      } else {
+        1.0 + minOf(synopsisText.length, 500) / 1000.0
+      }
+    return chapterCompletenessKey() +
+      listOf(
+        synopsisScore,
+        (authors.size + artists.size).toDouble(),
+        summary.genres.size.toDouble(),
+        maxOf(
+          saneDateEpochSec(summary.updatedAtEpochSec) ?: 0L,
+          chapters.maxOfOrNull {
+            saneDateEpochSec(it.publishedAtEpochSec) ?: 0L
+          } ?: 0L,
+        ).toDouble(),
+      )
+  }
+
+  private fun compareCompletenessKeys(
+    a: List<Double>,
+    b: List<Double>,
+  ): Int {
+    for (i in a.indices) {
+      val result = a[i].compareTo(b[i])
+      if (result != 0) return result
+    }
+    return 0
+  }
+
+  /** Strictly more chapter evidence (rows / top number / pages). */
+  private fun ComicDetails.isChapterMoreCompleteThan(
+    other: ComicDetails,
+  ): Boolean =
+    compareCompletenessKeys(
+      chapterCompletenessKey(),
+      other.chapterCompletenessKey(),
+    ) > 0
+
+  /** Strictly more complete overall, hollow fields included. */
+  private fun ComicDetails.isMoreCompleteThan(
+    other: ComicDetails,
+  ): Boolean =
+    compareCompletenessKeys(
+      completenessKey(),
+      other.completenessKey(),
+    ) > 0
+
+  /**
+   * fix252: [own] keeps its id and chapter list; only its
+   * hollow fields fill from the proven same-title [proven]
+   * copy (synopsis / alternate title / authors / artists /
+   * language / genres / page count / cover fallbacks). Used
+   * when the proven copy is fuller but its chapters are not
+   * provably more complete, so progress and downloads stay
+   * bound to the id the user opened.
+   */
+  private fun fillHollowFields(
+    own: ComicDetails,
+    proven: ComicDetails,
+  ): ComicDetails {
+    val summary = own.summary
+    val filledSummary =
+      summary.copy(
+        genres = summary.genres.ifEmpty { proven.summary.genres },
+        pageCount = summary.pageCount ?: proven.summary.pageCount,
+        coverFallbackUrls =
+          (
+            summary.coverFallbackUrls +
+              coverCandidatesOf(proven.summary)
+            ).distinct()
+            .filter { it != summary.coverUrl }
+            .take(MAX_COVER_FALLBACKS),
+      )
+    return own.copy(
+      summary = filledSummary,
+      alternateTitle =
+        own.alternateTitle?.takeIf { it.isNotBlank() }
+          ?: proven.alternateTitle,
+      synopsis =
+        own.synopsis?.takeIf { it.isNotBlank() } ?: proven.synopsis,
+      authors = own.authors.ifEmpty { proven.authors },
+      artists = own.artists.ifEmpty { proven.artists },
+      language =
+        own.language?.takeIf { it.isNotBlank() } ?: proven.language,
+    )
+  }
+
+  /**
+   * fix252: the most complete PROVEN same-title copy on the
+   * other sources, for completing a healthy-but-incomplete
+   * own payload (see completeOwnDetails). Identity proof is
+   * exactly the fallback's (title key + type/page guards +
+   * blacklist through the clients' own search); only the
+   * acceptance differs — the caller compares completeness
+   * instead of taking any proven copy. A fresh fallback-cache
+   * verdict (positive or negative) answers without a fan-out
+   * unless [forceRefresh] (manual «آپدیت» / error retry)
+   * bypasses it; a fresh proven copy is written back to the
+   * same cache, but a no-copy verdict is NOT negative-cached
+   * here, so it can never block the error fallback.
+   */
+  private suspend fun provenCopyForCompletion(
+    comicId: String,
+    ownKind: ComicSourceKind,
+    budgetMs: Long,
+    forceRefresh: Boolean,
+  ): ComicDetails? {
+    if (!forceRefresh) {
+      synchronized(fallbackLock) {
+        fallbackCache[comicId]?.let { (atMs, cached) ->
+          val ttlMs =
+            if (cached != null) {
+              FALLBACK_POSITIVE_CACHE_MS
+            } else {
+              FALLBACK_NEGATIVE_CACHE_MS
+            }
+          if (System.currentTimeMillis() - atMs < ttlMs) {
+            return cached
+          }
+        }
+      }
+    }
+    val deadlineMs = System.currentTimeMillis() + budgetMs
+    val known = knownSummary(comicId)
+    val title = known?.title?.takeIf { it.isNotBlank() }
+      ?: knownTitle(comicId)
+      ?: return null
+    val key = titleDedupeKey(title)
+    if (key.isBlank()) return null
+    val proven =
+      bestProvenDetails(
+        crossSourceCandidates(comicId, ownKind, deadlineMs),
+        known, key, deadlineMs,
+      ) ?: return null
+    synchronized(knownSummariesLock) {
+      fallbackByOriginalId[comicId] = proven.summary
+    }
+    synchronized(fallbackLock) {
+      fallbackCache[comicId] =
+        System.currentTimeMillis() to proven
+      while (fallbackCache.size > FALLBACK_CACHE_MAX_ENTRIES) {
+        fallbackCache.remove(fallbackCache.keys.first())
+      }
+    }
+    rememberSummaries(listOf(proven.summary))
+    return proven
+  }
+
+  /**
+   * fix252: a healthy own payload used to be accepted as-is
+   * the moment it had a title and one chapter — chapters the
+   * card promised but the list lacked, and a hollow synopsis,
+   * never completed from a fuller proven copy, not even on
+   * manual «آپدیت». Now the own list is compared against the
+   * card's / its own summary's promised chapter count and
+   * its hollow fields; when either says incomplete — or on
+   * every manual update — the most complete proven copy is
+   * fetched and compared: strictly more chapter evidence
+   * takes the proven copy whole (under its own id, like the
+   * fallback), fuller hollow fields alone fill into [own],
+   * and anything else keeps [own] untouched. A complete-
+   * looking payload on an ordinary open pays no fan-out.
+   */
+  private suspend fun completeOwnDetails(
+    own: ComicDetails,
+    comicId: String,
+    ownKind: ComicSourceKind,
+    forceRefresh: Boolean,
+  ): ComicDetails {
+    val known = knownSummary(comicId)
+    val promised =
+      maxOf(
+        known?.chapterCount ?: 0,
+        own.summary.chapterCount ?: 0,
+      )
+    val chapterShort = promised > own.chapters.size
+    val hollow =
+      own.synopsis.isNullOrBlank() &&
+        (
+          own.chapters.size > 1 || promised > 1 ||
+            (
+              own.authors.isEmpty() && own.artists.isEmpty() &&
+                own.summary.genres.isEmpty()
+              )
+          )
+    if (!forceRefresh && !chapterShort && !hollow) return own
+    val proven =
+      provenCopyForCompletion(
+        comicId = comicId,
+        ownKind = ownKind,
+        budgetMs =
+          if (chapterShort || hollow) {
+            FALLBACK_TOTAL_TIMEOUT_MS
+          } else {
+            FALLBACK_SHORT_TIMEOUT_MS
+          },
+        forceRefresh = forceRefresh,
+      ) ?: return own
+    return when {
+      proven.isChapterMoreCompleteThan(own) -> proven
+      proven.isMoreCompleteThan(own) -> fillHollowFields(own, proven)
+      else -> own
+    }
+  }
 
   private fun bestOfProven(
     proven: List<ComicDetails>,
@@ -1864,6 +2099,7 @@ class ComicRepositoryImpl(
       if (
         result is NetworkResult.Success &&
           (result.data.summary.id != comicId ||
+            !hasValidComicId(result.data.summary) ||
             result.data.summary.title.isBlank() ||
             result.data.chapters.isEmpty())
       ) {
@@ -1890,13 +2126,26 @@ class ComicRepositoryImpl(
         return NetworkResult.Success(local)
       }
       if (local != null) {
-        crossSourceDetails(
-          comicId,
-          kind,
-          totalMs = FALLBACK_SHORT_TIMEOUT_MS,
-          forceRefresh = forceRefresh,
-        )?.let { return NetworkResult.Success(it) }
-        return NetworkResult.Success(local)
+        // fix252: the proven copy only replaces the downloaded
+        // list when its chapter evidence is strictly greater;
+        // a fuller synopsis alone fills into the local page,
+        // and a thinner copy never hides downloaded chapters.
+        val substitute =
+          crossSourceDetails(
+            comicId,
+            kind,
+            totalMs = FALLBACK_SHORT_TIMEOUT_MS,
+            forceRefresh = forceRefresh,
+          )
+        return NetworkResult.Success(
+          when {
+            substitute == null -> local
+            substitute.isChapterMoreCompleteThan(local) -> substitute
+            substitute.isMoreCompleteThan(local) ->
+              fillHollowFields(local, substitute)
+            else -> local
+          }
+        )
       }
       // fix228: own source down — a proven same-title
       // copy on another source opens instead.
@@ -1913,11 +2162,25 @@ class ComicRepositoryImpl(
         kind,
       )
     rememberSummaries(listOf(data.summary))
+    // fix252: then complete the chapters / hollow fields
+    // themselves when the card promise or the payload says
+    // incomplete, and on every manual «آپدیت» (forceRefresh
+    // also bypasses the fallback cache inside the probe).
+    data = completeOwnDetails(data, comicId, kind, forceRefresh)
+    rememberSummaries(listOf(data.summary))
     // fix220: a downloaded chapter the source no longer lists
     // (removed/renumbered) must not vanish from details while
     // its files are on the phone; append it after the live list.
+    // fix252: only under the SAME id — when a proven copy took
+    // over whole, the own source's downloaded chapter ids must
+    // not mix into its list (they stay reachable from
+    // downloads / library under their own id, as in the
+    // error fallback).
     val local = localDetails(comicId)
       ?: return NetworkResult.Success(data)
+    if (data.summary.id != comicId) {
+      return NetworkResult.Success(data)
+    }
     val liveIds = data.chapters.map { it.id }.toSet()
     val missing = local.chapters.filter { it.id !in liveIds }
     if (missing.isEmpty()) return NetworkResult.Success(data)
