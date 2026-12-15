@@ -1181,6 +1181,126 @@ class SexVideoResolver(
   }
 
   /**
+   * fix252: title rescue when the registry AND the last-seen
+   * card are both gone (details load and manual «آپدیت»
+   * alike) — the known card title is searched sequentially
+   * on the sex-video sources in order, identity-proven
+   * ([TitleNormalizer.isDuplicate]) and blacklist-checked,
+   * and the most complete proven version wins (own-page
+   * details fetched for the best candidate per source; the
+   * walk stops at the first complete version or when the
+   * 60 s budget ends). The winner registers with its real
+   * source/page identity and returns under the REQUESTED
+   * [domainId], so history/progress stay keyed to the card
+   * the user opened. Null when nothing proven answered —
+   * a different video is never substituted. Never throws
+   * except cancellation.
+   */
+  suspend fun rescueDetailsByTitle(
+    domainId: Int,
+    knownTitle: String,
+    knownPosterUrl: String? = null,
+  ): Anime? {
+    val title = knownTitle.trim()
+    if (title.isBlank() ||
+      AnimationBlacklist.isBlockedText(title)
+    ) {
+      return null
+    }
+    return try {
+      fun completeness(item: SexVideoItem): Int {
+        var score = 0
+        if (!apiClient.validThumbUrl(item.thumbUrl).isNullOrBlank()) {
+          score += 4
+        }
+        if (!item.description.isNullOrBlank()) score += 4
+        if (item.tags.isNotEmpty()) score += 2
+        if (item.uploader != null) score += 1
+        if (item.publishedAtUnix != null) score += 1
+        if (item.durationSeconds != null) score += 1
+        return score
+      }
+      fun isComplete(item: SexVideoItem): Boolean =
+        !apiClient.validThumbUrl(item.thumbUrl).isNullOrBlank() &&
+          !item.description.isNullOrBlank() &&
+          item.tags.isNotEmpty()
+      val deadlineMs = System.currentTimeMillis() + 60_000L
+      var best: SexVideoItem? = null
+      for (source in SexVideoSource.entries) {
+        if (best?.let { isComplete(it) } == true) break
+        val budget =
+          minOf(20_000L, deadlineMs - System.currentTimeMillis())
+        if (budget <= 0L) break
+        val candidates =
+          withTimeoutOrNull(budget) {
+            apiClient.searchSource(source, title)
+          } ?: continue
+        val proven =
+          candidates
+            .filter { candidate ->
+              candidate.pageUrl.isNotBlank() &&
+                !AnimationBlacklist.isBlockedText(candidate.title) &&
+                !AnimationBlacklist.isBlockedTags(candidate.tags) &&
+                TitleNormalizer.isDuplicate(title, candidate.title)
+            }
+            .maxByOrNull { TitleNormalizer.score(title, it.title) }
+            ?: continue
+        val detailBudget =
+          minOf(20_000L, deadlineMs - System.currentTimeMillis())
+        val detailed =
+          if (detailBudget > 0L) {
+            withTimeoutOrNull(detailBudget) {
+              apiClient.fetchVideoDetails(proven)
+            } ?: proven
+          } else {
+            proven
+          }
+        if (AnimationBlacklist.isBlockedText(detailed.title) ||
+          AnimationBlacklist.isBlockedTags(detailed.tags)
+        ) {
+          continue
+        }
+        val cleaned =
+          detailed.copy(
+            tags = AnimationBlacklist.cleanTags(detailed.tags),
+          )
+        if (AnimationBlacklist.isBlockedTags(cleaned.tags)) continue
+        val currentBest = best
+        if (currentBest == null ||
+          completeness(cleaned) > completeness(currentBest)
+        ) {
+          best = cleaned
+        }
+      }
+      val winner = best ?: return null
+      val withPoster =
+        if (apiClient.validThumbUrl(winner.thumbUrl).isNullOrBlank()) {
+          winner.copy(
+            thumbUrl = apiClient.validThumbUrl(knownPosterUrl),
+          )
+        } else {
+          winner
+        }
+      val registered = register(withPoster)
+      saveRegistryToDisk()
+      rememberAnime(listOf(registered.item.toAnime(domainId)))
+      DiagLogger.log(
+        "RESCUE252",
+        "sexvideo id=$domainId ok source=${winner.source}",
+      )
+      registered.item.toAnime(domainId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      DiagLogger.log(
+        "RESCUE252",
+        "sexvideo id=$domainId fail err=${e::class.simpleName}",
+      )
+      null
+    }
+  }
+
+  /**
    * fix230: sequential duplicate enrich — other sources in
    * order, first identity-proven duplicate whose own page
    * fills an empty field wins; merged tags are blacklist-
