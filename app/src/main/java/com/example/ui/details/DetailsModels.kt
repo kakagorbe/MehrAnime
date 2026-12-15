@@ -168,6 +168,13 @@ sealed interface DetailsUiState {
      * empty state instead of a fake list.
      */
     val similarAnime: List<RelatedAnime> = emptyList(),
+    // fix254: first-entry load / automatic rescue is still
+    // running behind the seed card, or it finished hollow.
+    // The seed page used to look like real details («no
+    // episode published») with no sign anything was loading
+    // or had failed — Amin's vc142 animation sample.
+    val isAutoRescuing: Boolean = false,
+    val autoRescueFailed: Boolean = false,
   ) : DetailsUiState {
     /**
      * 1.0.29: the episodes the UI shows for [selectedSeasonNumber] —
