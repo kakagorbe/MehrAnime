@@ -834,6 +834,7 @@
     <string name="details_refresh_chapters_added">Update done; %1$s new chapter(s) added</string>
     <string name="details_refresh_none">No update needed; everything is up to date</string>
     <string name="details_refresh_error">Update failed; try again</string>
+    <string name="details_refresh_recovered">Update done; details are back</string>
     <string name="app_update_section">App update</string>
     <string name="app_update_bubble">A new version is here; tap to see</string>
     <string name="app_update_checking">Checking for a new version…</string>
