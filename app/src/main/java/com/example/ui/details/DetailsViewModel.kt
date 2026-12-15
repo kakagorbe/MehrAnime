@@ -127,6 +127,11 @@ class DetailsViewModel(
   val refreshResult: SharedFlow<DetailsRefreshResult> =
     _refreshResult.asSharedFlow()
   private var refreshJob: Job? = null
+  // fix253: automatic first-entry rescue (see
+  // maybeAutoRescueDetails) — one run per opened title,
+  // cancelled by a fresh load or the manual «آپدیت».
+  private var autoRescueJob: Job? = null
+  private var autoRescuedForId: Int? = null
   // fix213: related/similar load in the background now.
   private var relatedSimilarJob: Job? = null
   private var libraryObserverJob: Job? = null
@@ -150,6 +155,8 @@ class DetailsViewModel(
     borrowPosterJob?.cancel()
     enrichEpisodesJob?.cancel()
     refreshJob?.cancel()
+    autoRescueJob?.cancel()
+    autoRescuedForId = null
     _refreshState.value = DetailsRefreshUiState()
     relatedSimilarJob?.cancel()
     detailsJob =
@@ -187,11 +194,18 @@ class DetailsViewModel(
             )
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            if (_uiState.value !is DetailsUiState.Success) {
+            val seed =
+              (_uiState.value as? DetailsUiState.Success)?.anime
+            if (seed == null) {
               _uiState.value =
                 DetailsUiState.Error(
                   NetworkFailure.Unknown(t).persianMessage
                 )
+            } else {
+              // fix253: a thrown first load with only the seed
+              // card on screen heals itself exactly like the
+              // manual «آپدیت» — no tap needed.
+              maybeAutoRescueDetails(animeId, seed)
             }
             return@launch
           }
@@ -201,9 +215,17 @@ class DetailsViewModel(
             // fix229: with a seed card on screen a source error
             // keeps the known title/poster instead of a blank
             // error page.
-            if (_uiState.value !is DetailsUiState.Success) {
+            val seed =
+              (_uiState.value as? DetailsUiState.Success)?.anime
+            if (seed == null) {
               _uiState.value =
                 DetailsUiState.Error(result.failure.persianMessage)
+            } else {
+              // fix253: seed-only first entry runs the same
+              // forced rescue the «آپدیت» button runs, on its
+              // own — Amin's animation title only healed
+              // after he tapped update; now entry heals it.
+              maybeAutoRescueDetails(animeId, seed)
             }
           }
           is NetworkResult.Success -> {
@@ -285,6 +307,15 @@ class DetailsViewModel(
             maybeEnrichDetails(anime)
             maybeEnrichEpisodes(anime)
             maybeLoadRelatedSimilar(anime)
+            // fix253: a hollow success (no episodes, or fewer
+            // than the card promised in an adult section)
+            // gets the update-button rescue automatically;
+            // a healthy page pays nothing extra. A missing
+            // synopsis alone never triggers it — that is the
+            // source's data, not a broken page.
+            if (anime.isHollowDetails()) {
+              maybeAutoRescueDetails(animeId, anime)
+            }
           }
         }
       }
@@ -632,6 +663,9 @@ class DetailsViewModel(
     // duplicate the forced walk.
     enrichEpisodesJob?.cancel()
     enrichDetailsJob?.cancel()
+    // fix253: the manual button supersedes a still-running
+    // automatic rescue instead of racing it.
+    autoRescueJob?.cancel()
     refreshJob =
       viewModelScope.launch {
         _refreshState.value =
@@ -793,6 +827,128 @@ class DetailsViewModel(
         current
       }
     }
+  }
+
+  // fix253: is this first-entry page hollow — seed-only in
+  // effect, even when the source answered "success"? Adult
+  // sections always carry at least one episode row when
+  // healthy, so an empty list there is broken, and fewer
+  // rows than the promised count is incomplete. Normal
+  // anime may legitimately list no episodes yet (unaired),
+  // so there only a fully bare page (no episodes, no
+  // synopsis, no genres) counts. A missing synopsis alone
+  // is normal source data and never triggers a rescue.
+  private fun Anime.isHollowDetails(): Boolean {
+    val kind = SourceIds.kindOf(id)
+    val adult =
+      kind == SourceIds.SourceKind.HANIME ||
+        kind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+        kind == SourceIds.SourceKind.ANIMATION ||
+        kind == SourceIds.SourceKind.SEXVIDEO
+    if (episodes.isEmpty()) {
+      return adult ||
+        (description.isNullOrBlank() && genres.isEmpty())
+    }
+    val promised = episodesCount ?: 0
+    return adult && promised > episodes.size
+  }
+
+  /**
+   * fix253: automatic first-entry rescue for every section.
+   * When the first load errors onto the seed card or returns
+   * hollow, this runs the exact forced walk the manual
+   * «آپدیت» button runs — normal anime: own source forced,
+   * then the forced episode union; hentai/animation: forced
+   * re-fetch with title rescue; sex video: forced enrich
+   * with title rescue; legacy: one forced re-search — and
+   * merges the result into the page in place. No spinner
+   * state, no result toast: the three-state update message
+   * stays manual-only. Healthy pages never reach here, so
+   * they pay no extra request. Once per opened title; a
+   * fresh load or the manual button cancels it. Section
+   * boundaries and the blacklist live inside the repository
+   * paths and are untouched.
+   */
+  private fun maybeAutoRescueDetails(animeId: Int, base: Anime) {
+    if (autoRescuedForId == animeId) return
+    autoRescuedForId = animeId
+    val kind = SourceIds.kindOf(animeId) ?: return
+    // The background enrich would only duplicate the forced
+    // walk, exactly as in the manual refresh.
+    enrichEpisodesJob?.cancel()
+    enrichDetailsJob?.cancel()
+    autoRescueJob?.cancel()
+    autoRescueJob =
+      viewModelScope.launch {
+        try {
+          val isNormal =
+            kind == SourceIds.SourceKind.FILMJOO ||
+              kind == SourceIds.SourceKind.ANIMEX ||
+              kind == SourceIds.SourceKind.BOLBOL_JAN
+          if (isNormal ||
+            kind == SourceIds.SourceKind.LEGACY_ANILIST
+          ) {
+            val own =
+              try {
+                animeRepository.getAnimeDetails(
+                  animeId,
+                  forceRefresh = true,
+                  seedTitle =
+                    seedTitle.takeIf { animeId == initialAnimeId },
+                  seedTitles =
+                    if (animeId == initialAnimeId) {
+                      seedTitleAlternates
+                    } else {
+                      emptyList()
+                    },
+                )
+              } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                null
+              }
+            if (own is NetworkResult.Success) {
+              applyRefreshedAnime(animeId, own.data)
+            }
+          }
+          val current =
+            (_uiState.value as? DetailsUiState.Success)
+              ?.takeIf { it.anime.id == animeId }
+              ?.anime ?: base
+          // Still hollow after the own-source leg (or an adult
+          // section, whose forced walk is the refresh itself):
+          // run the repository refresh — forced union for
+          // normal anime, forced re-fetch / enrich with title
+          // rescue for the adult sections.
+          if (current.isHollowDetails() &&
+            kind != SourceIds.SourceKind.LEGACY_ANILIST
+          ) {
+            val outcome =
+              animeRepository.refreshDetails(
+                current,
+                onProgress = null,
+                onPartial = { partial ->
+                  applyRefreshedAnime(animeId, partial)
+                },
+              )
+            outcome.anime?.let { applyRefreshedAnime(animeId, it) }
+          }
+          val healed =
+            (_uiState.value as? DetailsUiState.Success)
+              ?.takeIf { it.anime.id == animeId }
+              ?.anime
+          if (healed != null && healed.episodes.isNotEmpty()) {
+            // The seed-only path never started these; a healed
+            // page behaves like a healthy first entry.
+            observeLibraryForAnime(animeId)
+            maybeBorrowPoster(healed)
+            maybeEnrichDetails(healed)
+          }
+        } catch (t: Throwable) {
+          if (t is CancellationException) throw t
+          // Best-effort: the seed/hollow page stays, and the
+          // manual «آپدیت» remains available exactly as before.
+        }
+      }
   }
 
   private fun observeLibraryForAnime(animeId: Int) {
