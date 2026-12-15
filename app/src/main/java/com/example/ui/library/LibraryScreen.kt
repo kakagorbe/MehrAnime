@@ -95,8 +95,10 @@ import com.example.ui.components.PosterImage
 fun LibraryScreen(
   viewModel: LibraryViewModel,
   initialTab: LibraryTab = LibraryTab.WATCHLIST,
-  // fix230: (id, sharedKey, seedTitle, seedPosterUrl)
-  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
+  // fix230/fix252: (id, sharedKey, seedTitle, seedPosterUrl,
+  // seedPosterAlternates, seedTitleAlternates).
+  onOpenAnimeDetails:
+    (Int, String, String?, String?, List<String>, List<String>) -> Unit,
   onDiscoverAnimeClick: () -> Unit = {},
   // 1.0.50: "رمز رو بلد نیستم" in the adults password dialog — same
   // Telegram link as the home Adults section and the adults search.
@@ -402,6 +404,15 @@ fun LibraryScreen(
                           sharedKey,
                           item.title,
                           item.coverImageUrl,
+                          // fix252: the saved banner is the
+                          // card's known alternate poster, and
+                          // the saved English/romaji titles are
+                          // its alternate titles.
+                          listOfNotNull(item.bannerImageUrl),
+                          listOfNotNull(
+                            item.englishTitle,
+                            item.romajiTitle,
+                          ),
                         )
                       },
                       onLongClick = { pendingRemovalId = item.animeId },
@@ -525,6 +536,11 @@ fun LibraryScreen(
                       sharedKey,
                       progress.animeTitle,
                       progress.coverImageUrl,
+                      // A history row knows no alternates; the
+                      // registry merge keeps any richer seed
+                      // already known for this id.
+                      emptyList(),
+                      emptyList(),
                     )
                   },
                   onRemove = { viewModel.removeFromHistory(progress.animeId) },
