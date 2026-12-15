@@ -83,7 +83,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.annotation.StringRes
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.AnimeCharacter
 import com.example.domain.model.AppThemeMode
@@ -102,7 +101,7 @@ import com.example.ui.details.SeasonTabOption
 import com.example.ui.home.components.HomeSectionHeader
 import com.example.ui.home.components.diagonalGlassShimmer
 import com.example.ui.home.components.neonEdgeGlow
-import com.example.ui.home.components.rememberPosterPlaceholderPainter
+import com.example.ui.components.PosterImage
 import com.example.ui.home.components.rememberNeonPulseAlpha
 import com.example.ui.home.components.tilt3DCard
 import com.example.ui.home.components.toPersianNumber
@@ -602,7 +601,6 @@ fun DetailsEpisodeCard(
   // = >= 85% (EpisodeProgress.WATCHED_THRESHOLD_PERCENT, 1.0.5 —
   // read-time only, the stored position is never rewritten).
   val progressFraction = progress?.progressFraction ?: 0f
-  val posterPlaceholder = rememberPosterPlaceholderPainter()
 
   Surface(
     modifier =
@@ -696,13 +694,10 @@ fun DetailsEpisodeCard(
             .background(MaterialTheme.colorScheme.surfaceContainerLow),
         contentAlignment = Alignment.Center,
       ) {
-        AsyncImage(
-          model = episode.thumbnailUrl ?: coverImageUrl,
+        PosterImage(
+          candidates = listOf(episode.thumbnailUrl ?: coverImageUrl),
           contentDescription = null,
           contentScale = ContentScale.Crop,
-          placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier = Modifier.fillMaxSize(),
         )
         if (isResolving) {
@@ -1445,8 +1440,8 @@ fun DetailsRelatedAnimeRow(
             border = BorderStroke(1.dp, mehrColors.glassBorder.copy(alpha = 0.35f)),
           ) {
             Box(modifier = Modifier.fillMaxWidth()) {
-              AsyncImage(
-                model = related.coverImageUrl,
+              PosterImage(
+                candidates = listOf(related.coverImageUrl),
                 contentDescription = related.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize(),
@@ -1837,14 +1832,10 @@ fun DetailsCharactersRow(
             border = BorderStroke(1.dp, mehrColors.glassBorder.copy(alpha = 0.35f)),
           ) {
             Box(modifier = Modifier.fillMaxWidth()) {
-              val posterPlaceholder = rememberPosterPlaceholderPainter()
-              AsyncImage(
-                model = character.imageUrl,
+              PosterImage(
+                candidates = listOf(character.imageUrl),
                 contentDescription = character.name,
                 contentScale = ContentScale.Crop,
-                placeholder = posterPlaceholder,
-                error = posterPlaceholder,
-                fallback = posterPlaceholder,
                 modifier = Modifier.matchParentSize(),
               )
               Surface(
