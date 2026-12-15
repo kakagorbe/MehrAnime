@@ -103,7 +103,9 @@ import com.example.data.repository.ComicDownloadRepositoryImpl
 import com.example.data.repository.ComicRepositoryImpl
 import com.example.data.repository.DownloadRepositoryImpl
 import com.example.data.repository.LibraryRepositoryImpl
+import com.example.domain.model.Anime
 import com.example.domain.model.AppThemeMode
+import com.example.domain.model.ComicSummary
 import com.example.domain.model.UserSettings
 import com.example.ui.assistant.AssistantDestination
 import com.example.ui.assistant.AssistantFab
@@ -149,6 +151,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
+
+// fix252: one clicked card's seed for the details page —
+// main title/poster plus the alternate titles/posters the
+// card already proved (poster fallback + identity proof).
+private data class DetailsCardSeed(
+  val title: String,
+  val posterUrl: String?,
+  val posterAlternates: List<String> = emptyList(),
+  val titleAlternates: List<String> = emptyList(),
+)
 
 @Composable
 fun MainShell(
@@ -419,29 +431,114 @@ fun MainShell(
     }
   }
 
-  // fix229: last clicked card's title/poster per id, so the
-  // details page opens with the known title at once.
+  // fix229/fix252: last clicked card's seed per id, so the
+  // details page opens with the known title at once AND keeps
+  // the card's alternate posters/titles for the poster
+  // fallback chain and the identity proof. A poorer path
+  // (continue-watching, history, related) merges into the
+  // richer seed already known for the same id instead of
+  // overwriting it with less.
   val detailsSeeds =
-    remember { mutableStateMapOf<Int, Pair<String, String?>>() }
+    remember { mutableStateMapOf<Int, DetailsCardSeed>() }
+  // fix252: same for comics — the clicked card itself seeds
+  // the comic details page (title + cover + cover fallbacks).
+  val comicSeeds =
+    remember { mutableStateMapOf<String, ComicSummary>() }
 
   fun openDetails(
     animeId: Int,
     sharedKey: String,
     seedTitle: String? = null,
     seedPosterUrl: String? = null,
+    seedPosterAlternates: List<String> = emptyList(),
+    seedTitleAlternates: List<String> = emptyList(),
   ) {
-    if (!seedTitle.isNullOrBlank()) {
-      detailsSeeds[animeId] = seedTitle to seedPosterUrl
+    val title =
+      seedTitle?.takeIf { it.isNotBlank() }
+        ?: seedTitleAlternates.firstOrNull { it.isNotBlank() }
+    if (title != null) {
+      val previous = detailsSeeds[animeId]
+      detailsSeeds[animeId] =
+        DetailsCardSeed(
+          title = title,
+          posterUrl =
+            seedPosterUrl?.takeIf { it.isNotBlank() }
+              ?: previous?.posterUrl,
+          posterAlternates =
+            (
+              seedPosterAlternates +
+                listOfNotNull(previous?.posterUrl) +
+                (previous?.posterAlternates ?: emptyList())
+              )
+              .map { it.trim() }
+              .filter { it.isNotEmpty() && it != seedPosterUrl }
+              .distinct()
+              .take(12),
+          titleAlternates =
+            (
+              seedTitleAlternates +
+                listOfNotNull(previous?.title) +
+                (previous?.titleAlternates ?: emptyList())
+              )
+              .map { it.trim() }
+              .filter { it.isNotEmpty() && it != title }
+              .distinct()
+              .take(16),
+        )
     }
     navController.navigate(MehrRoutes.detailsRoute(animeId, sharedKey)) {
       launchSingleTop = true
     }
   }
 
+  // fix252: every card-object click (home, browse, search,
+  // adults search, section see-all — anime, hentai, sex-video
+  // and animation alike) carries the WHOLE card seed: main
+  // title/poster plus every alternate title/poster the card
+  // already proved, instead of dropping them at the tap.
+  fun openCardDetails(anime: Anime, sharedKey: String) {
+    openDetails(
+      anime.id,
+      sharedKey,
+      anime.displayTitle,
+      anime.coverImageUrl,
+      seedPosterAlternates =
+        anime.posterAlternates +
+          listOfNotNull(anime.bannerImageUrl),
+      seedTitleAlternates = anime.titleCandidates,
+    )
+  }
+
   // fix227: comic details/reader are adult content — every entry
   // (home, search, library, downloads, assistant) re-checks the
   // gate live; a locked session goes to the gated adult search.
-  fun openComicDetails(comicId: String) {
+  fun openComicDetails(
+    comicId: String,
+    seed: ComicSummary? = null,
+  ) {
+    // fix252: remember the clicked comic card as the details
+    // seed; a seedless path keeps the richer seed already
+    // known for the same comic, and cover fallbacks union.
+    if (seed != null) {
+      val previous = comicSeeds[comicId]
+      comicSeeds[comicId] =
+        if (previous == null) {
+          seed
+        } else {
+          seed.copy(
+            coverFallbackUrls =
+              (
+                seed.coverFallbackUrls +
+                  listOfNotNull(previous.coverUrl) +
+                  previous.coverFallbackUrls
+                )
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != seed.coverUrl }
+                .distinct()
+                .take(12),
+          )
+        }
+    }
     if (!adultPasswordStore.isUnlockedThisSession) {
       navController.navigate(MehrRoutes.ADULT_SEARCH) {
         launchSingleTop = true
@@ -607,10 +704,10 @@ fun MainShell(
               },
               onNavigateToSettings = { navigateToTab(MehrRoutes.SETTINGS) },
               onOpenAnimeDetails = { anime, sharedKey ->
-                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+                openCardDetails(anime, sharedKey)
               },
               onPlayAnime = { anime, sharedKey ->
-                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+                openCardDetails(anime, sharedKey)
               },
               onResumeWatching = { progress ->
                 // fix230: continue-watching seed.
@@ -622,7 +719,7 @@ fun MainShell(
                 )
               },
               onOpenComicsSection = { openComicList() },
-              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
+              onOpenComicDetails = { comic -> openComicDetails(comic.id, comic) },
               animatedVisibilityScope = this@composable,
             )
           }
@@ -641,7 +738,7 @@ fun MainShell(
                 navController.navigate(MehrRoutes.searchRoute()) { launchSingleTop = true }
               },
               onOpenAnimeDetails = { anime, sharedKey ->
-                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+                openCardDetails(anime, sharedKey)
               },
               animatedVisibilityScope = this@composable,
             )
@@ -695,7 +792,7 @@ fun MainShell(
               viewModel = searchViewModel,
               onBackClick = { navController.popBackStack() },
               onOpenAnimeDetails = { anime, sharedKey ->
-                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+                openCardDetails(anime, sharedKey)
               },
               // 1.0.23: the adults search entry → the locked adults
               // search screen (password gate there).
@@ -727,10 +824,10 @@ fun MainShell(
               viewModel = adultSearchViewModel,
               onBackClick = { navController.popBackStack() },
               onOpenAnimeDetails = { anime, sharedKey ->
-                openDetails(anime.id, sharedKey, anime.displayTitle, anime.coverImageUrl)
+                openCardDetails(anime, sharedKey)
               },
               comicViewModel = comicSearchViewModel,
-              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
+              onOpenComicDetails = { comic -> openComicDetails(comic.id, comic) },
               onDontKnowPassword = {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Aminnoo99"))
                 context.startActivity(intent)
@@ -802,12 +899,7 @@ fun MainShell(
                   viewModel = sectionViewModel,
                   onBackClick = { navController.popBackStack() },
                   onOpenAnimeDetails = { anime, sharedKey ->
-                    openDetails(
-                      anime.id,
-                      sharedKey,
-                      anime.displayTitle,
-                      anime.coverImageUrl,
-                    )
+                    openCardDetails(anime, sharedKey)
                   },
                   onDontKnowPassword = {
                     val intent =
@@ -834,12 +926,7 @@ fun MainShell(
                 onBackClick = { navController.popBackStack() },
                 // fix230: normal see-all seed (was missing).
                 onOpenAnimeDetails = { anime, sharedKey ->
-                  openDetails(
-                    anime.id,
-                    sharedKey,
-                    anime.displayTitle,
-                    anime.coverImageUrl,
-                  )
+                  openCardDetails(anime, sharedKey)
                 },
                 onDontKnowPassword = {
                   val intent =
@@ -894,8 +981,14 @@ fun MainShell(
                         animeRepository = animeRepository,
                         libraryRepository = libraryRepository,
                         downloadRepository = downloadRepository,
-                        seedTitle = detailsSeeds[animeId]?.first,
-                        seedPosterUrl = detailsSeeds[animeId]?.second,
+                        seedTitle = detailsSeeds[animeId]?.title,
+                        seedPosterUrl = detailsSeeds[animeId]?.posterUrl,
+                        seedPosterAlternates =
+                          detailsSeeds[animeId]?.posterAlternates
+                            ?: emptyList(),
+                        seedTitleAlternates =
+                          detailsSeeds[animeId]?.titleAlternates
+                            ?: emptyList(),
                       ),
                   )
                 DetailsScreen(
@@ -933,8 +1026,14 @@ fun MainShell(
                       animeRepository = animeRepository,
                       libraryRepository = libraryRepository,
                       downloadRepository = downloadRepository,
-                      seedTitle = detailsSeeds[animeId]?.first,
-                      seedPosterUrl = detailsSeeds[animeId]?.second,
+                      seedTitle = detailsSeeds[animeId]?.title,
+                      seedPosterUrl = detailsSeeds[animeId]?.posterUrl,
+                      seedPosterAlternates =
+                        detailsSeeds[animeId]?.posterAlternates
+                          ?: emptyList(),
+                      seedTitleAlternates =
+                        detailsSeeds[animeId]?.titleAlternates
+                          ?: emptyList(),
                     ),
                 )
               DetailsScreen(
@@ -985,7 +1084,7 @@ fun MainShell(
             ComicListScreen(
               viewModel = comicListViewModel,
               onBackClick = { navController.popBackStack() },
-              onOpenComicDetails = { comic -> openComicDetails(comic.id) },
+              onOpenComicDetails = { comic -> openComicDetails(comic.id, comic) },
             )
             }
           }
@@ -1014,6 +1113,9 @@ fun MainShell(
                     comicId = comicId,
                     comicRepository = comicRepository,
                     comicDownloadRepository = comicDownloadRepository,
+                    // fix252: clicked-card seed (title + cover
+                    // + cover fallbacks) for the details page.
+                    seedSummary = comicSeeds[comicId],
                   ),
               )
             ComicDetailsScreen(
@@ -1123,8 +1225,22 @@ fun MainShell(
             LibraryScreen(
               viewModel = libraryViewModel,
               initialTab = initialTab,
-              onOpenAnimeDetails = { animeId, sharedKey, seedTitle, seedPosterUrl ->
-                openDetails(animeId, sharedKey, seedTitle, seedPosterUrl)
+              onOpenAnimeDetails = {
+                  animeId,
+                  sharedKey,
+                  seedTitle,
+                  seedPosterUrl,
+                  seedPosterAlternates,
+                  seedTitleAlternates,
+                ->
+                openDetails(
+                  animeId,
+                  sharedKey,
+                  seedTitle,
+                  seedPosterUrl,
+                  seedPosterAlternates,
+                  seedTitleAlternates,
+                )
               },
               onOpenComicReader = { comicId, chapterId, page ->
                 openComicReader(comicId, chapterId, page)
@@ -1160,10 +1276,21 @@ fun MainShell(
                   sharedKey,
                   seedTitle,
                   seedPosterUrl,
+                  seedPosterAlternates,
+                  seedTitleAlternates,
                 ->
-                openDetails(animeId, sharedKey, seedTitle, seedPosterUrl)
+                openDetails(
+                  animeId,
+                  sharedKey,
+                  seedTitle,
+                  seedPosterUrl,
+                  seedPosterAlternates,
+                  seedTitleAlternates,
+                )
               },
-              onOpenComicDetails = { comicId -> openComicDetails(comicId) },
+              onOpenComicDetails = { comicId, seed ->
+                openComicDetails(comicId, seed)
+              },
               onNavigate = { destination ->
                 when (destination) {
                   AssistantDestination.HOME ->
