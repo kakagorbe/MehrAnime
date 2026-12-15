@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -686,9 +687,14 @@ fun DetailsScreen(
               // list. Progress is a generic checking label;
               // source names are never shown.
               DetailsRefreshButton(
-                isRefreshing = refreshState.isRefreshing,
+                // fix254: the automatic rescue spins the same
+                // capsule, so entry healing is visible.
+                isRefreshing =
+                  refreshState.isRefreshing || state.isAutoRescuing,
                 progressText =
-                  if (refreshState.isRefreshing) {
+                  if (refreshState.isRefreshing ||
+                    state.isAutoRescuing
+                  ) {
                     stringResource(
                       R.string.details_refresh_checking,
                     )
@@ -741,7 +747,13 @@ fun DetailsScreen(
           }
 
           if (visibleEpisodes.isEmpty()) {
-            item(key = "details_episodes_empty") { DetailsEpisodesEmptyCard() }
+            item(key = "details_episodes_empty") {
+              DetailsEpisodesEmptyCard(
+                isRescuing = state.isAutoRescuing,
+                rescueFailed = state.autoRescueFailed,
+                onRetry = { viewModel.refreshEpisodes() },
+              )
+            }
           } else {
             // 1.0.29: one flat list — the selected season only (see
             // visibleEpisodes above). No per-group season headers:
@@ -1235,7 +1247,11 @@ private fun DetailsErrorView(
 }
 
 @Composable
-private fun DetailsEpisodesEmptyCard() {
+private fun DetailsEpisodesEmptyCard(
+  isRescuing: Boolean = false,
+  rescueFailed: Boolean = false,
+  onRetry: () -> Unit = {},
+) {
   val mehrColors = LocalMehrColors.current
   Surface(
     modifier =
@@ -1252,18 +1268,41 @@ private fun DetailsEpisodesEmptyCard() {
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Icon(
-        imageVector = Icons.Outlined.MovieFilter,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(34.dp),
-      )
+      // fix254: seed-only / hollow pages say what is really
+      // happening — still checking, or the load failed with
+      // a retry — instead of «nothing published». Title and
+      // poster stay exactly as they were.
+      if (isRescuing) {
+        CircularProgressIndicator(
+          color = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(34.dp),
+        )
+      } else {
+        Icon(
+          imageVector = Icons.Outlined.MovieFilter,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(34.dp),
+        )
+      }
       Text(
-        text = stringResource(R.string.details_episodes_empty),
+        text =
+          stringResource(
+            when {
+              isRescuing -> R.string.details_refresh_checking
+              rescueFailed -> R.string.details_load_failed
+              else -> R.string.details_episodes_empty
+            }
+          ),
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
       )
+      if (rescueFailed && !isRescuing) {
+        Button(onClick = onRetry) {
+          Text(text = stringResource(R.string.action_retry))
+        }
+      }
     }
   }
 }
