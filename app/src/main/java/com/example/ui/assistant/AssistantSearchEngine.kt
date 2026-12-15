@@ -9,6 +9,7 @@ import com.example.domain.model.ComicFilters
 import com.example.domain.model.ComicGenreOption
 import com.example.domain.model.ComicSort
 import com.example.domain.model.ComicStatus
+import com.example.domain.model.ComicTagGroup
 import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.ComicRepository
 import com.example.ui.home.AnimeGenreOption
@@ -29,7 +30,10 @@ import kotlinx.coroutines.CancellationException
  * - ANIMATION: [AnimeRepository.searchAnimationCatalog] with
  *   vocabulary options resolved through the live vocabulary APIs.
  * - COMIC: [ComicRepository.search] with [ComicFilters] whose
- *   genre options come from the merged comic vocabulary.
+ *   genre options come from the merged comic vocabulary;
+ *   fix252: plan channels resolve onto the vocabulary's
+ *   ARTIST / GROUP / PARODY dimensions and ride the same
+ *   filters.genres set the comic search screen uses.
  *
  * Exact first, nearest after: results are re-ranked by title
  * similarity to the query (exact title on top). When a filtered
@@ -195,7 +199,39 @@ class AssistantSearchEngine(
         genres = emptySet(),
       )
     val probeData = (probe as? NetworkResult.Success)?.data
-      ?: return Outcome(emptyList(), nearestOnly = true, failed = true)
+    if (probeData == null) {
+      // fix252: Hanime catalog asleep must not kill the
+      // search — the six hentai fallback sources still run
+      // on the name query, exactly like the adults search
+      // tab's second phase. Genre/brand terms cannot be
+      // mapped without the live vocabulary, so these are
+      // honestly nearest matches; a blank query has no
+      // fallback search to run and stays a failure.
+      if (plan.query.isBlank()) {
+        return Outcome(emptyList(), nearestOnly = true, failed = true)
+      }
+      val fallbacks =
+        try {
+          animeRepository.searchHentaiFallbacks(
+            plan.query,
+            emptyList(),
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          return Outcome(
+            emptyList(),
+            nearestOnly = true,
+            failed = true,
+          )
+        }
+      val cards = rankAnime(fallbacks, plan, AssistantSection.HENTAI)
+      return Outcome(
+        cards,
+        nearestOnly = true,
+        failed = cards.isEmpty(),
+      )
+    }
     val genreTags =
       mapTerms(plan.genres, probeData.genreCounts.map { it.tag }).toSet()
     val brandNames =
@@ -425,7 +461,21 @@ class AssistantSearchEngine(
   // ---------- COMIC ----------
 
   private suspend fun searchComicSection(plan: AssistantPlan): Outcome {
-    val genreOptions = resolveComicGenres(plan.genres)
+    val genreOptions = resolveComicOptions(plan.genres)
+    // fix252: channels used to be ignored for comics, so an
+    // artist / group / parody ask silently became a plain
+    // search. They resolve onto the vocabulary dimensions of
+    // the same names and ride filters.genres exactly like the
+    // comic search screen's dimension picks.
+    val channelOptions =
+      resolveComicOptions(
+        plan.channels,
+        setOf(
+          ComicTagGroup.ARTIST,
+          ComicTagGroup.GROUP,
+          ComicTagGroup.PARODY,
+        ),
+      )
     val status =
       when (plan.status?.uppercase()) {
         "ONGOING", "RELEASING" -> ComicStatus.ONGOING
@@ -438,15 +488,42 @@ class AssistantSearchEngine(
       } else {
         ComicSort.NEWEST
       }
+    // fix252: honesty flags. A plan with no query and no
+    // resolved genre / channel / status / popular sort has no
+    // signal at all — its first attempt is just «newest
+    // comics» and must carry the nearest label instead of
+    // posing as an exact answer. Terms the model asked for
+    // that resolved to nothing (or only partly) were dropped
+    // from the search, so those results are nearest too.
+    val noSignal =
+      plan.query.isBlank() && genreOptions.isEmpty() &&
+        channelOptions.isEmpty() && status == null &&
+        sort != ComicSort.POPULAR
+    val lostTerms =
+      genreOptions.size <
+        plan.genres.map { normalize(it) }.distinct().size ||
+        channelOptions.size <
+          plan.channels.map { normalize(it) }.distinct().size ||
+        (plan.status != null && status == null)
+    val allOptions = genreOptions + channelOptions
+    // Relaxation ladder, same order as sex-video / animation:
+    // channels drop first, then status, then genres, then the
+    // query shortens, then the query drops for the filters.
     val attempts =
       listOf(
         ComicFilters(
-          query = plan.query, genres = genreOptions,
+          query = plan.query, genres = allOptions,
           status = status, sort = sort,
         ),
-        ComicFilters(query = plan.query, genres = genreOptions, sort = sort),
+        ComicFilters(
+          query = plan.query, genres = allOptions, sort = sort,
+        ),
+        ComicFilters(
+          query = plan.query, genres = genreOptions, sort = sort,
+        ),
         ComicFilters(query = plan.query, sort = sort),
         ComicFilters(query = shortenQuery(plan.query), sort = sort),
+        ComicFilters(genres = allOptions, sort = sort),
         ComicFilters(genres = genreOptions, sort = sort),
       ).distinct()
     var relaxed = false
@@ -487,7 +564,11 @@ class AssistantSearchEngine(
         val exact =
           plan.query.isBlank() ||
             cards.any { similarity(plan.query, it.title) >= EXACT_SCORE }
-        return Outcome(cards, nearestOnly = relaxed || !exact)
+        return Outcome(
+          cards,
+          nearestOnly =
+            relaxed || !exact || noSignal || lostTerms,
+        )
       }
       relaxed = true
     }
@@ -498,10 +579,21 @@ class AssistantSearchEngine(
     )
   }
 
-  private suspend fun resolveComicGenres(
+  /**
+   * Model terms onto merged-vocabulary options. With
+   * [allowedGroups] set (plan channels: ARTIST / GROUP /
+   * PARODY) only options of those dimensions may win, on the
+   * same group-filtered search-then-suggest pattern the
+   * comic search screen's dimension groups use; a same-named
+   * tag never stands in for an artist.
+   */
+  private suspend fun resolveComicOptions(
     terms: List<String>,
+    allowedGroups: Set<ComicTagGroup>? = null,
   ): Set<ComicGenreOption> {
     if (terms.isEmpty()) return emptySet()
+    fun allowed(option: ComicGenreOption): Boolean =
+      allowedGroups == null || option.group in allowedGroups
     val popular =
       runCatching { comicRepository.popularVocabulary() }
         .getOrDefault(emptyList())
@@ -510,19 +602,23 @@ class AssistantSearchEngine(
       val t = normalize(term)
       val fromPopular =
         popular.firstOrNull {
-          normalize(it.key) == t || normalize(it.label) == t
+          allowed(it) &&
+            (normalize(it.key) == t || normalize(it.label) == t)
         }
       if (fromPopular != null) {
         out.add(fromPopular)
         continue
       }
-      val found =
+      var found =
         runCatching { comicRepository.searchVocabulary(term) }
           .getOrDefault(emptyList())
-          .ifEmpty {
-            runCatching { comicRepository.suggestVocabulary(term) }
-              .getOrDefault(emptyList())
-          }
+          .filter { allowed(it) }
+      if (found.isEmpty()) {
+        found =
+          runCatching { comicRepository.suggestVocabulary(term) }
+            .getOrDefault(emptyList())
+            .filter { allowed(it) }
+      }
       val best =
         found.firstOrNull { normalize(it.key) == t }
           ?: found.firstOrNull { normalize(it.label) == t }
