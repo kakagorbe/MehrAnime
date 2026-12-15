@@ -47,22 +47,42 @@ class DetailsViewModel(
   // once so a slow/dead source never means a blank title.
   private val seedTitle: String? = null,
   private val seedPosterUrl: String? = null,
+  // fix252: the card's alternate posters/titles, carried
+  // through the tap instead of dropped: alternates join the
+  // poster fallback chain, and alternate titles join the
+  // identity proof (synonyms / seed titles) everywhere the
+  // details page re-asks a source who this title is.
+  private val seedPosterAlternates: List<String> = emptyList(),
+  private val seedTitleAlternates: List<String> = emptyList(),
 ) : ViewModel() {
 
-  private fun seedState(): DetailsUiState =
-    seedTitle?.takeIf { it.isNotBlank() }?.let { title ->
-      DetailsUiState.Success(
-        anime =
-          Anime(
-            id = initialAnimeId,
-            romajiTitle = title,
-            displayTitle = title,
-            coverImageUrl = repairStoredPosterUrl(seedPosterUrl),
-            bannerImageUrl = repairStoredPosterUrl(seedPosterUrl),
-          ),
-        selectedSeasonAnimeId = initialAnimeId,
-      )
-    } ?: DetailsUiState.Loading
+  private fun seedState(): DetailsUiState {
+    val title =
+      seedTitle?.takeIf { it.isNotBlank() }
+        ?: seedTitleAlternates.firstOrNull { it.isNotBlank() }
+        ?: return DetailsUiState.Loading
+    return DetailsUiState.Success(
+      anime =
+        Anime(
+          id = initialAnimeId,
+          romajiTitle = title,
+          displayTitle = title,
+          synonyms =
+            seedTitleAlternates
+              .map { it.trim() }
+              .filter { it.isNotEmpty() && it != title }
+              .distinct(),
+          coverImageUrl = repairStoredPosterUrl(seedPosterUrl),
+          bannerImageUrl = repairStoredPosterUrl(seedPosterUrl),
+          posterAlternates =
+            seedPosterAlternates
+              .mapNotNull { repairStoredPosterUrl(it) }
+              .filter { it != repairStoredPosterUrl(seedPosterUrl) }
+              .distinct(),
+        ),
+      selectedSeasonAnimeId = initialAnimeId,
+    )
+  }
 
   private val _uiState = MutableStateFlow<DetailsUiState>(seedState())
   val uiState: StateFlow<DetailsUiState> = _uiState.asStateFlow()
@@ -155,6 +175,15 @@ class DetailsViewModel(
               // is a different title.
               seedTitle =
                 seedTitle.takeIf { animeId == initialAnimeId },
+              // fix252: alternate card titles prove identity
+              // in the rescue/legacy search too, not only the
+              // one display title.
+              seedTitles =
+                if (animeId == initialAnimeId) {
+                  seedTitleAlternates
+                } else {
+                  emptyList()
+                },
             )
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -197,14 +226,43 @@ class DetailsViewModel(
             // (right after the details cover): if the details
             // poster host is dead, the card poster the user
             // just saw is tried before any other alternate.
+            // fix252: the card's alternate posters follow it,
+            // and its alternate titles merge into synonyms so
+            // enrich/borrow/refresh identity checks see every
+            // title the card already proved.
             val anime =
               result.data.copy(
+                synonyms =
+                  (
+                    result.data.synonyms +
+                      if (animeId == initialAnimeId) {
+                        seedTitleAlternates
+                      } else {
+                        emptyList()
+                      }
+                    )
+                    .map { it.trim() }
+                    .filter {
+                      it.isNotEmpty() &&
+                        it != result.data.displayTitle
+                    }
+                    .distinct(),
                 posterAlternates =
                   (
                     listOfNotNull(
                       repairStoredPosterUrl(seedPosterUrl)
                         .takeIf { animeId == initialAnimeId }
-                    ) + result.data.posterAlternates
+                    ) +
+                      (
+                        if (animeId == initialAnimeId) {
+                          seedPosterAlternates.mapNotNull {
+                            repairStoredPosterUrl(it)
+                          }
+                        } else {
+                          emptyList()
+                        }
+                        ) +
+                      result.data.posterAlternates
                     )
                     .filter { it != result.data.coverImageUrl }
                     .distinct(),
@@ -274,6 +332,10 @@ class DetailsViewModel(
               seedTitle = anime.displayTitle
                 .takeIf { it.isNotBlank() } ?: seedTitle,
               seedYear = anime.seasonYear,
+              // fix252: every known title (details candidates
+              // + card alternates) may prove the borrow hit.
+              seedTitles =
+                anime.titleCandidates + seedTitleAlternates,
             )
           } catch (t: Throwable) {
             if (t is CancellationException) throw t
@@ -600,6 +662,12 @@ class DetailsViewModel(
                   forceRefresh = true,
                   seedTitle =
                     seedTitle.takeIf { animeId == initialAnimeId },
+                  seedTitles =
+                    if (animeId == initialAnimeId) {
+                      seedTitleAlternates
+                    } else {
+                      emptyList()
+                    },
                 )
               } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -649,7 +717,12 @@ class DetailsViewModel(
         _refreshResult.emit(
           DetailsRefreshResult(
             addedCount = (afterKeys - beforeKeys).size,
-            failed = !anyAnswered,
+            // fix252: an answered check that still leaves the
+            // episode list EMPTY is not «no update needed» —
+            // nothing is proven current, so the honest state
+            // is the error one. Only a non-empty list with
+            // nothing added may say everything is up to date.
+            failed = !anyAnswered || afterKeys.isEmpty(),
           )
         )
       }
@@ -683,6 +756,29 @@ class DetailsViewModel(
                   ?: current.anime.description,
               genres =
                 fresh.genres.ifEmpty { current.anime.genres },
+              // fix252: a refresh snapshot's alternate
+              // posters/titles union in too — the fallback
+              // chain and identity proof only ever grow.
+              posterAlternates =
+                (
+                  current.anime.posterAlternates +
+                    fresh.posterAlternates +
+                    listOfNotNull(fresh.coverImageUrl)
+                  )
+                  .mapNotNull { repairStoredPosterUrl(it) }
+                  .filter {
+                    it !=
+                      (fresh.coverImageUrl
+                        ?.takeIf { url -> url.isNotBlank() }
+                        ?: current.anime.coverImageUrl)
+                  }
+                  .distinct(),
+              synonyms =
+                (current.anime.synonyms + fresh.synonyms +
+                  fresh.titleCandidates)
+                  .map { it.trim() }
+                  .filter { it.isNotEmpty() }
+                  .distinct(),
               uploaderName =
                 fresh.uploaderName?.takeIf { it.isNotBlank() }
                   ?: current.anime.uploaderName,
@@ -1285,6 +1381,8 @@ class DetailsViewModel(
     private val downloadRepository: DownloadRepository? = null,
     private val seedTitle: String? = null,
     private val seedPosterUrl: String? = null,
+    private val seedPosterAlternates: List<String> = emptyList(),
+    private val seedTitleAlternates: List<String> = emptyList(),
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1296,6 +1394,8 @@ class DetailsViewModel(
           downloadRepository,
           seedTitle,
           seedPosterUrl,
+          seedPosterAlternates,
+          seedTitleAlternates,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
