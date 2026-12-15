@@ -395,10 +395,17 @@ data class ComicDetailsUiState(
   val isRefreshingChapters: Boolean = false,
 )
 
-/** fix232/fix233: one finished comic chapter refresh. */
+/**
+ * fix232/fix233: one finished comic chapter refresh.
+ * fix252: [recovered] = the refresh ran from the error page
+ * (no details were shown) and brought the details back, so
+ * the toast says that instead of counting every chapter as
+ * newly added.
+ */
 data class ComicRefreshResult(
   val addedCount: Int,
   val failed: Boolean,
+  val recovered: Boolean = false,
 )
 
 class ComicDetailsViewModel(
@@ -407,9 +414,26 @@ class ComicDetailsViewModel(
   // fix220: chapter downloads. Nullable so other call sites keep
   // compiling; without it the download buttons stay hidden.
   private val comicDownloadRepository: ComicDownloadRepository? = null,
+  // fix252: the clicked card itself. Comic details used to
+  // open with no seed at all (blank until the source answered,
+  // error page when it did not); now the card's title, cover
+  // and cover fallbacks show at once, exactly like the anime
+  // seed, and stay if the load fails — the refresh button is
+  // the retry. Chapters stay empty until real details land:
+  // nothing is invented.
+  private val seedSummary: ComicSummary? = null,
 ) : ViewModel() {
 
-  private val _uiState = MutableStateFlow(ComicDetailsUiState())
+  private val _uiState =
+    MutableStateFlow(
+      ComicDetailsUiState(
+        details =
+          seedSummary
+            ?.takeIf { it.id == comicId && it.title.isNotBlank() }
+            ?.let { ComicDetails(summary = it) },
+        isLoading = true,
+      )
+    )
   val uiState: StateFlow<ComicDetailsUiState> = _uiState.asStateFlow()
 
   // fix232: one result event per manual chapter refresh.
@@ -520,8 +544,15 @@ class ComicDetailsViewModel(
     viewModelScope.launch { downloads.deleteDownload(item.id) }
   }
 
+  /**
+   * fix252: error-page retry is a manual action, so it
+   * bypasses the cross-source fallback cache (negative 60 s
+   * / positive 10 min) exactly like «آپدیت» — it used to
+   * re-read the cached failure and fail identically.
+   */
   fun retry() {
-    load()
+    if (_uiState.value.isRefreshingChapters) return
+    load(forceRefresh = true)
   }
 
   /**
@@ -537,6 +568,16 @@ class ComicDetailsViewModel(
   fun refreshChapters() {
     val current = _uiState.value
     if (current.isRefreshingChapters) return
+    // fix252: with a seed card on screen the refresh button
+    // is visible during the first load; a manual refresh
+    // racing that load could land the older snapshot last.
+    // Once the load settles (success or failure) refresh is
+    // the retry, as before. It also runs from the error page
+    // (details == null); the error stays visible with the
+    // button spinning until fresh details land or the result
+    // event reports failure.
+    if (current.isLoading) return
+    val hadDetails = current.details != null
     val beforeIds =
       current.details?.chapters?.map { it.id }?.toSet()
         ?: emptySet()
@@ -601,19 +642,29 @@ class ComicDetailsViewModel(
         _uiState.update { it.copy(isRefreshingChapters = false) }
         _refreshResult.emit(
           ComicRefreshResult(
-            addedCount = (afterIds - beforeIds).size,
-            failed = !complete,
+            addedCount =
+              if (hadDetails) (afterIds - beforeIds).size else 0,
+            // fix252: a completed check that still leaves the
+            // chapter list EMPTY is not «no update needed» —
+            // the honest state is the error one. Only a
+            // non-empty list with nothing added may say
+            // everything is up to date.
+            failed = !complete || afterIds.isEmpty(),
+            recovered = complete && !hadDetails,
           )
         )
       }
   }
 
-  private fun load() {
+  private fun load(forceRefresh: Boolean = false) {
     _uiState.update {
       it.copy(isLoading = true, isUnreachable = false, isNotFound = false)
     }
     viewModelScope.launch {
-      when (val result = comicRepository.getDetails(comicId)) {
+      when (
+        val result =
+          comicRepository.getDetails(comicId, forceRefresh)
+      ) {
         is NetworkResult.Success -> {
           // fix230: rebind to the real (possibly substitute)
           // id before the chapter list renders its ticks.
@@ -649,6 +700,7 @@ class ComicDetailsViewModel(
     private val comicId: String,
     private val comicRepository: ComicRepository,
     private val comicDownloadRepository: ComicDownloadRepository? = null,
+    private val seedSummary: ComicSummary? = null,
   ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -657,6 +709,7 @@ class ComicDetailsViewModel(
           comicId,
           comicRepository,
           comicDownloadRepository,
+          seedSummary,
         ) as T
       }
       throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
