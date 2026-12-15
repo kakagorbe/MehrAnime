@@ -1631,15 +1631,28 @@ private suspend fun AdultResolver.rescueAnimationByTitle(
   knownPosterUrl: String?,
 ): NetworkResult<Anime>? {
   val client = animationClient ?: return null
-  val deadlineMs = healDeadlineMs()
+  // fix254: exact-title search only used to miss uploads
+  // whose source title differs slightly; a second pass with
+  // a shortened core query finds them, while identity proof
+  // and the blacklist still judge against the FULL known
+  // title — nothing is weakened.
+  val coreQuery =
+    knownTitle.trim().split(Regex("\\s+"))
+      .filter { it.isNotBlank() }
+      .take(3)
+      .joinToString(" ")
+      .takeIf { it.isNotBlank() && it != knownTitle.trim() }
+  val queries = listOfNotNull(knownTitle, coreQuery)
   var best: AnimationDetails? = null
+  for (query in queries) {
+  val deadlineMs = healDeadlineMs()
   for (source in ANIMATION_HEAL_SOURCES.take(HEAL_MAX_SOURCES)) {
     if (best?.isCompleteForRescue() == true) break
     val budget = healBudgetMs(deadlineMs)
     if (budget <= 0L) break
     val candidates =
       withTimeoutOrNull(budget) {
-        client.searchOneAnimationSource(source, knownTitle)
+        client.searchOneAnimationSource(source, query)
       } ?: continue
     for (candidate in provenCandidates(knownTitle, candidates, null)) {
       val detailBudget = healBudgetMs(deadlineMs)
@@ -1664,6 +1677,8 @@ private suspend fun AdultResolver.rescueAnimationByTitle(
       }
       if (best?.isCompleteForRescue() == true) break
     }
+  }
+    if (best != null) break
   }
   val winner = best ?: return null
   val item = winner.item
