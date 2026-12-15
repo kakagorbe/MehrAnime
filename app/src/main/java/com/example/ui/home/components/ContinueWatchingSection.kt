@@ -41,9 +41,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.ContinueWatchingProgress
+import com.example.ui.components.PosterImage
 import com.example.ui.components.rememberStableLazyListState
 import com.example.ui.theme.LocalMehrColors
 
@@ -130,14 +130,10 @@ private fun ContinueWatchingCard(
             .clip(RoundedCornerShape(12.dp)),
         contentAlignment = Alignment.Center,
       ) {
-        val posterPlaceholder = rememberPosterPlaceholderPainter()
-        AsyncImage(
-          model = item.coverImageUrl,
+        PosterImage(
+          candidates = listOf(item.coverImageUrl),
           contentDescription = item.animeTitle,
           contentScale = ContentScale.Crop,
-          placeholder = posterPlaceholder,
-          error = posterPlaceholder,
-          fallback = posterPlaceholder,
           modifier = Modifier.fillMaxSize(),
         )
         Box(
