@@ -406,6 +406,12 @@ interface AnimeRepository {
     // error the rescue tries it BEFORE the saved (DB) titles;
     // a fresh card has no saved row. Null = no seed known.
     seedTitle: String? = null,
+    // fix252: the card's alternate titles. They join the
+    // identity-proof title set (and the rescue/legacy queries
+    // after the seed + saved titles), so a card whose display
+    // title alone proves nothing can still be rescued by its
+    // English/romaji/native/synonym titles.
+    seedTitles: List<String> = emptyList(),
   ): NetworkResult<Anime>
 
   /**
@@ -431,6 +437,8 @@ interface AnimeRepository {
     animeId: Int,
     seedTitle: String? = null,
     seedYear: Int? = null,
+    // fix252: alternate known titles for the identity proof.
+    seedTitles: List<String> = emptyList(),
   ): String?
 
   /**
