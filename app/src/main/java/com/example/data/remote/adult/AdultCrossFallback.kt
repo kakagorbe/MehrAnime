@@ -1578,3 +1578,250 @@ internal suspend fun AdultResolver.itemForGroupedEpisode(
     }
     .maxByOrNull { it.views }
 }
+
+// ------------------------------------------------------------------
+// fix252: title rescue for adult details + animation playback
+// section guard. A card whose id/registry/catalog path failed
+// (Hanime catalog asleep at tap time, fallback/animation
+// registry entry evicted or crossed, sex-video registry and
+// last-seen both gone) used to stay a bare title+poster seed,
+// and the manual «آپدیت» repeated the same dead path. The
+// rescue searches ONLY the card's own section sources by the
+// known title, takes the most complete identity-proven
+// same-title version (isDuplicate proof + blacklist checks,
+// exactly like the heal/merge walks above), and registers it
+// under the requested id so details/playback heal for good.
+// No proven candidate means null — the caller keeps its
+// honest error; a different title is never substituted and
+// no source name reaches the UI.
+// ------------------------------------------------------------------
+
+/** Completeness rank for one proven candidate's details. */
+private fun AnimationDetails.completenessScore(): Int {
+  var score = 0
+  if (!validAdultPosterUrl(item.posterUrl).isNullOrBlank()) score += 4
+  if (!item.description.isNullOrBlank()) score += 4
+  if (item.tags.isNotEmpty()) score += 2
+  if (item.durationSeconds != null) score += 1
+  if (item.publishedAtUnix != null) score += 1
+  score += episodePageUrls.count { it.isNotBlank() }.coerceAtMost(6)
+  return score
+}
+
+/** True when a proven candidate needs no further source. */
+private fun AnimationDetails.isCompleteForRescue(): Boolean =
+  !validAdultPosterUrl(item.posterUrl).isNullOrBlank() &&
+    !item.description.isNullOrBlank() &&
+    item.tags.isNotEmpty()
+
+/**
+ * Animation title rescue: sequential walk of the animation
+ * sources (merged order), proven candidates only, most
+ * complete version wins; the walk stops at the first
+ * complete version or when the 60 s budget ends. The
+ * winning candidate's real source/page identity registers
+ * under [domainId] (a stable-id redirect to an existing
+ * same-page entry still returns the card under [domainId],
+ * and playback title-rescues that id — see
+ * [resolveAnimationStreamsByTitle]).
+ */
+private suspend fun AdultResolver.rescueAnimationByTitle(
+  domainId: Int,
+  knownTitle: String,
+  knownPosterUrl: String?,
+): NetworkResult<Anime>? {
+  val client = animationClient ?: return null
+  val deadlineMs = healDeadlineMs()
+  var best: AnimationDetails? = null
+  for (source in ANIMATION_HEAL_SOURCES.take(HEAL_MAX_SOURCES)) {
+    if (best?.isCompleteForRescue() == true) break
+    val budget = healBudgetMs(deadlineMs)
+    if (budget <= 0L) break
+    val candidates =
+      withTimeoutOrNull(budget) {
+        client.searchOneAnimationSource(source, knownTitle)
+      } ?: continue
+    for (candidate in provenCandidates(knownTitle, candidates, null)) {
+      val detailBudget = healBudgetMs(deadlineMs)
+      if (detailBudget <= 0L) break
+      val details =
+        withTimeoutOrNull(detailBudget) {
+          client.fetchDetails(candidate)
+        }
+      val data =
+        (details as? NetworkResult.Success)?.data ?: continue
+      if (AnimationBlacklist.isBlockedText(data.item.title) ||
+        AnimationBlacklist.isBlockedTags(data.item.tags)
+      ) {
+        continue
+      }
+      val currentBest = best
+      if (currentBest == null ||
+        data.completenessScore() >
+          currentBest.completenessScore()
+      ) {
+        best = data
+      }
+      if (best?.isCompleteForRescue() == true) break
+    }
+  }
+  val winner = best ?: return null
+  val item = winner.item
+  val entry =
+    HentaiFallbackEntry(
+      domainId = domainId,
+      source = item.source,
+      displayTitle = knownTitle,
+      episodeNumber = item.episodeNumber.coerceAtLeast(1),
+      pageUrl = item.pageUrl,
+      posterUrl =
+        validAdultPosterUrl(item.posterUrl)
+          ?: validAdultPosterUrl(knownPosterUrl),
+      isAnimation = true,
+      rawId = item.rawId,
+      durationSeconds = item.durationSeconds,
+      views = item.views,
+      tags = AnimationBlacklist.cleanTags(item.tags),
+      publishedAtUnix = item.publishedAtUnix,
+      description = item.description,
+      episodePageUrls = winner.episodePageUrls,
+      episodeTitles = winner.episodeTitles,
+      detailsEnriched = true,
+    )
+  if (AnimationBlacklist.isBlockedTags(entry.tags)) return null
+  val effective = registerFallbackEntry(entry)
+  saveFallbackRegistry()
+  DiagLogger.log(
+    "RESCUE252",
+    "animation id=$domainId ok episodes=" +
+      "${entry.episodePageUrls.size}",
+  )
+  return NetworkResult.Success(
+    fallbackEntryToAnime(effective.copy(domainId = domainId)),
+  )
+}
+
+/**
+ * fix252: one title rescue for every adult section, called
+ * ONLY after the section's own id/registry/catalog path
+ * failed (details load and manual «آپدیت» alike). Hentai
+ * reuses the catalog-less known-card path (six fallback
+ * sources + WP merge); animation walks its own sources;
+ * film walks the sex-video sources. Section boundaries and
+ * the blacklist are hard: a blocked known title rescues
+ * nothing, and no section ever answers for another.
+ */
+suspend fun AdultResolver.rescueAdultDetailsByTitle(
+  domainId: Int,
+  knownTitle: String?,
+  knownPosterUrl: String? = null,
+): NetworkResult<Anime>? {
+  val title = knownTitle?.trim().takeIf { !it.isNullOrBlank() }
+    ?: return null
+  if (AnimationBlacklist.isBlockedText(title)) return null
+  return try {
+    // Old animation rows minted in the hentai-fallback range
+    // keep their section: a registered animation entry
+    // rescues from the animation sources even under that id.
+    if (SourceIds.isHentaiFallbackId(domainId) &&
+      fallbackEntryFor(domainId)?.isAnimation == true
+    ) {
+      return rescueAnimationByTitle(domainId, title, knownPosterUrl)
+    }
+    when (SourceIds.kindOf(domainId)) {
+      SourceIds.SourceKind.HANIME,
+      SourceIds.SourceKind.HENTAI_FALLBACK -> {
+        val rescued = fetchDetailsWithoutCatalog(domainId, title)
+        val data = (rescued as? NetworkResult.Success)?.data
+        if (data != null && data.coverImageUrl.isNullOrBlank()) {
+          val poster = validAdultPosterUrl(knownPosterUrl)
+          if (poster != null) {
+            NetworkResult.Success(
+              data.copy(
+                coverImageUrl = poster,
+                bannerImageUrl = poster,
+              ),
+            )
+          } else {
+            rescued
+          }
+        } else {
+          rescued
+        }
+      }
+      SourceIds.SourceKind.ANIMATION ->
+        rescueAnimationByTitle(domainId, title, knownPosterUrl)
+      SourceIds.SourceKind.SEXVIDEO ->
+        sexVideoResolver
+          ?.rescueDetailsByTitle(domainId, title, knownPosterUrl)
+          ?.let { NetworkResult.Success(it) }
+      else -> null
+    }
+  } catch (e: CancellationException) {
+    throw e
+  } catch (_: Exception) {
+    null
+  }
+}
+
+/**
+ * fix252: animation playback can never enter the hentai
+ * fallback chain. A healthy registered animation entry
+ * plays exactly as before (own source, then the animation
+ * cross-source walk inside [AdultResolver.resolveStreams]).
+ * A missing, crossed (isAnimation disagrees with the id
+ * range) or synthetic healed-poster entry title-rescues
+ * inside the animation sources only — the synthetic item's
+ * source is HANIME so no animation source is excluded as
+ * "own", and its blank page URL excludes no candidate.
+ * Nothing proven means an honest error, never a hentai
+ * substitute.
+ */
+suspend fun AdultResolver.resolveAnimationStreamsByTitle(
+  anime: Anime,
+  episodeNumber: Int,
+  excludedSources: Set<StreamingSource>,
+): NetworkResult<ResolvedStreamsResult> {
+  val entry = fallbackEntryFor(anime.id)
+  val healthy =
+    entry != null && entry.isAnimation &&
+      (entry.pageUrl.startsWith("https://") ||
+        entry.pageUrl.startsWith("http://"))
+  if (healthy) {
+    return resolveStreams(
+      anime,
+      episodeNumber,
+      seasonNumber = null,
+      excludedSources = excludedSources,
+    )
+  }
+  val title = anime.displayTitle.trim()
+  if (title.isBlank() ||
+    AnimationBlacklist.isBlockedText(title) ||
+    AnimationBlacklist.isBlockedTags(anime.genres)
+  ) {
+    return NetworkResult.Error(NetworkFailure.NotFound())
+  }
+  val client = animationClient
+    ?: return NetworkResult.Error(
+      NetworkFailure.SourceUnavailable(),
+    )
+  val synthetic =
+    AnimationItem(
+      source = StreamingSource.HANIME,
+      rawId = "",
+      title = title,
+      pageUrl = "",
+      posterUrl = anime.coverImageUrl,
+      tags = anime.genres,
+      episodeNumber = episodeNumber.coerceAtLeast(1),
+    )
+  return client.resolveCrossSource(
+    item = synthetic,
+    episodeNumber = episodeNumber,
+    excludedSources = excludedSources,
+  )
+    ?: NetworkResult.Error(
+      NetworkFailure.NotAvailableInAnySource(),
+    )
+}
