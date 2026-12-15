@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -369,9 +370,14 @@ fun ComicDetailsScreen(
               // fix232: «آپدیت» capsule, even for a single
               // chapter; the list stays while it runs.
               DetailsRefreshButton(
-                isRefreshing = uiState.isRefreshingChapters,
+                // fix254: first-entry load / automatic rescue
+                // spins the same capsule — visible healing.
+                isRefreshing =
+                  uiState.isRefreshingChapters || uiState.isLoading,
                 progressText =
-                  if (uiState.isRefreshingChapters) {
+                  if (uiState.isRefreshingChapters ||
+                    uiState.isLoading
+                  ) {
                     stringResource(
                       R.string.details_refresh_checking,
                     )
@@ -390,6 +396,44 @@ fun ComicDetailsScreen(
                   onToggle = { newestFirst = !newestFirst },
                   modifier = Modifier.padding(end = 16.dp),
                 )
+              }
+            }
+          }
+          if (chapters.isEmpty()) {
+            item(key = "comic_chapters_empty") {
+              // fix254: seed-only comic page says checking /
+              // load failed + retry, never silent emptiness.
+              Column(
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                if (uiState.isLoading) {
+                  CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(34.dp),
+                  )
+                }
+                Text(
+                  text =
+                    stringResource(
+                      if (uiState.isLoading) {
+                        R.string.details_refresh_checking
+                      } else {
+                        R.string.details_load_failed
+                      }
+                    ),
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                if (!uiState.isLoading) {
+                  Button(onClick = viewModel::retry) {
+                    Text(text = stringResource(R.string.action_retry))
+                  }
+                }
               }
             }
           }
