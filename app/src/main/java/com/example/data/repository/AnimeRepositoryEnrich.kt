@@ -165,8 +165,29 @@ internal suspend fun AnimeRepositoryImpl.refreshDetailsInternal(
         )
       ) {
         is NetworkResult.Success -> {
-          onPartial?.invoke(result.data)
-          DetailsRefreshOutcome(result.data, true)
+          // fix253: a forced re-fetch that answers hollow
+          // (success with no episode rows) is not healed —
+          // the same title rescue the error branch runs gets
+          // its chance, and only a rescued copy that actually
+          // carries episodes replaces the hollow answer. This
+          // is what the automatic first-entry rescue and the
+          // manual «آپدیت» both land on.
+          val data =
+            if (result.data.episodes.isNotEmpty()) {
+              result.data
+            } else {
+              val rescued =
+                resolver.rescueAdultDetailsByTitle(
+                  anime.id,
+                  anime.displayTitle,
+                  anime.coverImageUrl,
+                )
+              (rescued as? NetworkResult.Success)?.data
+                ?.takeIf { it.episodes.isNotEmpty() }
+                ?: result.data
+            }
+          onPartial?.invoke(data)
+          DetailsRefreshOutcome(data, true)
         }
         is NetworkResult.Error -> {
           // fix252: the forced re-fetch failed (catalog
@@ -195,9 +216,12 @@ internal suspend fun AnimeRepositoryImpl.refreshDetailsInternal(
       )
       // fix252: registry + last-seen both gone leaves the
       // enrich nothing to ask — rescue by the known card
-      // title on the sex-video sources.
+      // title on the sex-video sources. fix253: an enrich
+      // that answers hollow (metadata but no episode row)
+      // gets the same rescue; only a rescued copy carrying
+      // episodes replaces it.
       val rescued =
-        if (enriched != null) {
+        if (enriched != null && enriched.episodes.isNotEmpty()) {
           null
         } else {
           val result =
@@ -208,7 +232,9 @@ internal suspend fun AnimeRepositoryImpl.refreshDetailsInternal(
             )
           (result as? NetworkResult.Success)?.data
         }
-      val fresh = enriched ?: rescued
+      val fresh =
+        rescued?.takeIf { it.episodes.isNotEmpty() }
+          ?: enriched ?: rescued
       if (fresh != null) onPartial?.invoke(fresh)
       DetailsRefreshOutcome(fresh, fresh != null)
     }
