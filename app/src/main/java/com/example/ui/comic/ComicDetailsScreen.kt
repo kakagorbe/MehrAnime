@@ -103,6 +103,12 @@ fun ComicDetailsScreen(
   LaunchedEffect(Unit) {
     viewModel.refreshResult.collect { result ->
       when {
+        // fix252: «آپدیت» from the error page brought the
+        // details back — say so, not a chapter count.
+        result.recovered ->
+          toastState.show(
+            context.getString(R.string.details_refresh_recovered)
+          )
         result.addedCount > 0 ->
           toastState.show(
             context.getString(
@@ -191,8 +197,32 @@ fun ComicDetailsScreen(
               modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             )
           }
-          Button(onClick = viewModel::retry) {
-            Text(text = stringResource(R.string.action_retry))
+          // fix252: retry and «آپدیت» both bypass the
+          // fallback cache; the update capsule is the same
+          // one the chapter header carries, so the error
+          // page is no longer a dead end with only retry.
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Button(
+              onClick = viewModel::retry,
+              enabled = !uiState.isRefreshingChapters,
+            ) {
+              Text(text = stringResource(R.string.action_retry))
+            }
+            DetailsRefreshButton(
+              isRefreshing = uiState.isRefreshingChapters,
+              progressText =
+                if (uiState.isRefreshingChapters) {
+                  stringResource(
+                    R.string.details_refresh_checking,
+                  )
+                } else {
+                  null
+                },
+              onClick = { viewModel.refreshChapters() },
+            )
           }
         }
       }
