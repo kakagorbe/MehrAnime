@@ -191,6 +191,8 @@ internal suspend fun AnimeRepositoryImpl.borrowNormalPoster(
   animeId: Int,
   seedTitle: String?,
   seedYear: Int?,
+  // fix252: alternate known titles for the identity proof.
+  seedTitles: List<String> = emptyList(),
 ): String? {
   val now = System.currentTimeMillis()
   synchronized(borrowPosterCache) {
@@ -201,7 +203,8 @@ internal suspend fun AnimeRepositoryImpl.borrowNormalPoster(
   val ownKind = SourceIds.kindOf(animeId)
   val titles =
     (listOfNotNull(seedTitle?.takeIf { it.isNotBlank() }) +
-      legacyTitlesFor(animeId))
+      legacyTitlesFor(animeId) +
+      seedTitles.map { it.trim() }.filter { it.isNotEmpty() })
       .distinct()
       .take(POSTER_MAX_TITLE_QUERIES)
   var borrowed: String? = null
@@ -326,6 +329,8 @@ internal suspend fun AnimeRepositoryImpl.borrowPosterSequential(
   animeId: Int,
   seedTitle: String?,
   seedYear: Int?,
+  // fix252: alternate known titles for the identity proof.
+  seedTitles: List<String> = emptyList(),
 ): String? {
   // fix230: dispatch by kind (details-page only, and only
   // after a real poster failure — the caller guarantees
@@ -342,6 +347,7 @@ internal suspend fun AnimeRepositoryImpl.borrowPosterSequential(
       val resolver = adultResolver ?: return null
       val title =
         seedTitle?.takeIf { it.isNotBlank() }
+          ?: seedTitles.firstOrNull { it.isNotBlank() }
           ?: resolver.registryCards(listOf(animeId))[animeId]
             ?.displayTitle?.takeIf { it.isNotBlank() }
           ?: legacyTitlesFor(animeId).firstOrNull()
@@ -352,7 +358,7 @@ internal suspend fun AnimeRepositoryImpl.borrowPosterSequential(
     SourceIds.SourceKind.ANIMEX,
     SourceIds.SourceKind.BOLBOL_JAN,
     SourceIds.SourceKind.LEGACY_ANILIST ->
-      borrowNormalPoster(animeId, seedTitle, seedYear)
+      borrowNormalPoster(animeId, seedTitle, seedYear, seedTitles)
     null -> null
   }
 }
