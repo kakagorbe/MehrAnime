@@ -118,6 +118,10 @@ class SearchViewModel(
   private val retryTriggerFlow = MutableStateFlow(0)
 
   private var rawFetchedItems: List<Anime> = emptyList()
+  // fix256: the debounced-search collector, tracked so
+  // typing can cancel the in-flight list load immediately
+  // (see onQueryChange) instead of after the debounce.
+  private var searchObserverJob: Job? = null
   private var nextPageJob: Job? = null
   private var genresJob: Job? = null
   private var countriesJob: Job? = null
@@ -188,7 +192,8 @@ class SearchViewModel(
   }
 
   private fun observeDebouncedSearch() {
-    viewModelScope.launch {
+    searchObserverJob =
+      viewModelScope.launch {
       combine(
           searchQueryFlow.debounce(300L).distinctUntilChanged(),
           criteriaFlow,
@@ -269,9 +274,20 @@ class SearchViewModel(
   }
 
   fun onQueryChange(newQuery: String) {
+    if (newQuery == _uiState.value.query) return
     nextPageJob?.cancel()
     _uiState.update { it.copy(query = newQuery) }
     searchQueryFlow.value = newQuery
+    // fix256: typing preempts the list load at the first
+    // keystroke. flatMapLatest alone only cancelled the
+    // preset-list fetch once the 300 ms debounce emitted,
+    // so the list kept loading (and competing for the
+    // network) while the user typed. Restarting the
+    // collector cancels that fetch now; the fresh collector
+    // replays the latest criteria and emits the typed query
+    // after the same debounce.
+    searchObserverJob?.cancel()
+    observeDebouncedSearch()
   }
 
   fun clearQuery() {
