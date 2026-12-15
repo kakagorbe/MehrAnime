@@ -81,6 +81,9 @@ class DetailsViewModel(
               .distinct(),
         ),
       selectedSeasonAnimeId = initialAnimeId,
+      // fix254: the seed card is a loading page, not real
+      // details — say so until the first load settles.
+      isAutoRescuing = true,
     )
   }
 
@@ -301,6 +304,7 @@ class DetailsViewModel(
                 selectedSeasonNumber = availableSeasons.firstOrNull(),
                 availableSeasons = availableSeasons,
                 similarAnime = emptyList(),
+                isAutoRescuing = anime.isHollowDetails(),
               )
             observeLibraryForAnime(anime.id)
             maybeBorrowPoster(anime)
@@ -666,6 +670,18 @@ class DetailsViewModel(
     // fix253: the manual button supersedes a still-running
     // automatic rescue instead of racing it.
     autoRescueJob?.cancel()
+    _uiState.update { current ->
+      if (current is DetailsUiState.Success &&
+        current.anime.id == animeId
+      ) {
+        current.copy(
+          isAutoRescuing = false,
+          autoRescueFailed = false,
+        )
+      } else {
+        current
+      }
+    }
     refreshJob =
       viewModelScope.launch {
         _refreshState.value =
@@ -748,6 +764,18 @@ class DetailsViewModel(
             ?.toSet()
             ?: beforeKeys
         _refreshState.value = DetailsRefreshUiState()
+        _uiState.update { current ->
+          if (current is DetailsUiState.Success &&
+            current.anime.id == animeId
+          ) {
+            current.copy(
+              isAutoRescuing = false,
+              autoRescueFailed = afterKeys.isEmpty(),
+            )
+          } else {
+            current
+          }
+        }
         _refreshResult.emit(
           DetailsRefreshResult(
             addedCount = (afterKeys - beforeKeys).size,
@@ -878,6 +906,21 @@ class DetailsViewModel(
     enrichEpisodesJob?.cancel()
     enrichDetailsJob?.cancel()
     autoRescueJob?.cancel()
+    // fix254: visible from the first moment — the seed page
+    // must never again look like settled real details while
+    // the rescue is still running behind it.
+    _uiState.update { current ->
+      if (current is DetailsUiState.Success &&
+        current.anime.id == animeId
+      ) {
+        current.copy(
+          isAutoRescuing = true,
+          autoRescueFailed = false,
+        )
+      } else {
+        current
+      }
+    }
     autoRescueJob =
       viewModelScope.launch {
         try {
@@ -885,68 +928,101 @@ class DetailsViewModel(
             kind == SourceIds.SourceKind.FILMJOO ||
               kind == SourceIds.SourceKind.ANIMEX ||
               kind == SourceIds.SourceKind.BOLBOL_JAN
-          if (isNormal ||
-            kind == SourceIds.SourceKind.LEGACY_ANILIST
-          ) {
-            val own =
-              try {
-                animeRepository.getAnimeDetails(
-                  animeId,
-                  forceRefresh = true,
-                  seedTitle =
-                    seedTitle.takeIf { animeId == initialAnimeId },
-                  seedTitles =
-                    if (animeId == initialAnimeId) {
-                      seedTitleAlternates
-                    } else {
-                      emptyList()
-                    },
-                )
-              } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                null
+          // fix254: two walks, not one. Amin's earlier title
+          // only healed on the manual «آپدیت» tap — a second
+          // forced walk after the first hollow answer. The
+          // automatic rescue now does that second walk itself
+          // before giving up; a healed page stops at once.
+          for (attempt in 1..2) {
+            val before =
+              (_uiState.value as? DetailsUiState.Success)
+                ?.takeIf { it.anime.id == animeId }
+                ?.anime ?: base
+            if (!before.isHollowDetails()) break
+            if (isNormal ||
+              kind == SourceIds.SourceKind.LEGACY_ANILIST
+            ) {
+              val own =
+                try {
+                  animeRepository.getAnimeDetails(
+                    animeId,
+                    forceRefresh = true,
+                    seedTitle =
+                      seedTitle.takeIf { animeId == initialAnimeId },
+                    seedTitles =
+                      if (animeId == initialAnimeId) {
+                        seedTitleAlternates
+                      } else {
+                        emptyList()
+                      },
+                  )
+                } catch (t: Throwable) {
+                  if (t is CancellationException) throw t
+                  null
+                }
+              if (own is NetworkResult.Success) {
+                applyRefreshedAnime(animeId, own.data)
               }
-            if (own is NetworkResult.Success) {
-              applyRefreshedAnime(animeId, own.data)
             }
-          }
-          val current =
-            (_uiState.value as? DetailsUiState.Success)
-              ?.takeIf { it.anime.id == animeId }
-              ?.anime ?: base
-          // Still hollow after the own-source leg (or an adult
-          // section, whose forced walk is the refresh itself):
-          // run the repository refresh — forced union for
-          // normal anime, forced re-fetch / enrich with title
-          // rescue for the adult sections.
-          if (current.isHollowDetails() &&
-            kind != SourceIds.SourceKind.LEGACY_ANILIST
-          ) {
-            val outcome =
-              animeRepository.refreshDetails(
-                current,
-                onProgress = null,
-                onPartial = { partial ->
-                  applyRefreshedAnime(animeId, partial)
-                },
-              )
-            outcome.anime?.let { applyRefreshedAnime(animeId, it) }
+            val current =
+              (_uiState.value as? DetailsUiState.Success)
+                ?.takeIf { it.anime.id == animeId }
+                ?.anime ?: base
+            if (current.isHollowDetails() &&
+              kind != SourceIds.SourceKind.LEGACY_ANILIST
+            ) {
+              val outcome =
+                animeRepository.refreshDetails(
+                  current,
+                  onProgress = null,
+                  onPartial = { partial ->
+                    applyRefreshedAnime(animeId, partial)
+                  },
+                )
+              outcome.anime?.let { applyRefreshedAnime(animeId, it) }
+            }
           }
           val healed =
             (_uiState.value as? DetailsUiState.Success)
               ?.takeIf { it.anime.id == animeId }
               ?.anime
           if (healed != null && healed.episodes.isNotEmpty()) {
-            // The seed-only path never started these; a healed
-            // page behaves like a healthy first entry.
             observeLibraryForAnime(animeId)
             maybeBorrowPoster(healed)
             maybeEnrichDetails(healed)
           }
+          // fix254: settle the visible state honestly — still
+          // hollow after both walks means the load failed
+          // (dead source, no proven copy, or a blacklist
+          // refusal on open), never «nothing published».
+          _uiState.update { current ->
+            if (current is DetailsUiState.Success &&
+              current.anime.id == animeId
+            ) {
+              current.copy(
+                isAutoRescuing = false,
+                autoRescueFailed =
+                  current.anime.isHollowDetails(),
+              )
+            } else {
+              current
+            }
+          }
         } catch (t: Throwable) {
           if (t is CancellationException) throw t
-          // Best-effort: the seed/hollow page stays, and the
-          // manual «آپدیت» remains available exactly as before.
+          _uiState.update { current ->
+            if (current is DetailsUiState.Success &&
+              current.anime.id == animeId
+            ) {
+              current.copy(
+                isAutoRescuing = false,
+                autoRescueFailed =
+                  current.anime.isHollowDetails(),
+              )
+            } else {
+              current
+            }
+          }
         }
       }
   }
