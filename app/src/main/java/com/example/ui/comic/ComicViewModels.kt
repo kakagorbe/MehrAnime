@@ -661,10 +661,46 @@ class ComicDetailsViewModel(
       it.copy(isLoading = true, isUnreachable = false, isNotFound = false)
     }
     viewModelScope.launch {
-      when (
-        val result =
-          comicRepository.getDetails(comicId, forceRefresh)
-      ) {
+      var result = comicRepository.getDetails(comicId, forceRefresh)
+      // fix253: automatic first-entry rescue, same as the
+      // other sections — a first load that errors, lands
+      // with no chapters, or lands short of the promised
+      // chapter count immediately re-runs the forced walk
+      // the «آپدیت» button runs (fallback cache bypassed),
+      // instead of waiting for a tap. A healthy complete
+      // page pays nothing extra, and the forced result only
+      // replaces the first when it is actually better, so a
+      // failed rescue never hides what already landed. The
+      // seed card stays on screen while it runs.
+      if (!forceRefresh) {
+        val hollow =
+          when (result) {
+            is NetworkResult.Error -> true
+            is NetworkResult.Success ->
+              result.data.chapters.isEmpty() ||
+                (result.data.summary.chapterCount ?: 0) >
+                  result.data.chapters.size
+          }
+        if (hollow) {
+          val forced =
+            try {
+              comicRepository.getDetails(comicId, forceRefresh = true)
+            } catch (t: Throwable) {
+              if (t is CancellationException) throw t
+              null
+            }
+          if (forced is NetworkResult.Success) {
+            val first = result
+            val better =
+              first is NetworkResult.Error ||
+                (first is NetworkResult.Success &&
+                  forced.data.chapters.size >
+                    first.data.chapters.size)
+            if (better) result = forced
+          }
+        }
+      }
+      when (result) {
         is NetworkResult.Success -> {
           // fix230: rebind to the real (possibly substitute)
           // id before the chapter list renders its ticks.
