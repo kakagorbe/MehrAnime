@@ -605,7 +605,36 @@ class AdultSearchViewModel(
 
   /** Name query (300 ms debounced, like the main search). */
   fun onQueryChange(query: String) {
-    _uiState.update { it.copy(query = query) }
+    if (query == _uiState.value.query) return
+    // fix256: typing preempts the list load at the first
+    // keystroke. The initial blank-query list (staged source
+    // merges + auto-pages), any paging fetch and the hentai
+    // fallback half are cancelled now, not after they finish;
+    // the debounced emission then starts the user's search
+    // through refresh(). The generation bump keeps stale
+    // partials/title patches from publishing meanwhile.
+    searchJob?.cancel()
+    searchJob = null
+    sexVideoPageJob?.cancel()
+    sexVideoPageJob = null
+    sexVideoLoadingMore = false
+    animationPageJob?.cancel()
+    animationPageJob = null
+    animationLoadingMore = false
+    fallbackJob?.cancel()
+    fallbackJob = null
+    searchGeneration += 1
+    _uiState.update {
+      it.copy(
+        query = query,
+        isLoading =
+          if (_isUnlocked.value && it.tab != AdultSearchTab.COMIC) {
+            true
+          } else {
+            it.isLoading
+          },
+      )
+    }
     searchQueryFlow.value = query
   }
 
@@ -1749,7 +1778,14 @@ class AdultSearchViewModel(
         .debounce(SEARCH_DEBOUNCE_MS)
         .collect { query ->
           if (!_isUnlocked.value) return@collect
-          runSearch()
+          // fix256: never run the search inside this collect.
+          // collect is serial, so the initial list load used
+          // to block the collector and a typed query could not
+          // even be received until the whole list finished —
+          // the search could not skip it. refresh() launches
+          // in searchJob and cancels whatever list/paging/
+          // fallback work is still in flight.
+          refresh()
         }
     }
   }
