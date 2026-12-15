@@ -74,6 +74,10 @@ class ComicBrowseViewModel(
 
   private var page = 1
   private var searchJob: Job? = null
+  // fix256: paging fetch, tracked so typing/refresh can
+  // cancel it instead of letting it run to completion
+  // behind the user's search.
+  private var loadMoreJob: Job? = null
   private var queryJob: Job? = null
   private var vocabularyJob: Job? = null
   private var vocabularyGeneration = 0
@@ -115,7 +119,24 @@ class ComicBrowseViewModel(
   }
 
   fun onQueryChange(query: String) {
-    _uiState.update { it.copy(filters = it.filters.copy(query = query)) }
+    if (query == _uiState.value.filters.query) return
+    // fix256: typing preempts the list load at the first
+    // keystroke — the initial newest list and any paging
+    // fetch are cancelled now; the debounced refresh below
+    // starts the user's search. Generation bump keeps a
+    // stale page from publishing meanwhile.
+    generation += 1
+    searchJob?.cancel()
+    searchJob = null
+    loadMoreJob?.cancel()
+    loadMoreJob = null
+    _uiState.update {
+      it.copy(
+        filters = it.filters.copy(query = query),
+        isLoading = true,
+        isLoadingMore = false,
+      )
+    }
     queryJob?.cancel()
     queryJob =
       viewModelScope.launch {
@@ -287,6 +308,9 @@ class ComicBrowseViewModel(
     val gen = ++generation
     page = 1
     searchJob?.cancel()
+    // fix256: a paging fetch belongs to the old list.
+    loadMoreJob?.cancel()
+    loadMoreJob = null
     if (!silent) {
       _uiState.update {
         it.copy(isLoading = true, isLoadingMore = false, isUnreachable = false)
@@ -339,7 +363,8 @@ class ComicBrowseViewModel(
     val gen = generation
     val nextPage = page + 1
     _uiState.update { it.copy(isLoadingMore = true) }
-    viewModelScope.launch {
+    loadMoreJob =
+      viewModelScope.launch {
       when (val result = comicRepository.search(state.filters, page = nextPage)) {
         is NetworkResult.Success -> {
           if (gen != generation) return@launch
