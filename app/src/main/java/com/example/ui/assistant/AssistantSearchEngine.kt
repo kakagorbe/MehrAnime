@@ -233,7 +233,10 @@ class AssistantSearchEngine(
       )
     }
     val genreTags =
-      mapTerms(plan.genres, probeData.genreCounts.map { it.tag }).toSet()
+      mapTerms(
+        expandGenreTerms(plan.genres, AssistantSection.HENTAI),
+        probeData.genreCounts.map { it.tag },
+      ).toSet()
     val brandNames =
       mapTerms(plan.channels, probeData.brandCounts.map { it.tag }).toSet()
     val studioNames =
@@ -259,6 +262,21 @@ class AssistantSearchEngine(
         )
       results =
         (filtered as? NetworkResult.Success)?.data?.results.orEmpty()
+      if (results.isEmpty() && plan.query.isNotBlank() &&
+        genreTags.isNotEmpty()
+      ) {
+        // fix255: title + genre proved nothing; the genre the
+        // user asked for runs alone before plain title results.
+        val genreOnly =
+          animeRepository.searchAdultCatalog(
+            query = "",
+            genres = genreTags,
+            brands = brandNames,
+            studios = studioNames,
+          )
+        results =
+          (genreOnly as? NetworkResult.Success)?.data?.results.orEmpty()
+      }
       if (results.isEmpty()) relaxed = true
     }
     if (results.isEmpty()) {
@@ -295,7 +313,10 @@ class AssistantSearchEngine(
 
   private suspend fun searchSexVideoSection(plan: AssistantPlan): Outcome {
     val genreKeys =
-      mapTerms(plan.genres, SexVideoGenres.GENRES.map { it.key }).toSet()
+      mapTerms(
+        expandGenreTerms(plan.genres, AssistantSection.SEX_VIDEO),
+        SexVideoGenres.GENRES.map { it.key },
+      ).toSet()
     val countryTerms =
       plan.countries.mapNotNull { term ->
         SexVideoGenres.COUNTRIES.firstOrNull {
@@ -312,6 +333,9 @@ class AssistantSearchEngine(
         Triple(plan.query, genreKeys, countryTerms) to
           emptySet<AdultChannelOption>(),
         Triple(plan.query, genreKeys, emptySet<String>()) to
+          emptySet<AdultChannelOption>(),
+        // fix255: genre-only before the genre is dropped.
+        Triple("", genreKeys, countryTerms) to
           emptySet<AdultChannelOption>(),
         Triple(plan.query, emptySet<String>(), emptySet<String>()) to
           emptySet<AdultChannelOption>(),
@@ -360,7 +384,9 @@ class AssistantSearchEngine(
   // ---------- ANIMATION ----------
 
   private suspend fun searchAnimationSection(plan: AssistantPlan): Outcome {
-    val options = resolveAnimationOptions(plan.genres)
+    val options = resolveAnimationOptions(
+      expandGenreTerms(plan.genres, AssistantSection.ANIMATION),
+    )
     val channels = resolveChannels(plan.channels) { name ->
       animeRepository.suggestAnimationChannels(name)
     }
@@ -368,6 +394,15 @@ class AssistantSearchEngine(
       listOf(
         Triple(plan.query, options, channels),
         Triple(plan.query, options, emptySet<AdultChannelOption>()),
+        // fix255: the genre the user asked for outranks the
+        // franchise/title words — genre-only runs before the
+        // genre is dropped, so «teen titans + futanari» with no
+        // proven intersection still answers with futanari.
+        Triple(
+          "",
+          options,
+          emptySet<AdultChannelOption>(),
+        ),
         Triple(
           plan.query,
           emptyList<AnimationVocabularyOption>(),
@@ -429,7 +464,10 @@ class AssistantSearchEngine(
       val fromPopular =
         popular.firstOrNull {
           it.key.equals(term.trim(), ignoreCase = true) ||
-            it.label.equals(term.trim(), ignoreCase = true)
+            it.label.equals(term.trim(), ignoreCase = true) ||
+            it.aliases.any { alias ->
+              alias.equals(term.trim(), ignoreCase = true)
+            }
         }
       if (fromPopular != null) {
         out.add(fromPopular)
@@ -454,6 +492,9 @@ class AssistantSearchEngine(
     val t = normalize(term)
     return options.firstOrNull { normalize(it.key) == t }
       ?: options.firstOrNull { normalize(it.label) == t }
+      ?: options.firstOrNull { option ->
+        option.aliases.any { normalize(it) == t }
+      }
       ?: options.maxByOrNull { similarity(term, it.label) }
         ?.takeIf { similarity(term, it.label) >= 0.45 }
   }
@@ -461,7 +502,9 @@ class AssistantSearchEngine(
   // ---------- COMIC ----------
 
   private suspend fun searchComicSection(plan: AssistantPlan): Outcome {
-    val genreOptions = resolveComicOptions(plan.genres)
+    val genreOptions = resolveComicOptions(
+      expandGenreTerms(plan.genres, AssistantSection.COMIC),
+    )
     // fix252: channels used to be ignored for comics, so an
     // artist / group / parody ask silently became a plain
     // search. They resolve onto the vocabulary dimensions of
@@ -521,6 +564,8 @@ class AssistantSearchEngine(
         ComicFilters(
           query = plan.query, genres = genreOptions, sort = sort,
         ),
+        // fix255: genre-only before the genre is dropped.
+        ComicFilters(genres = genreOptions, sort = sort),
         ComicFilters(query = plan.query, sort = sort),
         ComicFilters(query = shortenQuery(plan.query), sort = sort),
         ComicFilters(genres = allOptions, sort = sort),
@@ -603,7 +648,8 @@ class AssistantSearchEngine(
       val fromPopular =
         popular.firstOrNull {
           allowed(it) &&
-            (normalize(it.key) == t || normalize(it.label) == t)
+            (normalize(it.key) == t || normalize(it.label) == t ||
+              it.aliases.any { alias -> normalize(alias) == t })
         }
       if (fromPopular != null) {
         out.add(fromPopular)
@@ -622,11 +668,132 @@ class AssistantSearchEngine(
       val best =
         found.firstOrNull { normalize(it.key) == t }
           ?: found.firstOrNull { normalize(it.label) == t }
+          ?: found.firstOrNull { option ->
+            option.aliases.any { alias -> normalize(alias) == t }
+          }
           ?: found.maxByOrNull { similarity(term, it.label) }
             ?.takeIf { similarity(term, it.label) >= 0.45 }
       if (best != null) out.add(best)
     }
     return out
+  }
+
+  /**
+   * fix255: common genre synonyms the model (or the user)
+   * may say, folded onto the canonical tag each section's
+   * vocabulary actually uses — «futa» is futanari, «ntr» is
+   * netorare in animation/comic, «big breasts» is the comic
+   * label but «big tits» is the animation/sex-video key.
+   * Only true synonyms; related genres stay separate.
+   */
+  private fun expandGenreTerms(
+    terms: List<String>,
+    section: AssistantSection,
+  ): List<String> {
+    if (terms.isEmpty()) return terms
+    val base =
+      mapOf(
+        "futa" to "futanari",
+        "فوتا" to "futanari",
+        "فوتاناری" to "futanari",
+        "source filmmaker" to "sfm",
+        "mikumikudance" to "mmd",
+        "porn music video" to "pmv",
+        "virtual reality" to "vr",
+        "vam" to "virt-a-mate",
+        "daz3d" to "daz studio",
+        "daz" to "daz studio",
+        "3d porn" to "3d",
+        "3d animation" to "3d",
+        "2d animation" to "2d",
+        "ai porn" to "ai generated",
+        "deep throat" to "deepthroat",
+        "doggystyle" to "doggy style",
+        "sex from behind" to "doggy style",
+        "from behind" to "doggy style",
+        "cum inside" to "creampie",
+        "thick thighs" to "big thighs",
+        "tentacle" to "tentacles",
+        "anthro" to "furry",
+        "cum in mouth" to "facial",
+        "riding" to "cowgirl",
+        "cowgirl position" to "cowgirl",
+        "missionary position" to "missionary",
+        "outdoors" to "outdoor",
+        "outdoor sex" to "outdoor",
+        "english subbed" to "english subtitles",
+        "in english" to "english subtitles",
+        "hentai game" to "game parody",
+        "porn games" to "game parody",
+        "game animation" to "game parody",
+        "cartoon sex" to "cartoon",
+        "adult cartoon" to "cartoon",
+        "cartoon movie" to "cartoon",
+        "voice acting" to "voice acted",
+        "voiced" to "voice acted",
+        "male pov" to "pov",
+        "lesbians" to "lesbian",
+        "titty fuck" to "titfuck",
+      )
+    val bySection =
+      when (section) {
+        AssistantSection.ANIMATION ->
+          mapOf(
+            "big breasts" to "big tits",
+            "busty" to "big tits",
+            "titjob" to "titfuck",
+            "paizuri" to "titfuck",
+            "ntr" to "netorare",
+            "oral" to "blowjob",
+            "fellatio" to "blowjob",
+            "solo" to "masturbation",
+            "group" to "group sex",
+            "ai" to "ai generated",
+            "sex toys" to "toys",
+            "dildo" to "toys",
+            "big dick" to "big penis",
+            "big cock" to "big penis",
+            "large penis" to "big penis",
+          )
+        AssistantSection.COMIC ->
+          mapOf(
+            "big tits" to "big breasts",
+            "busty" to "big breasts",
+            "titfuck" to "paizuri",
+            "titjob" to "paizuri",
+            "ntr" to "netorare",
+            "oral" to "blowjob",
+            "fellatio" to "blowjob",
+            "big dick" to "big penis",
+            "big cock" to "big penis",
+            "large penis" to "big penis",
+          )
+        AssistantSection.HENTAI ->
+          mapOf(
+            "titfuck" to "paizuri",
+            "titjob" to "paizuri",
+            "big dick" to "big penis",
+            "big cock" to "big penis",
+            "large penis" to "big penis",
+          )
+        AssistantSection.SEX_VIDEO ->
+          mapOf(
+            "big breasts" to "big tits",
+            "busty" to "big tits",
+            "facial" to "facials",
+            "big penis" to "big dick",
+            "big cock" to "big dick",
+            "large penis" to "big dick",
+            "group sex" to "group",
+          )
+        else -> emptyMap()
+      }
+    return terms
+      .map { term ->
+        val t = normalize(term)
+        bySection[t] ?: base[t] ?: term.trim()
+      }
+      .distinct()
   }
 
   // ---------- shared helpers ----------
