@@ -393,6 +393,10 @@ data class ComicDetailsUiState(
   // fix232: manual «آپدیت» running; the chapter list
   // stays exactly as shown until fresh chapters land.
   val isRefreshingChapters: Boolean = false,
+  // fix254: first-entry load + automatic rescue finished
+  // with no chapters — the seed page says the load failed
+  // (with retry) instead of looking like real details.
+  val autoRescueFailed: Boolean = false,
 )
 
 /**
@@ -658,7 +662,12 @@ class ComicDetailsViewModel(
 
   private fun load(forceRefresh: Boolean = false) {
     _uiState.update {
-      it.copy(isLoading = true, isUnreachable = false, isNotFound = false)
+      it.copy(
+        isLoading = true,
+        isUnreachable = false,
+        isNotFound = false,
+        autoRescueFailed = false,
+      )
     }
     viewModelScope.launch {
       var result = comicRepository.getDetails(comicId, forceRefresh)
@@ -698,6 +707,33 @@ class ComicDetailsViewModel(
                     first.data.chapters.size)
             if (better) result = forced
           }
+          // fix254: second forced walk, like the manual
+          // «آپدیت» tap that used to be needed — still hollow
+          // after the first rescue gets one more chance
+          // before the page honestly reports failure.
+          val stillHollow =
+            when (val r = result) {
+              is NetworkResult.Error -> true
+              is NetworkResult.Success ->
+                r.data.chapters.isEmpty()
+            }
+          if (stillHollow) {
+            val second =
+              try {
+                comicRepository.getDetails(
+                  comicId,
+                  forceRefresh = true,
+                )
+              } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                null
+              }
+            if (second is NetworkResult.Success &&
+              second.data.chapters.isNotEmpty()
+            ) {
+              result = second
+            }
+          }
         }
       }
       when (result) {
@@ -711,6 +747,7 @@ class ComicDetailsViewModel(
               isLoading = false,
               isUnreachable = false,
               isNotFound = false,
+              autoRescueFailed = result.data.chapters.isEmpty(),
               continueReading =
                 it.continueReading?.takeIf { row ->
                   result.data.chapters.any { chapter ->
@@ -726,6 +763,7 @@ class ComicDetailsViewModel(
               isLoading = false,
               isUnreachable = true,
               isNotFound = result.failure is NetworkFailure.NotFound,
+              autoRescueFailed = true,
             )
           }
       }
