@@ -54,6 +54,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.domain.model.ComicSummary
 import kotlinx.coroutines.delay
 import com.example.ui.components.PosterImage
 
@@ -122,9 +123,12 @@ fun AssistantFab(
 fun AssistantScreen(
   viewModel: AssistantViewModel,
   onBackClick: () -> Unit,
-  // fix230: (id, sharedKey, seedTitle, seedPosterUrl)
-  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
-  onOpenComicDetails: (comicId: String) -> Unit,
+  // fix230/fix252: (id, sharedKey, seedTitle, seedPosterUrl,
+  // seedPosterAlternates, seedTitleAlternates) — the whole
+  // card seed, alternates included.
+  onOpenAnimeDetails:
+    (Int, String, String?, String?, List<String>, List<String>) -> Unit,
+  onOpenComicDetails: (comicId: String, seed: ComicSummary?) -> Unit,
   onNavigate: (AssistantDestination) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -433,8 +437,9 @@ private fun AssistantMessageBlock(
   message: AssistantMessage,
   adultUnlocked: Boolean,
   isAdultUnlockedNow: () -> Boolean,
-  onOpenAnimeDetails: (Int, String, String?, String?) -> Unit,
-  onOpenComicDetails: (String) -> Unit,
+  onOpenAnimeDetails:
+    (Int, String, String?, String?, List<String>, List<String>) -> Unit,
+  onOpenComicDetails: (String, ComicSummary?) -> Unit,
   onNavigate: (AssistantDestination) -> Unit,
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -499,8 +504,12 @@ private fun AssistantMessageBlock(
                 "assistant_poster_${card.anime.id}",
                 card.anime.displayTitle,
                 card.anime.coverImageUrl,
+                card.anime.posterAlternates +
+                  listOfNotNull(card.anime.bannerImageUrl),
+                card.anime.titleCandidates,
               )
-              is AssistantCard.ComicCard -> onOpenComicDetails(card.comic.id)
+              is AssistantCard.ComicCard ->
+                onOpenComicDetails(card.comic.id, card.comic)
             }
           }
         },
