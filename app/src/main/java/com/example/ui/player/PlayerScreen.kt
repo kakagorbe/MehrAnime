@@ -109,10 +109,10 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.remote.aniskip.SkipInterval
 import com.example.data.remote.aniskip.SkipKind
+import com.example.ui.components.PosterImage
 import com.example.ui.components.localizeQualityLabel
 import com.example.ui.home.components.toPersianDigitsString
 import com.example.ui.home.components.toPersianNumber
@@ -553,8 +553,8 @@ fun PlayerScreen(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
               ) {
-                AsyncImage(
-                  model = nextState.coverImageUrl,
+                PosterImage(
+                  candidates = listOf(nextState.coverImageUrl),
                   contentDescription = nextState.nextEpisodeTitle,
                   contentScale = ContentScale.Crop,
                   modifier = Modifier.fillMaxSize(),
