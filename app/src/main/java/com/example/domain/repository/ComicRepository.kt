@@ -60,9 +60,13 @@ interface ComicRepository {
   /** Live autocomplete suggestions for the vocabulary long tail. */
   suspend fun suggestVocabulary(query: String): List<ComicGenreOption>
 
-  // fix232: [forceRefresh] (the details «آپدیت» button)
-  // bypasses the cross-source fallback cache; the own
-  // source is always fetched fresh either way.
+  // fix232: [forceRefresh] (the details «آپدیت» button and
+  // the error-page retry) bypasses the cross-source
+  // fallback cache; the own source is always fetched fresh
+  // either way. fix252: it also always compares the own
+  // chapter list against the most complete proven copy on
+  // the other sources and completes it when that copy is
+  // provably fuller.
   suspend fun getDetails(
     comicId: String,
     forceRefresh: Boolean = false,
