@@ -836,6 +836,7 @@
     <string name="details_refresh_chapters_added">آپدیت با موفقیت انجام شد؛ %1$s فصل تازه اضافه شد</string>
     <string name="details_refresh_none">نیازی به آپدیت نیست؛ همه‌چیز به‌روزه</string>
     <string name="details_refresh_error">آپدیت ارور خورد؛ دوباره امتحان کن</string>
+    <string name="details_load_failed">جزئیات لود نشد؛ دوباره امتحان کن</string>
     <string name="details_refresh_recovered">آپدیت با موفقیت انجام شد؛ جزئیات برگشت</string>
     <string name="app_update_section">بروزرسانی برنامه</string>
     <string name="app_update_bubble">نسخه تازه اومده؛ بزن ببین</string>
