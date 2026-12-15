@@ -17,7 +17,8 @@ import com.example.data.remote.adult.HentaiMamaApiClient
 import com.example.data.remote.adult.HentaiPlayApiClient
 import com.example.data.remote.adult.HentaigasmApiClient
 import com.example.data.remote.adult.OppaiStreamApiClient
-import com.example.data.remote.adult.fetchDetailsWithoutCatalog
+import com.example.data.remote.adult.rescueAdultDetailsByTitle
+import com.example.data.remote.adult.resolveAnimationStreamsByTitle
 import com.example.data.remote.adult.SexVideoApiClient
 import com.example.data.remote.adult.SexVideoFeedKind
 import com.example.data.remote.adult.SexVideoResolver
@@ -1632,6 +1633,7 @@ class AnimeRepositoryImpl(
     animeId: Int,
     forceRefresh: Boolean,
     seedTitle: String?,
+    seedTitles: List<String>,
   ): NetworkResult<Anime> {
     // 1.0.10: dispatch on the id's source. `forceRefresh` is accepted
     // for signature compatibility; details are fetched fresh on every
@@ -1645,22 +1647,9 @@ class AnimeRepositoryImpl(
             ?: return NetworkResult.Error(NetworkFailure.NotFound())
         )
       SourceIds.SourceKind.BOLBOL_JAN -> bolbolDetails(animeId)
-      SourceIds.SourceKind.HANIME -> {
-        val resolver = adultResolver
-        if (resolver == null) {
-          NetworkResult.Error(NetworkFailure.NotFound())
-        } else {
-          when (val result = resolver.fetchDetails(animeId)) {
-            is NetworkResult.Success -> result
-            // fix228: catalog down but the title is known
-            // from library/history — open the known card.
-            is NetworkResult.Error ->
-              legacyTitlesFor(animeId).firstOrNull()
-                ?.let { resolver.fetchDetailsWithoutCatalog(animeId, it) }
-                ?: result
-          }
-        }
-      }
+      SourceIds.SourceKind.HANIME ->
+        adultResolver?.fetchDetails(animeId)
+          ?: NetworkResult.Error(NetworkFailure.NotFound())
       // 1.0.59: a hentai fallback id (minted by the multi-source
       // search) opens from the fallback registry, same resolver.
       SourceIds.SourceKind.HENTAI_FALLBACK,
@@ -1671,8 +1660,38 @@ class AnimeRepositoryImpl(
         adultResolver?.fetchSexVideoDetails(animeId)
           ?: NetworkResult.Error(NetworkFailure.NotFound())
       SourceIds.SourceKind.LEGACY_ANILIST ->
-        legacyDetails(animeId, seedTitle)
+        legacyDetails(animeId, seedTitle, seedTitles)
       null -> NetworkResult.Error(NetworkFailure.NotFound())
+    }
+    // fix252: an adult details error (Hanime catalog asleep
+    // at tap time, fallback/animation registry entry lost or
+    // crossed, sex-video registry + last-seen both gone) is
+    // rescued by the known title — the clicked card's seed
+    // first, then the saved library/history title — searching
+    // ONLY that section's sources for the most complete
+    // identity-proven same-title version. Before this the
+    // seed title never reached the hentai rescue and the
+    // other adult sections had no rescue at all, so the page
+    // stayed a bare title+poster seed.
+    if (result is NetworkResult.Error && kind != null &&
+      (
+        kind == SourceIds.SourceKind.HANIME ||
+          kind == SourceIds.SourceKind.HENTAI_FALLBACK ||
+          kind == SourceIds.SourceKind.ANIMATION ||
+          kind == SourceIds.SourceKind.SEXVIDEO
+        )
+    ) {
+      val knownTitle =
+        seedTitle?.takeIf { it.isNotBlank() }
+          ?: legacyTitlesFor(animeId).firstOrNull()
+      val rescued =
+        adultResolver?.rescueAdultDetailsByTitle(animeId, knownTitle)
+      if (rescued is NetworkResult.Success) {
+        return NetworkResult.Success(
+          rescued.data.withRepairedPosters(),
+        )
+      }
+      return result
     }
     // fix228: a normal-source details error (Animex down, dead
     // slug/post) is rescued from the saved titles through another
@@ -1686,7 +1705,7 @@ class AnimeRepositoryImpl(
         )
     ) {
       val rescued =
-        rescueDetailsFromSavedTitle(animeId, kind, result, seedTitle)
+        rescueDetailsFromSavedTitle(animeId, kind, result, seedTitle, seedTitles)
       return if (rescued is NetworkResult.Success) {
         NetworkResult.Success(fillEmptyNormalDetails(rescued.data))
       } else {
@@ -1711,7 +1730,9 @@ class AnimeRepositoryImpl(
     animeId: Int,
     seedTitle: String?,
     seedYear: Int?,
-  ): String? = borrowPosterSequential(animeId, seedTitle, seedYear)
+    seedTitles: List<String>,
+  ): String? =
+    borrowPosterSequential(animeId, seedTitle, seedYear, seedTitles)
 
   override suspend fun enrichSexVideoDetails(animeId: Int): Anime? {
     // fix209 workB: details-page only, sex videos only.
@@ -2513,9 +2534,23 @@ class AnimeRepositoryImpl(
     // the sex-video resolver) owns them.
     val result: NetworkResult<ResolvedStreamsResult> =
       if (
+        SourceIds.kindOf(anime.id) == SourceIds.SourceKind.ANIMATION
+      ) {
+        // fix252: animation playback is section-guarded — a
+        // missing/crossed registry entry title-rescues inside
+        // the animation sources only and can never fall
+        // through into the hentai fallback chain.
+        adultResolver?.resolveAnimationStreamsByTitle(
+          anime,
+          episodeNumber,
+          excludedSources = excludedSources,
+        )
+          ?: NetworkResult.Error(
+            NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+          )
+      } else if (
         SourceIds.kindOf(anime.id) == SourceIds.SourceKind.HANIME ||
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.HENTAI_FALLBACK ||
-          SourceIds.kindOf(anime.id) == SourceIds.SourceKind.ANIMATION ||
           SourceIds.kindOf(anime.id) == SourceIds.SourceKind.SEXVIDEO
       ) {
         // to drop it, so a failed Hanime re-resolve handed Hanime back
