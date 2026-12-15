@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.data.remote.adult.rescueAdultDetailsByTitle
 import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.streaming.FilmjooSearchResult
@@ -167,8 +168,23 @@ internal suspend fun AnimeRepositoryImpl.refreshDetailsInternal(
           onPartial?.invoke(result.data)
           DetailsRefreshOutcome(result.data, true)
         }
-        is NetworkResult.Error ->
-          DetailsRefreshOutcome(null, false)
+        is NetworkResult.Error -> {
+          // fix252: the forced re-fetch failed (catalog
+          // asleep, registry entry lost/crossed) — rescue by
+          // the known card title inside the same section
+          // instead of repeating the dead path. The seed-only
+          // page carries that title, so «آپدیت» can heal it.
+          val rescued =
+            resolver.rescueAdultDetailsByTitle(
+              anime.id,
+              anime.displayTitle,
+              anime.coverImageUrl,
+            )
+          val data =
+            (rescued as? NetworkResult.Success)?.data
+          if (data != null) onPartial?.invoke(data)
+          DetailsRefreshOutcome(data, data != null)
+        }
       }
     }
     SourceIds.SourceKind.SEXVIDEO -> {
@@ -177,8 +193,24 @@ internal suspend fun AnimeRepositoryImpl.refreshDetailsInternal(
         anime.id,
         forceRefresh = true,
       )
-      if (enriched != null) onPartial?.invoke(enriched)
-      DetailsRefreshOutcome(enriched, enriched != null)
+      // fix252: registry + last-seen both gone leaves the
+      // enrich nothing to ask — rescue by the known card
+      // title on the sex-video sources.
+      val rescued =
+        if (enriched != null) {
+          null
+        } else {
+          val result =
+            adultResolver?.rescueAdultDetailsByTitle(
+              anime.id,
+              anime.displayTitle,
+              anime.coverImageUrl,
+            )
+          (result as? NetworkResult.Success)?.data
+        }
+      val fresh = enriched ?: rescued
+      if (fresh != null) onPartial?.invoke(fresh)
+      DetailsRefreshOutcome(fresh, fresh != null)
     }
     else -> DetailsRefreshOutcome(null, false)
   }
