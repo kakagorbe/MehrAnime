@@ -546,10 +546,16 @@ internal suspend fun AnimeRepositoryImpl.rescueDetailsFromSavedTitle(
   // (DB) titles — a fresh card has no saved row, and its title
   // is exactly what the user just saw.
   seedTitle: String? = null,
+  // fix252: the card's alternate titles, after the saved ones
+  // (existing query order is preserved; alternates extend the
+  // identity-proof set and, for a fresh card with no saved
+  // titles, the queries themselves).
+  seedTitles: List<String> = emptyList(),
 ): NetworkResult<Anime> {
   val titles =
     (listOfNotNull(seedTitle?.takeIf { it.isNotBlank() }) +
-      legacyTitlesFor(animeId))
+      legacyTitlesFor(animeId) +
+      seedTitles.map { it.trim() }.filter { it.isNotEmpty() })
       .distinct()
   if (titles.isEmpty()) return originalError
   // fix230: sequential per source (Filmjoo -> Animex -> Bolbol
@@ -601,10 +607,13 @@ internal suspend fun AnimeRepositoryImpl.legacyDetails(
   // fix230: seed (card) title before the saved titles, as in
   // the rescue above.
   seedTitle: String? = null,
+  // fix252: card alternate titles, as in the rescue above.
+  seedTitles: List<String> = emptyList(),
 ): NetworkResult<Anime> {
   val titles =
     (listOfNotNull(seedTitle?.takeIf { it.isNotBlank() }) +
-      legacyTitlesFor(animeId))
+      legacyTitlesFor(animeId) +
+      seedTitles.map { it.trim() }.filter { it.isNotEmpty() })
       .distinct()
   if (titles.isEmpty()) return NetworkResult.Error(NetworkFailure.NotFound())
   // fix230: identity-proven, sequential, REAL details. The old
