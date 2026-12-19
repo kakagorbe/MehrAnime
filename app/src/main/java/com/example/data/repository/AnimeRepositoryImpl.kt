@@ -57,10 +57,12 @@ import com.example.domain.repository.AnimeRepository.AdultHomeFeeds
 import com.example.domain.repository.AnimeRepository.SourceHomeFeeds
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class AnimeRepositoryImpl(
@@ -974,46 +976,53 @@ class AnimeRepositoryImpl(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
     }
-    // then Bolbol Jan (see mergeSearchHits).
-    val merged =
-      mergeSearchHits(
-        filmjooHits.orEmpty(),
-        animexHits.orEmpty(),
-        bolbolHits.orEmpty(),
-      )
-    // 1.0.11: relevance re-rank. The merge keeps source-priority order
-    // (all Filmjoo, then Animex, then Bolbol Jan), so a poor Filmjoo
-    // match outranked an exact Animex match. Re-rank by the best
-    // normalized-title score of each hit's own titles (exact 1.0 /
-    // contains 0.9 / all-tokens 0.85 / fuzzy); sortedByDescending is
-    // stable, so equal scores keep the priority order. No extra I/O:
-    // Anime.titleCandidates is a pure computed property.
-    val normalizedQuery = TitleNormalizer.normalizeSearchText(trimmedQuery)
-    // fix236: relevance band first, then freshness (season
-    // year; a year-less card takes its band median for
-    // ordering only), then exact score, then source priority.
-    val ranked =
-      TitleNormalizer.rankByRelevanceThenFreshness(
-        merged,
-        score = { anime ->
-          anime.titleCandidates.maxOfOrNull { candidate ->
-            TitleNormalizer.scoreNormalized(
-              normalizedQuery,
-              TitleNormalizer.normalizeSearchText(candidate),
-              trimmedQuery,
-              candidate,
-            )
-          }
-            ?: 0.0
-        },
-        dateEpochSec = { it.seasonYear?.toLong() },
-      )
-    // fix215: genres = hard AND after ranking; unknown dropped.
+    // fix258: merge + relevance rank + year filter are pure CPU
+    // work over every source hit; they used to run on the
+    // caller's thread (viewModelScope = main). Same merge, same
+    // ranking, same order — off the main thread. The genre
+    // enrichment below stays outside: it is network work.
     val yearFiltered =
-      if (seasonYear == null) ranked
-      else ranked.filter { anime ->
-        SourceIds.kindOf(anime.id) != SourceIds.SourceKind.ANIMEX ||
-          anime.seasonYear == seasonYear
+      withContext(Dispatchers.Default) {
+        // then Bolbol Jan (see mergeSearchHits).
+        val merged =
+          mergeSearchHits(
+            filmjooHits.orEmpty(),
+            animexHits.orEmpty(),
+            bolbolHits.orEmpty(),
+          )
+        // 1.0.11: relevance re-rank. The merge keeps source-priority order
+        // (all Filmjoo, then Animex, then Bolbol Jan), so a poor Filmjoo
+        // match outranked an exact Animex match. Re-rank by the best
+        // normalized-title score of each hit's own titles (exact 1.0 /
+        // contains 0.9 / all-tokens 0.85 / fuzzy); sortedByDescending is
+        // stable, so equal scores keep the priority order. No extra I/O:
+        // Anime.titleCandidates is a pure computed property.
+        val normalizedQuery = TitleNormalizer.normalizeSearchText(trimmedQuery)
+        // fix236: relevance band first, then freshness (season
+        // year; a year-less card takes its band median for
+        // ordering only), then exact score, then source priority.
+        val ranked =
+          TitleNormalizer.rankByRelevanceThenFreshness(
+            merged,
+            score = { anime ->
+              anime.titleCandidates.maxOfOrNull { candidate ->
+                TitleNormalizer.scoreNormalized(
+                  normalizedQuery,
+                  TitleNormalizer.normalizeSearchText(candidate),
+                  trimmedQuery,
+                  candidate,
+                )
+              }
+                ?: 0.0
+            },
+            dateEpochSec = { it.seasonYear?.toLong() },
+          )
+        // fix215: genres = hard AND after ranking; unknown dropped.
+          if (seasonYear == null) ranked
+          else ranked.filter { anime ->
+            SourceIds.kindOf(anime.id) != SourceIds.SourceKind.ANIMEX ||
+              anime.seasonYear == seasonYear
+          }
       }
     val filtered =
       if (includedGenres.isEmpty()) yearFiltered
