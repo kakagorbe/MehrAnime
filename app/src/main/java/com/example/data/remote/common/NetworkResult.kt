@@ -174,46 +174,16 @@ suspend fun OkHttpClient.fetchTextCancellable(request: Request): String =
   enqueueCancellable(request) { response ->
     response.use {
       if (!it.isSuccessful) throw HttpStatusException(it.code)
-      val responseBody = it.body
-        ?: throw IllegalStateException("Empty response body (HTTP ${it.code})")
-      // fix257: hard cap on the buffered text (~16 MB). This
-      // helper reads the whole body into a String, so a
-      // runaway/hostile body (or a media file fetched by
-      // mistake) must not OOM the app; genuinely large
-      // payloads already ride executeCancellable streaming.
-      // A declared length over the cap fails before a byte
-      // is read; a chunked body is counted as it arrives and
-      // aborted the moment it crosses the cap. Charset
-      // handling matches ResponseBody.string().
-      val declared = responseBody.contentLength()
-      if (declared > MAX_FETCH_TEXT_BYTES) {
-        throw IllegalStateException(
-          "Response too large: $declared bytes (HTTP ${it.code})"
-        )
-      }
-      val charset = responseBody.contentType()?.charset(Charsets.UTF_8)
-        ?: Charsets.UTF_8
-      val out = ByteArrayOutputStream()
-      val buffer = Buffer()
-      val source = responseBody.source()
-      while (true) {
-        val read = source.read(buffer, 65_536L)
-        if (read == -1L) break
-        if (out.size() + read > MAX_FETCH_TEXT_BYTES) {
-          throw IllegalStateException(
-            "Response too large: over $MAX_FETCH_TEXT_BYTES bytes (HTTP ${it.code})"
-          )
-        }
-        out.write(buffer.readByteArray())
-      }
-      val body = out.toString(charset.name())
+      // fix262: exact pre-fix257 semantics. ResponseBody.string()
+      // strips a leading BOM and applies the declared charset;
+      // the fix257 manual capped read kept the BOM (killing
+      // parsers) and its 16 MiB cap could kill large catalogs,
+      // so home/section lists stopped loading after the update.
+      val body = it.body?.string().orEmpty()
       if (body.isBlank()) throw IllegalStateException("Empty response body (HTTP ${it.code})")
       body
     }
   }
-
-/** fix257: cap for [fetchTextCancellable]'s in-memory body. */
-private const val MAX_FETCH_TEXT_BYTES = 16L * 1024 * 1024
 
 /**
  * fix207: like [fetchTextCancellable], but a connection that
