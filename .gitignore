@@ -18,3 +18,9 @@ local.properties
 debug.keystore
 app/src/main/res/drawable/logo_*.webp
 app/src/main/res/font/*.ttf
+
+# fix257: signing keys and build outputs never enter the repo
+*.jks
+*.keystore
+*.apk
+app/build/
