@@ -125,6 +125,8 @@ class SectionViewModel(
       PasswordCheckOutcome.WRONG -> AdultsPasswordError.WRONG
       PasswordCheckOutcome.SUBSCRIPTION_INVALID -> AdultsPasswordError.SUBSCRIPTION_INVALID
       PasswordCheckOutcome.UNREACHABLE -> AdultsPasswordError.UNREACHABLE
+      PasswordCheckOutcome.TOO_MANY_ATTEMPTS ->
+        AdultsPasswordError.TOO_MANY_ATTEMPTS
     }
   }
 
