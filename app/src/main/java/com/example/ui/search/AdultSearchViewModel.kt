@@ -23,6 +23,7 @@ import com.example.domain.model.Anime
 import com.example.domain.repository.AnimeRepository
 import com.example.ui.home.AdultsPasswordError
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * fix209: most channels "select all results" may pick at
@@ -2180,16 +2182,30 @@ class AdultSearchViewModel(
               if (fresh.isEmpty()) return@launch
               // fix236: fallback rows join by relevance band +
               // freshness, not glued after every catalog row.
+              // fix258: re-ranking the whole shown list with the
+              // fallback rows is CPU work; off main, and the
+              // query is normalized once, not per candidate.
+              val normalizedQuery =
+                TitleNormalizer.normalizeSearchText(state.query)
               allResults =
-                TitleNormalizer.rankByRelevanceThenFreshness(
-                  allResults + fresh,
-                  score = { anime ->
-                    anime.titleCandidates.maxOfOrNull { candidate ->
-                      TitleNormalizer.score(state.query, candidate)
-                    } ?: 0.0
-                  },
-                  dateEpochSec = { it.publishedAtUnix },
-                )
+                withContext(Dispatchers.Default) {
+                  TitleNormalizer.rankByRelevanceThenFreshness(
+                    allResults + fresh,
+                    score = { anime ->
+                      anime.titleCandidates.maxOfOrNull { candidate ->
+                        TitleNormalizer.scoreNormalized(
+                          normalizedQuery = normalizedQuery,
+                          normalizedTitle =
+                            TitleNormalizer
+                              .normalizeSearchText(candidate),
+                          rawQuery = state.query,
+                          rawTitle = candidate,
+                        )
+                      } ?: 0.0
+                    },
+                    dateEpochSec = { it.publishedAtUnix },
+                  )
+                }
               val visible = _uiState.value.results.size
               _uiState.update {
                 it.copy(
