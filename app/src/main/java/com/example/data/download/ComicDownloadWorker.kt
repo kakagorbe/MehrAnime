@@ -85,6 +85,12 @@ class ComicDownloadWorker(
   private val imageClient: OkHttpClient =
     NetworkModule.provideImageOkHttpClient()
 
+  // fix257: progress throttle state (reportProgress is called
+  // from parallel page coroutines, hence the lock).
+  private val progressLock = Any()
+  private var lastProgressMs = 0L
+  private var lastProgressPercent = -1
+
   override suspend fun doWork(): Result =
     withContext(Dispatchers.IO) {
       val downloadId = inputData.getString(KEY_DOWNLOAD_ID)
@@ -234,6 +240,27 @@ class ComicDownloadWorker(
             }
           }
           return@withContext Result.retry()
+        }
+        // fix257: transient failure (network drop, timeout,
+        // 408/429/5xx, truncated page, source not answering) —
+        // the row stays DOWNLOADING (queue head, stored pages
+        // kept) and WorkManager retries with its exponential
+        // backoff, up to MAX_TRANSIENT_ATTEMPTS attempts in
+        // total. No queue pump: the head keeps its turn, so
+        // the one-chapter-at-a-time queue is preserved.
+        // Permanent failures (403/404 and other 4xx) fall
+        // through to FAILED below.
+        if (isTransientFailure(e) &&
+          runAttemptCount < MAX_TRANSIENT_ATTEMPTS - 1
+        ) {
+          val latest = downloadDao.getById(entity.id)
+          if (latest != null &&
+            latest.status == DownloadStatus.DOWNLOADING.raw
+          ) {
+            runCatching { downloadDao.touchIfDownloading(entity.id) }
+            return@withContext Result.retry()
+          }
+          return@withContext Result.success()
         }
         // Stored pages stay on disk: resume retries only the
         // missing ones, never the whole chapter.
@@ -583,6 +610,15 @@ class ComicDownloadWorker(
         throw IOException("HTTP " + response.code)
       }
       val body = response.body ?: throw IOException("empty body")
+      // fix257: a declared Content-Length (with no encoding
+      // rewriting the bytes in flight) is the page's true
+      // size; checked after the copy below.
+      val expectedBytes =
+        if (response.header("Content-Encoding") == null) {
+          body.contentLength().takeIf { it > 0L } ?: 0L
+        } else {
+          0L
+        }
       val part = File(target.parentFile, target.name + ".part")
       var written = 0L
       val head = ByteArray(16)
@@ -603,6 +639,17 @@ class ComicDownloadWorker(
             written += read
           }
         }
+      }
+      // fix257: completeness — a page that ends short of (or
+      // overruns) its declared length is a transient
+      // failure: the .part is dropped, never renamed into
+      // the chapter as a half page, and the page/worker
+      // retry refetches it.
+      if (expectedBytes > 0L && written != expectedBytes) {
+        part.delete()
+        throw IOException(
+          "Truncated page: $written of $expectedBytes bytes"
+        )
       }
       if (written == 0L || !looksLikeImage(head, headLength)) {
         part.delete()
@@ -659,6 +706,20 @@ class ComicDownloadWorker(
   ) {
     val percent =
       if (totalPages <= 0) 0 else (donePages * 100 / totalPages).coerceIn(0, 100)
+    // fix257: progress row + notification at most once a
+    // second, unless the percent moved. The heartbeat keeps
+    // the row fresh for stale checks either way, and the
+    // final COMPLETED update in doWork always lands.
+    val nowMs = System.currentTimeMillis()
+    synchronized(progressLock) {
+      if (nowMs - lastProgressMs < 1_000L &&
+        percent == lastProgressPercent
+      ) {
+        return
+      }
+      lastProgressMs = nowMs
+      lastProgressPercent = percent
+    }
     downloadDao.updateProgressIfDownloading(
       id = entity.id,
       downloadedPages = donePages,
@@ -801,6 +862,24 @@ class ComicDownloadWorker(
     }
   }
 
+  /**
+   * fix257: transient = worth a WorkManager retry. HTTP
+   * 408/429/5xx (thrown as IOException("HTTP <code>") by the
+   * page fetch — the code wins over the IOException type, so
+   * a 403/404 page is permanent) and every other
+   * [IOException]: network drop, timeout, truncated page,
+   * source not answering, stored-pages shortfall. Anything
+   * else is permanent and fails the row at once.
+   */
+  private fun isTransientFailure(e: Exception): Boolean {
+    val httpCode = HTTP_CODE_REGEX.find(e.message.orEmpty())
+      ?.groupValues?.getOrNull(1)?.toIntOrNull()
+    if (httpCode != null) {
+      return httpCode == 408 || httpCode == 429 || httpCode in 500..599
+    }
+    return e is IOException
+  }
+
   companion object {
     const val KEY_DOWNLOAD_ID = "key_comic_download_id"
     private const val TAG = "ComicDownloadWorker"
@@ -813,5 +892,9 @@ class ComicDownloadWorker(
     private const val FALLBACK_SEARCH_MS = 15_000L
     private const val FALLBACK_CANDIDATE_MS = 10_000L
     private const val PAGE_RETRY_DELAY_MS = 1_500L
+    // fix257: total attempts (first try + retries) for a
+    // transient failure before the row is marked FAILED.
+    private const val MAX_TRANSIENT_ATTEMPTS = 5
+    private val HTTP_CODE_REGEX = Regex("""HTTP (\d{3})""")
   }
 }
