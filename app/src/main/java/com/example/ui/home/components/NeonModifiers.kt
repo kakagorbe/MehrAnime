@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -91,7 +92,7 @@ fun Modifier.neonEdgeGlow(
 fun Modifier.tilt3DCard(
   shape: Shape,
   interactionSource: InteractionSource,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   maxTiltDegrees: Float = 4.5f,
 ): Modifier = composed {
   val isPressed by interactionSource.collectIsPressedAsState()
@@ -126,8 +127,12 @@ fun Modifier.tilt3DCard(
       cameraDistance = 14f * density
       scaleX = pressScale
       scaleY = pressScale
-      rotationY = (parallaxOffset.x * maxTiltDegrees).coerceIn(-6f, 6f)
-      rotationX = ((-parallaxOffset.y * maxTiltDegrees) + pressTiltX).coerceIn(-6f, 6f)
+      // fix257: the offset State is read only here, in the layer
+      // block — a sensor tick redraws this layer, it does not
+      // recompose the card or its parents.
+      val offset = parallaxOffset.value
+      rotationY = (offset.x * maxTiltDegrees).coerceIn(-6f, 6f)
+      rotationX = ((-offset.y * maxTiltDegrees) + pressTiltX).coerceIn(-6f, 6f)
     }
     .then(glowBorderModifier)
 }
