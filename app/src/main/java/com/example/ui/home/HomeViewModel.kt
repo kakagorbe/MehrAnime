@@ -288,6 +288,48 @@ class HomeViewModel(
             val weekly = feeds.weekly.distinctBy { it.id }
             val airing = feeds.airing.distinctBy { it.id }
             val completed = feeds.completed.distinctBy { it.id }
+            // fix263: an all-empty Success is a failed load, not
+            // a healthy one. It used to overwrite shown lists
+            // with empty ones, clear every failure flag (so no
+            // retry row could appear) and stamp the 5-min return
+            // guard — a silent empty home. Keep whatever is on
+            // screen, mark the sections failed and do not stamp
+            // the guard, exactly like the Error branch below.
+            if (trending.isEmpty() && latest.isEmpty() &&
+              topRated.isEmpty() && weekly.isEmpty() &&
+              airing.isEmpty() && completed.isEmpty()
+            ) {
+              DiagLogger.log(
+                "HOME",
+                "feed EMPTY-SUCCESS counts=0/0/0/0/0/0 online=" +
+                  isDeviceOnline(),
+              )
+              val hasAnyContent =
+                previous.trendingItems.isNotEmpty() ||
+                  previous.latestItems.isNotEmpty() ||
+                  previous.topRatedItems.isNotEmpty() ||
+                  previous.weeklyReleaseItems.isNotEmpty() ||
+                  previous.airingItems.isNotEmpty() ||
+                  previous.completedItems.isNotEmpty()
+              _uiState.update {
+                it.copy(
+                  isInitialLoading = false,
+                  failedSections =
+                    setOf(
+                      "trending", "latest", "top_rated",
+                      "weekly_release", "airing", "completed",
+                    ),
+                  feedErrorMessage =
+                    if (!hasAnyContent) {
+                      NetworkFailure.InfoServerUnreachable()
+                        .persianMessage
+                    } else {
+                      null
+                    },
+                )
+              }
+              return@launch
+            }
             _uiState.update { state ->
               val newHeroItems = trending.take(6)
               // 1.0.5: feed items carry episode counts too — merge them
@@ -442,7 +484,19 @@ class HomeViewModel(
     // lists on screen are fresh enough, and every return used to
     // fire a network request. Pull-to-refresh and section retry
     // still force a fresh load.
-    if (System.currentTimeMillis() - lastFeedsLoadedAtMs <
+    // fix263: the guard only protects lists actually on
+    // screen. An empty home always retries on return, even
+    // inside the window.
+    val stateNow = _uiState.value
+    val hasAnimeContent =
+      stateNow.trendingItems.isNotEmpty() ||
+        stateNow.latestItems.isNotEmpty() ||
+        stateNow.topRatedItems.isNotEmpty() ||
+        stateNow.weeklyReleaseItems.isNotEmpty() ||
+        stateNow.airingItems.isNotEmpty() ||
+        stateNow.completedItems.isNotEmpty()
+    if (hasAnimeContent &&
+      System.currentTimeMillis() - lastFeedsLoadedAtMs <
       FEEDS_STALE_REFRESH_MS
     ) {
       return
