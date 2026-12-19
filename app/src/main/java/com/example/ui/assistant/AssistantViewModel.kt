@@ -90,6 +90,11 @@ class AssistantViewModel(
     turnJob?.cancel()
     turnJob =
       viewModelScope.launch {
+        // fix257: this turn's own job, so the catch/finally
+        // below can tell "still my turn" from "a newer turn
+        // replaced me" (turnJob alone cannot: it is this job,
+        // still active, while an exception unwinds).
+        val selfJob = coroutineContext[Job]
         val history = _uiState.value.messages
         try {
           // fix242: right after a fixed-password (admin key)
@@ -124,6 +129,33 @@ class AssistantViewModel(
           if (turnJob?.isActive != true) {
             _uiState.update {
               it.copy(isThinking = false, isSearching = false)
+            }
+          }
+        } catch (_: Exception) {
+          // fix257: a non-cancellation failure anywhere in the
+          // turn (client, plan handling, search) must never crash
+          // the app or leave the spinner stuck — show the same
+          // honest unavailable state an unreachable Worker gets.
+          if (turnJob === selfJob || turnJob?.isActive != true) {
+            _uiState.update {
+              it.copy(
+                isThinking = false,
+                isSearching = false,
+                workerUnavailable = true,
+              )
+            }
+          }
+        } finally {
+          // fix257: whatever happened, a finished turn never
+          // leaves the thinking/searching flags on. A newer turn
+          // (turnJob replaced and active) owns the flags instead.
+          if (turnJob === selfJob || turnJob?.isActive != true) {
+            _uiState.update {
+              if (it.isThinking || it.isSearching) {
+                it.copy(isThinking = false, isSearching = false)
+              } else {
+                it
+              }
             }
           }
         }
