@@ -11,6 +11,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -26,12 +28,24 @@ data class ParallaxOffset(
   val y: Float = 0f,
 )
 
+/** Shared zero offset for cards/sections with no gyroscope input. */
+val ZeroParallaxOffsetState: State<ParallaxOffset> =
+  object : State<ParallaxOffset> {
+    override val value: ParallaxOffset = ParallaxOffset()
+  }
+
 /**
  * Observes device orientation/gyroscope via SensorManager while the lifecycle is RESUMED,
  * returning smoothed normalized tilt offsets in [-1f, 1f] for 3D parallax layering.
+ *
+ * fix257: returns the offset as a [State] instead of a plain value.
+ * Callers pass the State down WITHOUT reading it in composition, and
+ * only the graphicsLayer blocks that draw the tilt read `.value` —
+ * so a sensor tick invalidates those layers, not the whole
+ * Home/Search/Browse composition and every card in it.
  */
 @Composable
-fun rememberGyroscopeParallaxOffset(): ParallaxOffset {
+fun rememberGyroscopeParallaxOffset(): State<ParallaxOffset> {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -108,18 +122,24 @@ fun rememberGyroscopeParallaxOffset(): ParallaxOffset {
     }
   }
 
-  val smoothX by
+  val smoothXState =
     animateFloatAsState(
       targetValue = targetX,
       animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow),
       label = "gyro_parallax_x",
     )
-  val smoothY by
+  val smoothYState =
     animateFloatAsState(
       targetValue = targetY,
       animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow),
       label = "gyro_parallax_y",
     )
 
-  return ParallaxOffset(x = smoothX, y = smoothY)
+  // Stable State identity across sensor ticks; the derived value is
+  // only read inside graphicsLayer blocks (see above).
+  return remember {
+    derivedStateOf {
+      ParallaxOffset(x = smoothXState.value, y = smoothYState.value)
+    }
+  }
 }
