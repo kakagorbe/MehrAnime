@@ -16,9 +16,11 @@ import com.example.domain.model.Anime
 import com.example.domain.model.Episode
 import com.example.domain.repository.DetailsRefreshSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -233,6 +235,9 @@ class AdultResolver(
   // clients; without it animation functions degrade honestly.
   private val animation: AnimationApiClient? = null,
 ) {
+  private val cacheLock = Any()
+  private var cacheCatalog: List<*>? = null
+  private val searchCache = LinkedHashMap<String, AdultSearchOutcome>()
   /** VPN-gate probe: true only when the Hanime guest dump answers. */
   suspend fun probeReachability(): Boolean {
     return try {
@@ -1373,106 +1378,66 @@ class AdultResolver(
               ?: NetworkResult.Error(result.failure)
           is NetworkResult.Success -> result.data
         }
-      val genreCounts =
-        items
-          .flatMap { it.tags }
-          .filter { it.isNotBlank() }
-          .groupingBy { it }
-          .eachCount()
-          .entries
-          .sortedWith(
-            compareByDescending<Map.Entry<String, Int>> { it.value }
-              .thenBy { it.key },
-          )
-          .map { AdultGenreCount(tag = it.key, count = it.value) }
-      // fix199 work8: brands are the hentai channel dimension.
-      // Every catalog item carries its real brand (174 brands
-      // over 3,484 titles, live 2026-12-10), so the vocabulary
-      // and the exact filter both come from the catalog itself
-      // — no extra fetch, nothing invented. Blocked brand
-      // names never reach the filter sheet.
-      val brandCounts =
-        items
-          .map { it.brand.trim() }
-          .filter { it.isNotBlank() }
-          .groupingBy { it }
-          .eachCount()
-          .entries
-          .sortedWith(
-            compareByDescending<Map.Entry<String, Int>> { it.value }
-              .thenBy { it.key },
-          )
-          .map { AdultGenreCount(tag = it.key, count = it.value) }
-          .filter {
-            !AdultChannels.isBlocked(
-              AdultChannels.brandOption(it.tag, it.count),
-            )
-          }
-      val normalizedQuery = TitleNormalizer.normalizeSearchText(query.trim())
-      val queryTokens =
-        normalizedQuery.split(' ').filter { it.length >= 2 }
-      val matched =
-        items.filter { item ->
-          if (brands.isNotEmpty() && item.brand.trim() !in brands) {
-            return@filter false
-          }
-          if (genres.isNotEmpty() && !genres.all { it in item.tags }) {
-            return@filter false
-          }
-          if (normalizedQuery.isBlank()) return@filter true
-          val haystack =
-            TitleNormalizer.normalizeSearchText(
-              listOf(item.name, item.slug.replace('-', ' '), item.searchTitles)
-                .filter { it.isNotBlank() }
-                .joinToString(" "),
-            )
-          val haystackTokens = haystack.split(' ').toSet()
-          val bestScore =
-            listOf(item.name, item.searchTitles)
+      val cacheKey = if (studios.isEmpty()) { listOf( query.trim(), genres.sorted().joinToString(","), brands.sorted().joinToString(","), ).joinToString("|")
+        } else { null }
+      if (cacheKey != null) { synchronized(cacheLock) { if (cacheCatalog !== items) { cacheCatalog = items
+            searchCache.clear()
+          } else if (!forceRefresh) { searchCache[cacheKey]?.let { cached -> return NetworkResult.Success(cached) } } } }
+      val outcome = withContext(Dispatchers.Default) { val genreCounts = items
+              .flatMap { it.tags }
               .filter { it.isNotBlank() }
-              .maxOfOrNull { title ->
-                TitleNormalizer.scoreNormalized(
-                  normalizedQuery = normalizedQuery,
-                  normalizedTitle = TitleNormalizer.normalizeSearchText(title),
-                  rawQuery = query,
-                  rawTitle = title,
-                )
-              } ?: 0.0
-          bestScore >= ADULT_SEARCH_MATCH_THRESHOLD ||
-            (queryTokens.isNotEmpty() && queryTokens.all { it in haystackTokens })
-        }
-      val sorted =
-        if (normalizedQuery.isBlank()) {
-          matched.sortedByDescending { it.views }
-        } else {
-          // fix236: relevance band, then release freshness;
-          // views only break exact ties via input order.
-          TitleNormalizer.rankByRelevanceThenFreshness(
-            matched,
-            score = { item ->
-              listOf(item.name, item.searchTitles)
-                .filter { it.isNotBlank() }
-                .maxOfOrNull { title ->
-                  TitleNormalizer.scoreNormalized(
-                    normalizedQuery = normalizedQuery,
-                    normalizedTitle = TitleNormalizer.normalizeSearchText(title),
-                    rawQuery = query,
-                    rawTitle = title,
-                  )
-                } ?: 0.0
-            },
-            dateEpochSec = { it.releasedAtUnix.takeIf { d -> d > 0L } },
+              .groupingBy { it }
+              .eachCount()
+              .entries
+              .sortedWith( compareByDescending<Map.Entry<String, Int>> { it.value }
+                  .thenBy { it.key }, )
+              .map { AdultGenreCount(tag = it.key, count = it.value) }
+          val brandCounts = items
+              .map { it.brand.trim() }
+              .filter { it.isNotBlank() }
+              .groupingBy { it }
+              .eachCount()
+              .entries
+              .sortedWith( compareByDescending<Map.Entry<String, Int>> { it.value }
+                  .thenBy { it.key }, )
+              .map { AdultGenreCount(tag = it.key, count = it.value) }
+              .filter { !AdultChannels.isBlocked( AdultChannels.brandOption(it.tag, it.count), ) }
+          val normalizedQuery = TitleNormalizer.normalizeSearchText(query.trim())
+          val queryTokens = normalizedQuery.split(' ').filter { it.length >= 2 }
+          val matched = items.mapNotNull { item -> if (brands.isNotEmpty() && item.brand.trim() !in brands) { return@mapNotNull null }
+              if (genres.isNotEmpty() &&
+                !genres.all { it in item.tags }
+              ) { return@mapNotNull null }
+              if (normalizedQuery.isBlank()) { return@mapNotNull item to 0.0 }
+              val haystack = TitleNormalizer.normalizeSearchText( listOf( item.name, item.slug.replace('-', ' '), item.searchTitles, )
+                    .filter { it.isNotBlank() }
+                    .joinToString(" "), )
+              val haystackTokens = haystack.split(' ').toSet()
+              val bestScore = listOf(item.name, item.searchTitles)
+                  .filter { it.isNotBlank() }
+                  .maxOfOrNull { title -> TitleNormalizer.scoreNormalized( normalizedQuery = normalizedQuery, normalizedTitle = TitleNormalizer.normalizeSearchText(title),
+                      rawQuery = query, rawTitle = title, )
+                  } ?: 0.0
+              if ( bestScore >= ADULT_SEARCH_MATCH_THRESHOLD ||
+                (queryTokens.isNotEmpty() &&
+                  queryTokens.all { it in haystackTokens })
+              ) { item to bestScore
+              } else { null } }
+          val sorted = if (normalizedQuery.isBlank()) { matched.map { it.first }.sortedByDescending { it.views }
+            } else { TitleNormalizer.rankByRelevanceThenFreshness( matched, score = { it.second }, dateEpochSec = { it.first.releasedAtUnix.takeIf { d -> d > 0L } },
+              ).map { it.first } }
+          AdultSearchOutcome( results = sorted.map { it.toAnime() }, genreCounts = genreCounts, brandCounts = brandCounts,
           )
         }
-      NetworkResult.Success(
-        AdultSearchOutcome(
-          results =
-            sorted.map { it.toAnime() } +
-              oppaiStudioRows(studios, query, genres),
-          genreCounts = genreCounts,
-          brandCounts = brandCounts,
-        ),
-      )
+      val withStudios = if (studios.isEmpty()) { outcome
+        } else { outcome.copy( results = outcome.results + oppaiStudioRows(studios, query, genres),
+          )
+        }
+      if (cacheKey != null) { synchronized(cacheLock) { if (cacheCatalog === items) { searchCache[cacheKey] = withStudios
+            while (searchCache.size > 8) { searchCache.remove(searchCache.keys.first()) }
+          }
+        } }
+      NetworkResult.Success(withStudios)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
