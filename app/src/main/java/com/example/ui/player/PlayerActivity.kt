@@ -39,6 +39,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -234,6 +235,10 @@ class PlayerActivity : ComponentActivity() {
   // M-P9: quality indices that already failed for this playback session, so the
   // auto-fallback on error never retries the same broken stream in a loop.
   private val failedQualityIndices = mutableSetOf<Int>()
+  // fix258: bounded same-quality retries for transient network errors
+  private var sameQualityRetryCount = 0
+  private var sameQualityRetryIndex = -1
+  private var sameQualityRetryAnchorMs = -1L
   // 1.0.10: source-level fallback (DESIGN.md Section 6) — the source whose
   // links are currently loaded (null for a local downloaded file, or when
   // the launch intent carried no source identity), the sources already
@@ -257,6 +262,9 @@ class PlayerActivity : ComponentActivity() {
   // lasts too long. Null / null means "not buffering right now".
   private var bufferingStartedAtMs: Long? = null
   private var bufferingWatchdogJob: Job? = null
+  // fix258: progress-based watchdog — when the buffered position last
+  private var bufferingLastProgressAtMs: Long? = null
+  private var bufferingLastBufferedPositionMs: Long = -1L
   // M-P15: position/episode/quality restored from onSaveInstanceState (preferred
   // over the intent extras), plus whether the intent carried an explicit index.
   private var restoredPositionMs: Long? = null
@@ -264,6 +272,8 @@ class PlayerActivity : ComponentActivity() {
   private var pendingSeekMs: Long? = null
   private var seekTargetSetAtMs: Long = 0L
   private var maxSeenPositionMs: Long = 0L
+  // fix258: last position the cue scheduler ran for; an unchanged
+  private var lastCueRefreshPositionMs: Long = -1L
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -427,9 +437,22 @@ class PlayerActivity : ComponentActivity() {
             .build()
       }
 
+    // fix258: explicit buffer policy instead of the Media3 1.5.1
+    val loadControl =
+      DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+          if (dataSaverEnabled) 30_000 else 60_000,
+          if (dataSaverEnabled) 60_000 else 120_000,
+          1_000,
+          if (dataSaverEnabled) 2_000 else 3_000,
+        )
+        .setBackBuffer(30_000, true)
+        .build()
+
     exoPlayer =
       ExoPlayer.Builder(this)
         .setTrackSelector(trackSelector)
+        .setLoadControl(loadControl)
         .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
         // M-P6: take audio focus while playing and pause on unplug (becoming noisy).
         .setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -537,6 +560,8 @@ class PlayerActivity : ComponentActivity() {
           ) {
             failedQualityIndices += selectedQualityIndexState
             startSourceLevelFallback(R.string.player_error_default)
+          } else if (trySameQualityRetry(error)) {
+            // fix258: transient network failure — the same quality is
           } else if (!tryFallbackToNextQuality()) {
             startSourceLevelFallback(R.string.player_error_default)
           }
@@ -601,7 +626,8 @@ class PlayerActivity : ComponentActivity() {
         if (::exoPlayer.isInitialized) {
           refreshPositionFromPlayer()
         }
-        delay(250L)
+        // fix258: 250 ms only while the position can actually move
+        delay(if (isPlayingState || isBufferingState) 250L else 1_000L)
       }
     }
 
@@ -725,6 +751,7 @@ class PlayerActivity : ComponentActivity() {
               val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
               selectedQualityIndexState = index
               failedQualityIndices.clear()
+              resetSameQualityRetries()
               freshResolveTried = false
               loadQualityAtIndex(index, startPositionMs = resumePos)
               // Persist the user's pick as the default quality, so the next
@@ -752,6 +779,7 @@ class PlayerActivity : ComponentActivity() {
           onRetry = {
             val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
             failedQualityIndices.clear()
+            resetSameQualityRetries()
             // 1.0.10: a manual retry is a fresh attempt — sources excluded
             // by an earlier fallback chain are back in play, and any
             // re-resolve still running is abandoned.
@@ -1008,6 +1036,7 @@ class PlayerActivity : ComponentActivity() {
     sourceFallbackJob?.cancel()
     excludedSources.clear()
     freshResolveTried = false
+    resetSameQualityRetries()
     resetBufferingWatchdog()
     // 1. Check offline downloaded file first
     val downloadId = "${animeId}_ep_${number}_${audioType.name}"
@@ -1642,7 +1671,10 @@ class PlayerActivity : ComponentActivity() {
   // speed / lock controls are untouched by this section.
   private fun noteBufferingStarted() {
     if (bufferingStartedAtMs == null) {
-      bufferingStartedAtMs = SystemClock.elapsedRealtime()
+      val nowMs = SystemClock.elapsedRealtime()
+      bufferingStartedAtMs = nowMs
+      bufferingLastProgressAtMs = nowMs
+      bufferingLastBufferedPositionMs = -1L
     }
     if (bufferingWatchdogJob?.isActive != true) {
       startBufferingWatchdogJob()
@@ -1667,11 +1699,63 @@ class PlayerActivity : ComponentActivity() {
     }
   }
 
+  /**
+   * fix258: progress-based watchdog. The old job fired after a flat
+   * 30 s (15 s for fallback links at the start) of BUFFERING even
+   * when bytes were still arriving — on a slow VPN/worker route a
+   * stream can download steadily yet need longer than that to reach
+   * the resume threshold, and rotating quality then threw the
+   * buffered media away and restarted the wait on another link.
+   * Now the clock that matters is time since the buffered position
+   * last advanced by at least 1 s of media, polled every 5 s; the
+   * stall timeouts themselves are unchanged. A hard cap of 4x the
+   * stall timeout still bounds one buffering episode, so a stream
+   * trickling forever cannot spin the loading UI without end.
+   * While the user has paused, no rotation happens at all: the
+   * stall clock is held, so a backgrounded pause cannot switch
+   * quality (and unpause) behind the user's back.
+   */
   private fun startBufferingWatchdogJob() {
     bufferingWatchdogJob =
       lifecycleScope.launch {
-        delay(bufferingWatchdogTimeoutMs())
-        onBufferingWatchdogTimeout()
+        while (isActive) {
+          delay(BUFFERING_WATCHDOG_POLL_MS)
+          if (!::exoPlayer.isInitialized) return@launch
+          if (!isBufferingState || errorMessageState != null) return@launch
+          val startedAt = bufferingStartedAtMs ?: return@launch
+          val nowMs = SystemClock.elapsedRealtime()
+          // A source-level re-resolve keeps its own hard deadline;
+          if (sourceFallbackJob?.isActive == true) {
+            if (nowMs - sourceFallbackStartedAtMs >= SOURCE_FALLBACK_TIMEOUT_MS) {
+              onBufferingWatchdogTimeout()
+              return@launch
+            }
+            continue
+          }
+          if (!exoPlayer.playWhenReady) {
+            // Hold both clocks: the hard cap must not fire the
+            bufferingStartedAtMs = nowMs
+            bufferingLastProgressAtMs = nowMs
+            bufferingLastBufferedPositionMs = -1L
+            continue
+          }
+          val sampleMs =
+            maxOf(exoPlayer.bufferedPosition, exoPlayer.currentPosition)
+              .coerceAtLeast(0L)
+          if (bufferingLastBufferedPositionMs < 0L) {
+            bufferingLastBufferedPositionMs = sampleMs
+          } else if (sampleMs >= bufferingLastBufferedPositionMs + 1_000L) {
+            bufferingLastBufferedPositionMs = sampleMs
+            bufferingLastProgressAtMs = nowMs
+          }
+          val timeoutMs = bufferingWatchdogTimeoutMs()
+          val stallMs = nowMs - (bufferingLastProgressAtMs ?: startedAt)
+          val totalMs = nowMs - startedAt
+          if (stallMs >= timeoutMs || totalMs >= timeoutMs * 4L) {
+            onBufferingWatchdogTimeout()
+            return@launch
+          }
+        }
       }
   }
 
@@ -1679,7 +1763,11 @@ class PlayerActivity : ComponentActivity() {
   private fun restartBufferingWatchdog() {
     bufferingWatchdogJob?.cancel()
     bufferingWatchdogJob = null
-    bufferingStartedAtMs = SystemClock.elapsedRealtime()
+    val nowMs = SystemClock.elapsedRealtime()
+    bufferingStartedAtMs = nowMs
+    bufferingLastProgressAtMs = nowMs
+    // -1: the next poll takes a fresh baseline. Restart is called
+    bufferingLastBufferedPositionMs = -1L
     startBufferingWatchdogJob()
   }
 
@@ -1687,6 +1775,8 @@ class PlayerActivity : ComponentActivity() {
     bufferingWatchdogJob?.cancel()
     bufferingWatchdogJob = null
     bufferingStartedAtMs = null
+    bufferingLastProgressAtMs = null
+    bufferingLastBufferedPositionMs = -1L
   }
 
   private fun onBufferingWatchdogTimeout() {
@@ -1728,6 +1818,11 @@ class PlayerActivity : ComponentActivity() {
     }
     // Stop the clock first: the fallback load restarts it for the new quality.
     resetBufferingWatchdog()
+    // fix258: a mid-playback stall with zero buffered progress for
+    val stalledPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+    if (stalledPositionMs > 5_000L && trySameQualityRetry(error = null, maxRetries = 1)) {
+      return
+    }
     if (tryFallbackToNextQuality()) {
       // Non-blocking toast (same pattern as the up-next failure toast):
       // playback continues on the next quality, the user just knows why.
@@ -1773,7 +1868,84 @@ class PlayerActivity : ComponentActivity() {
     val resumePos =
       if (::exoPlayer.isInitialized) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
     selectedQualityIndexState = nextIndex
-    loadQualityAtIndex(nextIndex, startPositionMs = resumePos)
+    // fix258: an automatic fallback must not unpause a player the
+    loadQualityAtIndex(
+      nextIndex,
+      startPositionMs = resumePos,
+      autoPlay = !::exoPlayer.isInitialized || exoPlayer.playWhenReady,
+    )
+    return true
+  }
+
+  private fun resetSameQualityRetries() {
+    sameQualityRetryCount = 0
+    sameQualityRetryIndex = -1
+    sameQualityRetryAnchorMs = -1L
+  }
+
+  /**
+   * fix258: true for failures a reload of the same link can plausibly
+   * fix — connection failure / timeout / unspecified IO, and HTTP
+   * 408 or 5xx. Everything else (403/404 and other 4xx, parsing,
+   * decoder, DRM, file errors) keeps the existing immediate
+   * quality/source rotation: retrying those only delays recovery.
+   * A null [error] is the watchdog stall path, which has no
+   * exception; the caller gates it to mid-playback.
+   */
+  private fun isTransientPlaybackError(error: PlaybackException?): Boolean {
+    if (error == null) return true
+    when (error.errorCode) {
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+      PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+      PlaybackException.ERROR_CODE_TIMEOUT -> return true
+    }
+    var cause: Throwable? = error
+    while (cause != null) {
+      if (cause is HttpDataSource.InvalidResponseCodeException) {
+        return cause.responseCode == 408 || cause.responseCode in 500..599
+      }
+      cause = cause.cause
+    }
+    return false
+  }
+
+  /**
+   * fix258: reload the SAME quality at the same position, at most
+   * [SAME_QUALITY_MAX_RETRIES] times per stall anchor, before the
+   * caller rotates quality/source. Local files never retry (a local
+   * IO error is not a network hiccup). The budget resets when
+   * playback moves 15 s past the anchor (refreshPositionFromPlayer)
+   * or on a manual quality pick / retry / episode change.
+   */
+  private fun trySameQualityRetry(
+    error: PlaybackException?,
+    maxRetries: Int = SAME_QUALITY_MAX_RETRIES,
+  ): Boolean {
+    if (!::exoPlayer.isInitialized) return false
+    if (!isTransientPlaybackError(error)) return false
+    val option = qualityOptions.getOrNull(selectedQualityIndexState) ?: return false
+    if (!option.url.startsWith("http://", ignoreCase = true) &&
+      !option.url.startsWith("https://", ignoreCase = true)
+    ) {
+      return false
+    }
+    val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+    if (sameQualityRetryIndex != selectedQualityIndexState ||
+      sameQualityRetryAnchorMs < 0L ||
+      kotlin.math.abs(resumePos - sameQualityRetryAnchorMs) > 20_000L
+    ) {
+      sameQualityRetryCount = 0
+      sameQualityRetryIndex = selectedQualityIndexState
+      sameQualityRetryAnchorMs = resumePos
+    }
+    if (sameQualityRetryCount >= maxRetries) return false
+    sameQualityRetryCount++
+    loadQualityAtIndex(
+      selectedQualityIndexState,
+      startPositionMs = resumePos,
+      autoPlay = exoPlayer.playWhenReady,
+    )
     return true
   }
 
@@ -2005,7 +2177,13 @@ class PlayerActivity : ComponentActivity() {
           dataSaver = dataSaverEnabled,
         )
       failedQualityIndices.clear()
-      loadQualityAtIndex(selectedQualityIndexState, startPositionMs = resumePos)
+      resetSameQualityRetries()
+      // fix258: a re-resolve finishing while the user has paused
+      loadQualityAtIndex(
+        selectedQualityIndexState,
+        startPositionMs = resumePos,
+        autoPlay = !::exoPlayer.isInitialized || exoPlayer.playWhenReady,
+      )
       return true
     }
     val embedLink = resolved.links.firstOrNull()
@@ -2025,7 +2203,11 @@ class PlayerActivity : ComponentActivity() {
     return false
   }
 
-  private fun loadQualityAtIndex(index: Int, startPositionMs: Long) {
+  private fun loadQualityAtIndex(
+    index: Int,
+    startPositionMs: Long,
+    autoPlay: Boolean = true,
+  ) {
     val option = qualityOptions.getOrNull(index) ?: return
     errorMessageState = null
     isBufferingState = true
@@ -2097,7 +2279,8 @@ class PlayerActivity : ComponentActivity() {
 
     exoPlayer.setMediaItem(mediaItemBuilder.build(), startPositionMs.coerceAtLeast(0L))
     exoPlayer.prepare()
-    exoPlayer.playWhenReady = true
+    // fix258: automatic recovery loads pass the user's current
+    exoPlayer.playWhenReady = autoPlay
   }
 
   private fun applyFullscreenMode(enabled: Boolean) {
@@ -2128,6 +2311,13 @@ class PlayerActivity : ComponentActivity() {
     if (!::exoPlayer.isInitialized) return
     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
     currentPositionMsState = pos
+    // fix258: playing 15 s past a same-quality retry anchor proves
+    if (sameQualityRetryCount > 0 &&
+      sameQualityRetryAnchorMs >= 0L &&
+      pos > sameQualityRetryAnchorMs + 15_000L
+    ) {
+      resetSameQualityRetries()
+    }
     if (pos > maxSeenPositionMs) maxSeenPositionMs = pos
     val dur = exoPlayer.duration
     if (dur > 0L) durationMsState = dur
@@ -2143,7 +2333,11 @@ class PlayerActivity : ComponentActivity() {
       val timedOut = System.currentTimeMillis() - seekTargetSetAtMs > 4_000L
       if (reached || timedOut) seekTargetMsState = -1L
     }
-    refreshDisplayedCues(pos)
+    // fix258: active cues are a pure function of position (offset /
+    if (pos != lastCueRefreshPositionMs) {
+      lastCueRefreshPositionMs = pos
+      refreshDisplayedCues(pos)
+    }
     // 1.0.5: skip button / auto-skip follow the current position.
     refreshSkipWindow(pos)
   }
@@ -2379,6 +2573,10 @@ class PlayerActivity : ComponentActivity() {
     // playback, after the first quality already stalled or errored
     // (see bufferingWatchdogTimeoutMs).
     private const val FALLBACK_BUFFERING_WATCHDOG_TIMEOUT_MS = 15_000L
+
+    // fix258: how often the progress watchdog samples the buffered
+    private const val BUFFERING_WATCHDOG_POLL_MS = 5_000L
+    private const val SAME_QUALITY_MAX_RETRIES = 2
 
     // fix194: hard cap for one source-level re-resolve chain (fresh
     // same-source resolve, then other sources). Past it the error card
