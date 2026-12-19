@@ -64,6 +64,11 @@ class HomeViewModel(
 
   private companion object {
     const val ADULTS_STALE_REFRESH_MS = 5L * 60L * 1000L
+
+    // fix258: anime home return guard, aligned with the adult
+    // rows above, the comic tab and the repo's own 5-min home
+    // cache (see refreshOnReturn).
+    const val FEEDS_STALE_REFRESH_MS = 5L * 60L * 1000L
   }
   private var genreJob: Job? = null
   // 1.0.5: total episode counts by anime id, merged from the watchlist
@@ -376,8 +381,13 @@ class HomeViewModel(
    * not refresh by itself. The guard only skips the very first resume,
    * which fires while the `init` load is still running; every later return
    * to home refetches with `forceRefresh = true` unless the feeds were
-   * loaded less than 60s ago (1.0.3: a return used to re-fetch all six
-   * feeds every time, even seconds after the last load).
+   * loaded less than 5 min ago (1.0.3: a return used to re-fetch all
+   * six feeds every time, even seconds after the last load; fix258
+   * widened 60 s to the same 5 min the adult rows, the comic tab and
+   * the repo home cache already use — at 61 s the forced refetch
+   * bypassed that cache and re-downloaded every feed for a list
+   * that could not have changed meaningfully. Pull-to-refresh and
+   * section retry still force a fresh load at any age).
    */
   /**
    * fix212: pull-to-refresh refreshes the adult rows too (they
@@ -428,10 +438,15 @@ class HomeViewModel(
       loadAdultsFeeds(forceRefresh = false, silent = true)
     }
     if (_uiState.value.isInitialLoading) return
-    // 1.0.3: no refetch within 60s of the last load — the lists on screen
-    // are fresh enough, and every return used to fire a network request.
-    // Pull-to-refresh and section retry still force a fresh load.
-    if (System.currentTimeMillis() - lastFeedsLoadedAtMs < 60_000L) return
+    // 1.0.3/fix258: no refetch within 5 min of the last load — the
+    // lists on screen are fresh enough, and every return used to
+    // fire a network request. Pull-to-refresh and section retry
+    // still force a fresh load.
+    if (System.currentTimeMillis() - lastFeedsLoadedAtMs <
+      FEEDS_STALE_REFRESH_MS
+    ) {
+      return
+    }
     loadHomeFeeds(forceRefresh = true)
   }
 
