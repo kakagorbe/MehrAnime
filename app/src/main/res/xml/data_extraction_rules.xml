@@ -8,15 +8,56 @@
         <!-- fix228: same rule as backup_rules.xml — no adults
              history/watchlist (database) and no downloaded
              adult files in cloud backup. Device-to-device
-             transfer below keeps the platform default. -->
+             transfer below excludes the same set (fix257). -->
         <exclude domain="database" path="."/>
         <exclude domain="file" path="downloads/"/>
         <exclude domain="file" path="comic-downloads/"/>
+        <!-- fix257: logs, the report queue, search history and
+             sensitive prefs never leave the device. Main user
+             settings (mehr_anime_settings, player_subtitle_style,
+             comic_reader) still back up. -->
+        <exclude domain="file" path="diag-log.txt"/>
+        <exclude domain="file" path="crash-log.txt"/>
+        <exclude domain="file" path="crash-log-2.txt"/>
+        <exclude domain="file" path="crash-log-3.txt"/>
+        <exclude domain="file" path="report-queue.json"/>
+        <exclude domain="file" path="report-queue.json.tmp"/>
+        <exclude domain="file" path="datastore/mehr_anime_search_history.preferences_pb"/>
+        <exclude domain="file" path="datastore/source_hosts.preferences_pb"/>
+        <exclude domain="sharedpref" path="diag_logger_prefs.xml"/>
+        <exclude domain="sharedpref" path="crash_logger_prefs.xml"/>
+        <exclude domain="sharedpref" path="report_sender_prefs.xml"/>
+        <exclude domain="sharedpref" path="adult_proxy_backup.xml"/>
+        <exclude domain="sharedpref" path="adult_worker.xml"/>
+        <exclude domain="sharedpref" path="adult_gate_prefs.xml"/>
+        <exclude domain="external" path="crash-log.txt"/>
+        <exclude domain="external" path="diag-log.txt"/>
     </cloud-backup>
-    <!--
+    <!-- fix257: device-to-device transfer excludes exactly the
+         same set as cloud backup. -->
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="database" path="."/>
+        <exclude domain="file" path="downloads/"/>
+        <exclude domain="file" path="comic-downloads/"/>
+        <!-- fix257: logs, the report queue, search history and
+             sensitive prefs never leave the device. Main user
+             settings (mehr_anime_settings, player_subtitle_style,
+             comic_reader) still back up. -->
+        <exclude domain="file" path="diag-log.txt"/>
+        <exclude domain="file" path="crash-log.txt"/>
+        <exclude domain="file" path="crash-log-2.txt"/>
+        <exclude domain="file" path="crash-log-3.txt"/>
+        <exclude domain="file" path="report-queue.json"/>
+        <exclude domain="file" path="report-queue.json.tmp"/>
+        <exclude domain="file" path="datastore/mehr_anime_search_history.preferences_pb"/>
+        <exclude domain="file" path="datastore/source_hosts.preferences_pb"/>
+        <exclude domain="sharedpref" path="diag_logger_prefs.xml"/>
+        <exclude domain="sharedpref" path="crash_logger_prefs.xml"/>
+        <exclude domain="sharedpref" path="report_sender_prefs.xml"/>
+        <exclude domain="sharedpref" path="adult_proxy_backup.xml"/>
+        <exclude domain="sharedpref" path="adult_worker.xml"/>
+        <exclude domain="sharedpref" path="adult_gate_prefs.xml"/>
+        <exclude domain="external" path="crash-log.txt"/>
+        <exclude domain="external" path="diag-log.txt"/>
     </device-transfer>
-    -->
 </data-extraction-rules>
