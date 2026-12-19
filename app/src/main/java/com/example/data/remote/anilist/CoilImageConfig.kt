@@ -8,6 +8,7 @@ import coil.intercept.Interceptor
 import coil.memory.MemoryCache
 import coil.network.HttpException
 import coil.request.ErrorResult
+import coil.size.Dimension
 import coil.size.Precision
 import com.example.R
 import com.example.data.remote.adult.CHROME_USER_AGENT
@@ -68,12 +69,28 @@ object CoilImageConfig {
               // FINAL-FAIL line with attempts + total time + route.
               val imgStartMs = System.currentTimeMillis()
               var attempts = 1
-              // m-D12: the Data Saver 360x540 downscale applies ONLY to cover
-              // thumbnails (AniList cover URLs contained "/cover/"). Banners and
-              // every other image keep full resolution — the old code resized
-              // all of them, including hero banners.
+              // fix258: the Data Saver downscale used to key on
+              // "/cover/" in the URL (the old AniList path), which
+              // no current source poster contains — the toggle
+              // promised image savings and did nothing. It now
+              // keys on the RESOLVED request size instead: only
+              // card-sized images (width <= 720 px: poster cards,
+              // thumbs, details poster) are capped at 360x540 +
+              // RGB565. Anything larger — comic reader pages
+              // (1440 px), hero banners, the full-screen glass
+              // background — and any unbounded request keeps full
+              // resolution, so reading quality never drops. Note
+              // this caps DECODE size/memory/CPU; the network
+              // bytes are the source file either way (no source
+              // offers a resize parameter we can rely on).
+              val resolvedWidth =
+                (chain.size.width as? Dimension.Pixels)?.px
+              val resolvedHeight =
+                (chain.size.height as? Dimension.Pixels)?.px
               val shouldDownscale =
-                isDataSaverEnabled && isCoverThumbnail(request.data)
+                isDataSaverEnabled &&
+                  resolvedWidth != null &&
+                  resolvedWidth in 1..720
               // fix211: Pornhub thumb CDN (pix-cdn77) 403s
               // without a pornhub Referer — live-probed
               // 2026-12-11 (200 image/jpeg with it). Signed
@@ -125,7 +142,13 @@ object CoilImageConfig {
                   refererRequest
                     .newBuilder()
                     .allowRgb565(true)
-                    .size(width = 360, height = 540)
+                    // Never upscale a request that is already
+                    // smaller than the cap (palette 128x192,
+                    // small thumbs).
+                    .size(
+                      width = minOf(resolvedWidth ?: 360, 360),
+                      height = minOf(resolvedHeight ?: 540, 540),
+                    )
                     .precision(Precision.INEXACT)
                     .build()
                 } else {
@@ -173,7 +196,16 @@ object CoilImageConfig {
                 // Bounded to one retry: the interceptor chain is
                 // linear, so re-proceeding never re-enters this
                 // interceptor.
-                if (finalResult is ErrorResult && isNetworkFailure(finalResult.throwable)) {
+                // fix258: the same-URL retry now runs only for
+                // TRANSIENT failures (IO error, 408/429/5xx). A
+                // 403/404/410 answer will be the same a moment
+                // later, so re-asking only spent data + radio
+                // time on every dead poster in a grid; the card
+                // still falls to its next candidate / placeholder
+                // exactly as before, and a later scroll re-asks.
+                // The _p.jpg -> _t.jpg fallback above is NOT
+                // gated this way: a 404 there is its whole point.
+                if (finalResult is ErrorResult && isTransientFailure(finalResult.throwable)) {
                   attempts++
                   finalResult = chain.proceed(lastAttempt)
                 }
@@ -225,19 +257,19 @@ object CoilImageConfig {
     throwable is IOException || throwable is HttpException
 
   /**
-   * Cover/poster thumbnails are the only images Data Saver may shrink.
-   * 1.0.10: the "/cover/" check is the old AniList-URL heuristic —
-   * AniList served covers under ".../cover/..." and banners under
-   * ".../banner/...". Source posters (Filmjoo / Animex / Bolbol Jan)
-   * do not use that path, so the downscale currently almost never
-   * triggers; anything else (episode thumbnails from streaming sites,
-   * unknown hosts) is left untouched rather than guessed at. If Data
-   * Saver downscaling is wanted for source posters, it needs a signal
-   * from the image request itself (e.g. its requested size), not a URL
-   * substring — see REPORT.md.
+   * fix258: worth one immediate same-URL retry — the request
+   * died in transit ([IOException]: socket/timeout/DNS) or the
+   * server asked us to come back (408/429) or failed on its
+   * side (5xx). Other HTTP answers (403/404/410/…) are final
+   * for this URL right now.
    */
-  private fun isCoverThumbnail(data: Any?): Boolean {
-    val url = data as? String ?: return false
-    return "/cover/" in url
-  }
+  private fun isTransientFailure(throwable: Throwable): Boolean =
+    when (throwable) {
+      is IOException -> true
+      is HttpException ->
+        throwable.response.code == 408 ||
+          throwable.response.code == 429 ||
+          throwable.response.code >= 500
+      else -> false
+    }
 }
