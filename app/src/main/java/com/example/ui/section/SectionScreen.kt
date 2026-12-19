@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +57,7 @@ import com.example.ui.home.components.AnimationWideCard
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.ParallaxOffset
 import com.example.ui.home.components.PosterGridShimmerSkeleton
+import com.example.ui.home.components.ZeroParallaxOffsetState
 import com.example.ui.navigation.SectionKind
 import com.example.ui.theme.LocalMehrColors
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -87,9 +89,11 @@ fun SectionScreen(
   onDontKnowPassword: () -> Unit,
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  // fix257: grid rows chunked once per item list (see SearchScreen).
+  val gridRows = remember(uiState.items) { uiState.items.chunked(3) }
   var passwordError by remember { mutableStateOf<AdultsPasswordError?>(null) }
   // 1.0.53: the unlock is suspend (the subscription check is a
   // network call) — the dialog's confirm launches it here.
@@ -286,7 +290,7 @@ fun SectionScreen(
                 )
               }
             } else {
-            val rows = uiState.items.chunked(3)
+            val rows = gridRows
             itemsIndexed(
               items = rows,
               key = { _, row -> "section_grid_${viewModel.kind.name}_" + row.joinToString("_") { it.id.toString() } },
