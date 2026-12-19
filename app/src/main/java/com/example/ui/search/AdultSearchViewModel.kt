@@ -438,14 +438,20 @@ class AdultSearchViewModel(
 
   private fun scheduleSubscriptionExpiry() {
     expiryJob?.cancel()
-    val expiresAt = adultPasswordStore.unlockExpiresAtMs
+    // fix257: wait on the monotonic remaining time, not the
+    // wall clock — a clock change must neither extend the
+    // subscription nor wake this early and strand it unlocked.
+    val waitMs = adultPasswordStore.subscriptionRemainingMs()
       ?: return
     if (!_isUnlocked.value) return
     expiryJob = viewModelScope.launch {
-      val waitMs = expiresAt - System.currentTimeMillis()
       if (waitMs > 0) delay(waitMs)
       if (adultPasswordStore.isSubscriptionExpired()) {
         lockForSubscriptionExpiry()
+      } else if (_isUnlocked.value) {
+        // Woke before the monotonic deadline (should not
+        // happen); re-arm instead of staying unlocked forever.
+        scheduleSubscriptionExpiry()
       }
     }
   }
@@ -600,6 +606,8 @@ class AdultSearchViewModel(
       PasswordCheckOutcome.WRONG -> AdultsPasswordError.WRONG
       PasswordCheckOutcome.SUBSCRIPTION_INVALID -> AdultsPasswordError.SUBSCRIPTION_INVALID
       PasswordCheckOutcome.UNREACHABLE -> AdultsPasswordError.UNREACHABLE
+      PasswordCheckOutcome.TOO_MANY_ATTEMPTS ->
+        AdultsPasswordError.TOO_MANY_ATTEMPTS
     }
   }
 
