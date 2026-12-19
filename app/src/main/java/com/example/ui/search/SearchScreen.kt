@@ -48,6 +48,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -459,6 +460,9 @@ fun SearchScreen(
 
       val listState = rememberStableLazyListState("search_results_scroll")
       val parallaxOffset = rememberGyroscopeParallaxOffset()
+      // fix257: grid rows chunked once per result list, not on
+      // every recomposition of the LazyColumn content.
+      val gridRows = remember(uiState.results) { uiState.results.chunked(3) }
 
       // The scroll watcher is keyed only on listState: keying it on result
       // size / paging flags restarted it on every page load. Live state is
@@ -578,7 +582,7 @@ fun SearchScreen(
               }
 
               if (uiState.viewMode == SearchViewMode.GRID) {
-                val rows = uiState.results.chunked(3)
+                val rows = gridRows
                 itemsIndexed(
                   items = rows,
                   key = { _, row -> "search_grid_" + row.joinToString("_") { it.id.toString() } },
