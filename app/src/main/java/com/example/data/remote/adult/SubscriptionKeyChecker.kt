@@ -34,6 +34,14 @@ sealed interface SubscriptionCheckResult {
   data class Valid(
     val expiresAtMs: Long?,
     /**
+     * fix257: the Worker's own remaining time, kept as a
+     * duration so the unlock deadline can be measured on the
+     * monotonic clock (elapsedRealtime + remainingMs) instead
+     * of the wall clock. Null when the Worker sent neither an
+     * expiry nor a remaining time.
+     */
+    val remainingMs: Long? = null,
+    /**
      * fix220: short-lived assistant token the Worker issues with
      * a valid subscription (same subscription, no second key).
      * Memory-only; null when the Worker does not send one.
@@ -112,7 +120,7 @@ class SubscriptionKeyChecker(
   suspend fun check(workerUrls: List<String>, key: String): SubscriptionCheckResult {
     val bases =
       workerUrls.map { it.trim().trimEnd('/') }
-        .filter { it.startsWith("https://") || it.startsWith("http://") }
+        .filter { it.startsWith("https://") } // fix257: HTTPS only
         .distinct()
     if (bases.isEmpty()) return SubscriptionCheckResult.Unreachable
     bases.forEachIndexed { index, base ->
@@ -158,6 +166,13 @@ class SubscriptionKeyChecker(
               expiresAt > 0L -> expiresAt
               remaining > 0L ->
                 System.currentTimeMillis() + remaining
+              else -> null
+            },
+            remainingMs = when {
+              remaining > 0L -> remaining
+              expiresAt > 0L ->
+                (expiresAt - System.currentTimeMillis())
+                  .takeIf { it > 0L }
               else -> null
             },
           )
