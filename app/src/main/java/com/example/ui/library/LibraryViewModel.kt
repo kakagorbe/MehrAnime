@@ -462,6 +462,9 @@ class LibraryViewModel(
         PasswordCheckOutcome.UNREACHABLE -> {
           _adultsPasswordError.value = AdultsPasswordError.UNREACHABLE
         }
+        PasswordCheckOutcome.TOO_MANY_ATTEMPTS -> {
+          _adultsPasswordError.value = AdultsPasswordError.TOO_MANY_ATTEMPTS
+        }
       }
     }
   }
