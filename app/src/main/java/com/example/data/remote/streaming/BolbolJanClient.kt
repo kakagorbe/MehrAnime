@@ -14,7 +14,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -127,6 +131,23 @@ class BolbolJanClient(
   // fix212: last stale-refresh attempt, so a dead network does
   // not retry the 28 MB download on every search.
   @Volatile private var indexRefreshAttemptAtMs: Long = 0L
+  // fix263: the index download runs in its own scope so a
+  // caller's timeout (the 30 s home-fallback cap) cancels only
+  // the waiting, never the 28 MB download itself. Before, a
+  // cold index on a slow network was cancelled at 30 s on
+  // every load and the fallback never landed.
+  private val indexScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  @Volatile private var indexDeferred: Deferred<List<BolbolIndexEntry>>? =
+    null
+
+  /** fix263: start (or join) the background index load/refresh. */
+  private fun startIndexLoad(): Deferred<List<BolbolIndexEntry>> {
+    indexDeferred?.takeIf { it.isActive }?.let { return it }
+    val deferred = indexScope.async { ensureIndex() }
+    indexDeferred = deferred
+    return deferred
+  }
 
   /**
    * fix212: true when the index is already in memory and fresh
@@ -150,8 +171,44 @@ class BolbolJanClient(
    */
   suspend fun loadIndexEntries(): List<BolbolIndexEntry> =
     withContext(Dispatchers.IO) {
+      // fix263: stale-first. A memory or disk copy of ANY age
+      // answers at once while the refresh runs behind it; the
+      // old path re-downloaded first and a caller timeout threw
+      // the usable stale copy away with the download.
+      indexEntries?.let { entries ->
+        val now = System.currentTimeMillis()
+        val fresh = now - indexLoadedAtMs < INDEX_CACHE_TTL_MS
+        if (!fresh &&
+          now - indexRefreshAttemptAtMs >= INDEX_REFRESH_RETRY_MS
+        ) {
+          indexRefreshAttemptAtMs = now
+          startIndexLoad()
+        }
+        return@withContext entries
+      }
+      val diskFile = cacheDir?.let { File(it, INDEX_CACHE_FILE) }
+      if (diskFile != null && diskFile.exists() && diskFile.length() > 0) {
+        val parsed =
+          runCatching {
+            parseIndex(diskFile.inputStream().buffered())
+          }.getOrNull()
+        if (!parsed.isNullOrEmpty()) {
+          indexEntries = parsed
+          indexLoadedAtMs = diskFile.lastModified()
+          if (System.currentTimeMillis() - indexLoadedAtMs >=
+            INDEX_CACHE_TTL_MS
+          ) {
+            indexRefreshAttemptAtMs = System.currentTimeMillis()
+            startIndexLoad()
+          }
+          return@withContext parsed
+        }
+      }
+      // Cold: no copy anywhere. Wait for the background load;
+      // a caller timeout cancels this await only — the download
+      // keeps going and the next load finds it ready.
       try {
-        ensureIndex()
+        startIndexLoad().await()
       } catch (e: CancellationException) {
         throw e
       } catch (_: Exception) {
