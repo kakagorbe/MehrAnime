@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlin.math.round
 
 @Immutable
 data class ParallaxOffset(
@@ -73,8 +74,16 @@ fun rememberGyroscopeParallaxOffset(): State<ParallaxOffset> {
                   // Gentle spring-back decay so the card naturally re-centers over time
                   integratedX = ((integratedX + event.values[1] * dt * 1.6f) * 0.96f).coerceIn(-1f, 1f)
                   integratedY = ((integratedY + event.values[0] * dt * 1.6f) * 0.96f).coerceIn(-1f, 1f)
-                  targetX = integratedX
-                  targetY = integratedY
+                  // fix258: publish on a 0.005 grid. A still phone
+                  // still ticks the sensor ~16x/s and the decay
+                  // above changed the float every tick, so the
+                  // spring + every parallax graphicsLayer kept
+                  // redrawing for an invisible move. Quantized,
+                  // an unchanged value does not invalidate state
+                  // at all; a real tilt crosses grid steps far
+                  // faster than the eye can see the grid.
+                  targetX = quantizeParallax(integratedX)
+                  targetY = quantizeParallax(integratedY)
                 }
               }
               lastTimestampNs = event.timestamp
@@ -83,8 +92,9 @@ fun rememberGyroscopeParallaxOffset(): State<ParallaxOffset> {
               // Normalized tilt fallback when hardware gyroscope is absent
               val normX = (-event.values[0] / 6.5f).coerceIn(-1f, 1f)
               val normY = ((event.values[1] - 4.5f) / 6.5f).coerceIn(-1f, 1f)
-              targetX = targetX * 0.82f + normX * 0.18f
-              targetY = targetY * 0.82f + normY * 0.18f
+              // fix258: same 0.005 grid as the gyroscope path.
+              targetX = quantizeParallax(targetX * 0.82f + normX * 0.18f)
+              targetY = quantizeParallax(targetY * 0.82f + normY * 0.18f)
             }
           }
         }
@@ -143,3 +153,6 @@ fun rememberGyroscopeParallaxOffset(): State<ParallaxOffset> {
     }
   }
 }
+
+/** fix258: snap a parallax offset to a 0.005 grid (see listener). */
+private fun quantizeParallax(value: Float): Float = round(value * 200f) / 200f
