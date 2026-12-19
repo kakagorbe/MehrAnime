@@ -30,6 +30,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -351,7 +352,7 @@ class SexVideoApiClient(
     // the primary (first, biggest) source, unless three other
     // sources or FIRST_SNAPSHOT_MS beat it — the page never
     // waits for the slowest source to show anything.
-    onSnapshot: ((List<List<SexVideoItem>>) -> Unit)? = null,
+    onSnapshot: (suspend (List<List<SexVideoItem>>) -> Unit)? = null,
   ): Pair<List<List<SexVideoItem>>, Boolean> {
     val startedAtMs = System.currentTimeMillis()
     var emittedDone = 0
@@ -933,14 +934,17 @@ class SexVideoApiClient(
                 null
               } else {
                 { snapshot ->
+                  // fix258: snapshot merge + rank off main.
                   onPartial(
-                    mergeSearchPage(
-                      snapshot,
-                      activeSources,
-                      genreList,
-                      countries,
-                      trimmedQuery,
-                    ),
+                    withContext(Dispatchers.Default) {
+                      mergeSearchPage(
+                        snapshot,
+                        activeSources,
+                        genreList,
+                        countries,
+                        trimmedQuery,
+                      )
+                    },
                   )
                 }
               },
@@ -956,17 +960,20 @@ class SexVideoApiClient(
         } else {
           rawPerSource to true
         }
+      // fix258: final merge + rank off the main thread.
       val mergedPage =
-        mergeSearchPage(
-          verifiedRaw,
-          activeSources,
-          genreList,
-          countries,
-          trimmedQuery,
-          // hasMore stays on the untouched raw pages: proof
-          // dropping a whole page must not end the paging.
-          hasMoreOverride = rawPerSource.any { it.isNotEmpty() },
-        )
+        withContext(Dispatchers.Default) {
+          mergeSearchPage(
+            verifiedRaw,
+            activeSources,
+            genreList,
+            countries,
+            trimmedQuery,
+            // hasMore stays on the untouched raw pages: proof
+            // dropping a whole page must not end the paging.
+            hasMoreOverride = rawPerSource.any { it.isNotEmpty() },
+          )
+        }
       // fix209 workA: every picked source failed and nothing
       // landed — that is an outage, not "no results".
       if (mergedPage.items.isEmpty() &&
@@ -1020,9 +1027,20 @@ class SexVideoApiClient(
         // fix236: relevance band first, freshness inside it;
         // the round-robin order stays the stable tiebreak so
         // source diversity survives exact ties.
+        // fix258: normalize the query once, not per card.
+        val normalizedQuery =
+          TitleNormalizer.normalizeSearchText(trimmedQuery)
         TitleNormalizer.rankByRelevanceThenFreshness(
           roundRobinMerge(perSource),
-          score = { TitleNormalizer.score(trimmedQuery, it.title) },
+          score = {
+            TitleNormalizer.scoreNormalized(
+              normalizedQuery = normalizedQuery,
+              normalizedTitle =
+                TitleNormalizer.normalizeSearchText(it.title),
+              rawQuery = trimmedQuery,
+              rawTitle = it.title,
+            )
+          },
           dateEpochSec = { it.publishedAtUnix },
         )
       }
