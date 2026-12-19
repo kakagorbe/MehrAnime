@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -54,7 +55,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -90,7 +90,7 @@ fun GyroscopeParallaxHero(
   onItemVisible: ((Anime) -> Unit)? = null,
   // Single gyroscope listener lives in HomeScreen; the offset is passed in so
   // this hero does not register a second sensor listener.
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   modifier: Modifier = Modifier,
 ) {
   if (items.isEmpty()) return
@@ -132,7 +132,7 @@ fun GyroscopeParallaxHero(
         sharedTransitionScope = sharedTransitionScope,
         animatedVisibilityScope = animatedVisibilityScope,
         isInWatchlist = anime.id in watchlistIds,
-        parallaxOffset = if (isFocused) parallaxOffset else ParallaxOffset(),
+        parallaxOffset = if (isFocused) parallaxOffset else ZeroParallaxOffsetState,
         pulseAlpha = if (isFocused) pulseAlpha else 0.35f,
         onCardClick = { onAnimeClick(anime, sharedKey) },
         onPlayClick = { onPlayClick(anime, sharedKey) },
@@ -154,7 +154,7 @@ private fun HeroGlassCard(
   sharedTransitionScope: SharedTransitionScope?,
   animatedVisibilityScope: AnimatedVisibilityScope?,
   isInWatchlist: Boolean,
-  parallaxOffset: ParallaxOffset,
+  parallaxOffset: State<ParallaxOffset>,
   pulseAlpha: Float,
   onCardClick: () -> Unit,
   onPlayClick: () -> Unit,
@@ -170,14 +170,9 @@ private fun HeroGlassCard(
   val isManga = isMangaTheme()
   val cardShape =
     if (isNeon) CutCornerShape(10.dp) else RoundedCornerShape(24.dp)
-  val density = LocalDensity.current
-
-  val bgShiftX = with(density) { (parallaxOffset.x * 8.dp.toPx()) }
-  val bgShiftY = with(density) { (parallaxOffset.y * 6.dp.toPx()) }
-  val posterShiftX = with(density) { (parallaxOffset.x * 16.dp.toPx()) }
-  val posterShiftY = with(density) { (parallaxOffset.y * 12.dp.toPx()) }
-  val textShiftX = with(density) { (parallaxOffset.x * 22.dp.toPx()) }
-  val textShiftY = with(density) { (parallaxOffset.y * 14.dp.toPx()) }
+  // fix257: shifts are computed inside each graphicsLayer block
+  // below, reading parallaxOffset.value there — a sensor tick
+  // moves the layers without recomposing the hero card.
 
   val posterDominantColor =
     remember(anime.accentColorHex) { parseHexColorOrNull(anime.accentColorHex) }
@@ -214,8 +209,8 @@ private fun HeroGlassCard(
           .graphicsLayer {
             scaleX = 1.12f
             scaleY = 1.12f
-            translationX = bgShiftX
-            translationY = bgShiftY
+            translationX = parallaxOffset.value.x * 8.dp.toPx()
+            translationY = parallaxOffset.value.y * 6.dp.toPx()
           }
           .alpha(0.24f),
     )
@@ -247,8 +242,8 @@ private fun HeroGlassCard(
           Modifier.weight(0.40f)
             .fillMaxHeight()
             .graphicsLayer {
-              translationX = posterShiftX
-              translationY = posterShiftY
+              translationX = parallaxOffset.value.x * 16.dp.toPx()
+              translationY = parallaxOffset.value.y * 12.dp.toPx()
             },
         contentAlignment = Alignment.Center,
       ) {
@@ -302,8 +297,8 @@ private fun HeroGlassCard(
           Modifier.weight(0.60f)
             .fillMaxHeight()
             .graphicsLayer {
-              translationX = textShiftX
-              translationY = textShiftY
+              translationX = parallaxOffset.value.x * 22.dp.toPx()
+              translationY = parallaxOffset.value.y * 14.dp.toPx()
             },
         verticalArrangement = Arrangement.SpaceBetween,
       ) {
