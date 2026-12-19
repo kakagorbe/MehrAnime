@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -21,9 +22,11 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.domain.model.AppThemeMode
 import dev.chrisbanes.haze.ExperimentalHazeApi
 import dev.chrisbanes.haze.HazeInputScale
@@ -138,8 +141,30 @@ fun GlassBackground(
   // (Glass: #0D1526), so a missing/slow poster never leaves a hole.
   Box(modifier = modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
     if (!posterUrl.isNullOrBlank()) {
+      // fix258: this poster is blurred 22dp behind everything,
+      // so decoding it at full-screen size (1080x2400 on a
+      // typical phone) only burned memory + GPU/battery. Where
+      // the blur actually runs (API 31+ RenderEffect) decode a
+      // 360x640 copy instead — after a 22dp blur + 1.25x scale
+      // it is visually the same, at ~1/9 the pixels. Below
+      // API 31 the blur is a no-op and the poster shows sharp,
+      // so those devices keep the full-size decode. The disk
+      // cache is keyed by URL, so this never re-downloads a
+      // poster the cards already fetched.
+      val context = LocalContext.current
+      val backgroundModel =
+        remember(posterUrl) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ImageRequest.Builder(context)
+              .data(posterUrl)
+              .size(width = 360, height = 640)
+              .build()
+          } else {
+            posterUrl
+          }
+        }
       AsyncImage(
-        model = posterUrl,
+        model = backgroundModel,
         contentDescription = null,
         contentScale = ContentScale.Crop,
         colorFilter = posterColorFilter,
