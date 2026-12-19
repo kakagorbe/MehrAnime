@@ -191,7 +191,10 @@ fun HomeScreen(
   // instead of a hardcoded pixel constant (the hero card itself is 238dp).
   var heroHeightPx by remember { mutableIntStateOf(0) }
   val heroHeightFallbackPx = with(density) { 238.dp.toPx() }
-  val scrollFraction by remember {
+  // fix257: kept as State and passed unread to the top bar —
+  // reading it here recomposed the whole home feed on every
+  // scroll tick.
+  val scrollFraction = remember {
     derivedStateOf {
       val firstIdx = listState.firstVisibleItemIndex
       val offset = listState.firstVisibleItemScrollOffset
