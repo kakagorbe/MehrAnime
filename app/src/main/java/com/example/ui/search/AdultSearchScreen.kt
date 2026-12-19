@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +75,7 @@ import com.example.ui.home.components.AnimationWideCard
 import com.example.ui.home.components.AnimePosterGridCard
 import com.example.ui.home.components.ParallaxOffset
 import com.example.ui.home.components.PosterGridShimmerSkeleton
+import com.example.ui.home.components.ZeroParallaxOffsetState
 import com.example.ui.home.components.toPersianNumber
 import com.example.ui.search.components.ActiveFilterChip
 import com.example.ui.search.components.ActiveFilterChips
@@ -132,9 +134,11 @@ fun AdultSearchScreen(
   onOpenComicDetails: (ComicSummary) -> Unit = {},
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  // fix257: grid rows chunked once per result list (see SearchScreen).
+  val gridRows = remember(uiState.results) { uiState.results.chunked(3) }
   val isUnlocked by viewModel.isUnlocked.collectAsStateWithLifecycle()
   var passwordError by remember { mutableStateOf<AdultsPasswordError?>(null) }
   // fix209 workA: subscription expired mid-session — the
@@ -684,7 +688,7 @@ fun AdultSearchScreen(
                 )
               }
             } else {
-            val rows = uiState.results.chunked(3)
+            val rows = gridRows
             itemsIndexed(
               items = rows,
               key = { _, row -> "adult_search_grid_${uiState.tab.name}_" + row.joinToString("_") { it.id.toString() } },
