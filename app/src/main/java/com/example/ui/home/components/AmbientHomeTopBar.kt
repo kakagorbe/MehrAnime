@@ -23,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -43,7 +44,9 @@ import com.example.ui.theme.LocalMehrColors
 fun AmbientHomeTopBar(
   ambientColorHex: String?,
   dominantColor: Color? = null,
-  scrollFraction: Float = 0f,
+  // fix257: passed as State so HomeScreen never reads the scroll
+  // fraction in composition; only this bar reads it.
+  scrollFraction: State<Float>,
   // 1.0.44: 2-letter IP country code ("IR", "DE", …) from the 1.0.43
   // VPN detection — shown as a tiny flag. Null until the first
   // successful detection: the bar shows nothing, never a wrong flag.
@@ -68,7 +71,7 @@ fun AmbientHomeTopBar(
 
   val animatedScrollFraction by
     animateFloatAsState(
-      targetValue = scrollFraction.coerceIn(0f, 1f),
+      targetValue = scrollFraction.value.coerceIn(0f, 1f),
       animationSpec = tween(durationMillis = 240),
       label = "ambient_header_scroll",
     )
