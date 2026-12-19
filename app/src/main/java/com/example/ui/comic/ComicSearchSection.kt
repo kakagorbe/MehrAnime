@@ -184,6 +184,8 @@ fun ComicResultsGrid(
   modifier: Modifier = Modifier,
 ) {
   val listState = rememberStableLazyListState(scrollStateKey)
+  // fix257: grid rows chunked once per item list (see SearchScreen).
+  val gridRows = remember(uiState.items) { uiState.items.chunked(3) }
   // Only a real query/filter change starts again at the top. Coming
   // back from comic details with the same filters keeps the position.
   ScrollToTopOnCriteriaChange(
@@ -265,6 +267,7 @@ fun ComicResultsGrid(
             items = uiState.items,
             keyPrefix = "comic_grid",
             onComicClick = onOpenComicDetails,
+            rows = gridRows,
           )
           if (uiState.isLoadingMore) {
             item(key = "comic_loading_more") { MehrLottieLoadingBadge() }
