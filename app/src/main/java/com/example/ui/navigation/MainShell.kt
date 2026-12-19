@@ -241,7 +241,9 @@ fun MainShell(
   // can reach it — the repository block's locals are not visible there.
   // 1.0.21: the store holds no state any more (one fixed password,
   // hash-only verification), so it takes no context.
-  val adultPasswordStore = remember { AdultPasswordStore() }
+  // fix257: appContext only feeds the failed-attempt
+  // counter/cooldown prefs inside the store.
+  val adultPasswordStore = remember { AdultPasswordStore(appContext) }
   val animeRepository =
     remember(appContext, database) {
       // 1.0.14: host rotation needs the application context once so the
