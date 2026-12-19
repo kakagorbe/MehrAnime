@@ -90,10 +90,14 @@ android {
     applicationId = "com.mehranime.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 145
+    versionCode = 146
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // fix257: the app ships fa + en only; drop every other
+    // library locale from the APK.
+    resourceConfigurations.addAll(listOf("fa", "en"))
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -175,7 +179,6 @@ dependencies {
   // Compose 1.7 — see gradle/libs.versions.toml. Only GlassBackground /
   // glassBackdropBlur use it; nothing else changes.
   implementation(libs.haze)
-  implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
@@ -197,16 +200,12 @@ dependencies {
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
   implementation(libs.jsoup)
   implementation(libs.lottie.compose)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
@@ -221,5 +220,4 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
 }
