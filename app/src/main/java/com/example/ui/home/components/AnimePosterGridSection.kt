@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -169,7 +170,7 @@ fun LazyListScope.animePosterCarouselSection(
   items: List<Anime>,
   maxItems: Int = 14,
   showEpisodeBadge: Boolean = false,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
   // 1.0.2: called once per item when its card is composed (i.e. it is
@@ -296,7 +297,7 @@ fun AnimePosterGridCard(
   sharedKey: String = "poster_${anime.id}",
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   onLongClick: (() -> Unit)? = null,
   onRemoveClick: (() -> Unit)? = null,
   // 1.0.20 (Library): watched-episodes / total-episodes fraction (0f..1f)
