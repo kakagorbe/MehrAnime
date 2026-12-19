@@ -11,15 +11,9 @@
 -keep class kotlin.Metadata { *; }
 -dontwarn kotlinx.coroutines.**
 
-# Retrofit & OkHttp
+# OkHttp (Retrofit/Moshi removed in fix257 — no keeps for them)
 -keepattributes RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations
--keepclassmembers,allowshrinking,allowobfuscation interface * {
-    @retrofit2.http.* <methods>;
-}
--keep,allowobfuscation,allowshrinking interface retrofit2.Call
--keep,allowobfuscation,allowshrinking class retrofit2.Response
 -keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
--dontwarn retrofit2.Platform$Java8
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn javax.annotation.**
@@ -27,16 +21,9 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
-# Moshi & Codegen / Reflection DTOs
+# AniList DTOs (kept as before; only the Moshi rules went in fix257)
 -keep class com.example.data.remote.anilist.** { *; }
 -keepclassmembers class com.example.data.remote.anilist.** { *; }
--keepclassmembers class * {
-    @com.squareup.moshi.Json <fields>;
-    @com.squareup.moshi.FromJson <methods>;
-    @com.squareup.moshi.ToJson <methods>;
-}
--keep @com.squareup.moshi.JsonClass class * { *; }
--keep class com.squareup.moshi.** { *; }
 
 # Media3 ExoPlayer & HLS
 -keep class androidx.media3.** { *; }
