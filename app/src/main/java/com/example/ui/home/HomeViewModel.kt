@@ -11,12 +11,12 @@ import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.common.VpnDetector
 import com.example.data.remote.streaming.SourceIds
 import com.example.domain.model.Anime
+import com.example.domain.model.ComicSummary
 import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.ComicRepository
 import com.example.domain.repository.LibraryRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +54,13 @@ class HomeViewModel(
   // window costs no requests).
   private var lastAdultsLoadedAtMs = 0L
   private var adultsJob: Job? = null
+  // fix257: the comics row loads in its own launch (see
+  // loadAdultsFeeds) so it lands the moment it arrives instead
+  // of after the whole video feed. The generation counter
+  // invalidates a superseded/locked load whose request returns
+  // despite cancellation.
+  private var adultsComicsJob: Job? = null
+  private var adultsLoadGeneration = 0
 
   private companion object {
     const val ADULTS_STALE_REFRESH_MS = 5L * 60L * 1000L
@@ -94,13 +101,15 @@ class HomeViewModel(
     val store = adultPasswordStore ?: return
     val status = _uiState.value.adultsStatus
     if (store.isUnlockedThisSession) {
-      if (status == AdultsStatus.IDLE && adultsJob?.isActive != true) {
+      if (status == AdultsStatus.IDLE && adultsJob?.isActive != true && adultsComicsJob?.isActive != true) {
         loadAdultsFeeds(silent = true)
       }
     } else if (status == AdultsStatus.UNLOCKED ||
       status == AdultsStatus.CHECKING
     ) {
       adultsJob?.cancel()
+      adultsComicsJob?.cancel()
+      adultsLoadGeneration++
       _uiState.update {
         it.copy(
           adultsTrending = emptyList(),
@@ -382,7 +391,7 @@ class HomeViewModel(
     syncAdultsGate()
     loadHomeFeeds(forceRefresh = true)
     if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED &&
-      adultsJob?.isActive != true
+      adultsJob?.isActive != true && adultsComicsJob?.isActive != true
     ) {
       loadAdultsFeeds(forceRefresh = true, silent = true)
     }
@@ -412,7 +421,7 @@ class HomeViewModel(
     // they are older than the page-cache TTL. Silent: the rows
     // stay on screen while the fresh ones load behind them.
     if (_uiState.value.adultsStatus == AdultsStatus.UNLOCKED &&
-      adultsJob?.isActive != true &&
+      adultsJob?.isActive != true && adultsComicsJob?.isActive != true &&
       System.currentTimeMillis() - lastAdultsLoadedAtMs >=
         ADULTS_STALE_REFRESH_MS
     ) {
@@ -607,6 +616,11 @@ class HomeViewModel(
         PasswordCheckOutcome.UNREACHABLE -> {
           _uiState.update { it.copy(adultsPasswordError = AdultsPasswordError.UNREACHABLE) }
         }
+        PasswordCheckOutcome.TOO_MANY_ATTEMPTS -> {
+          _uiState.update {
+            it.copy(adultsPasswordError = AdultsPasswordError.TOO_MANY_ATTEMPTS)
+          }
+        }
       }
     }
   }
@@ -682,15 +696,110 @@ class HomeViewModel(
     // fix212: never two adult loads at once (silent return
     // refresh vs manual tap) — the newer one wins.
     adultsJob?.cancel()
+    adultsComicsJob?.cancel()
+    val generation = ++adultsLoadGeneration
+    // fix257: shared outcome of this load. Both launches run on
+    // the main scope, so these vars are only touched sequentially.
+    // comicsOutcome null = comics still loading; videoFailed null
+    // = video feed still loading.
+    var comicsOutcome: Pair<List<ComicSummary>, Boolean>? = null
+    var videoFailed: Boolean? = null
+    fun isCurrentLoad(): Boolean =
+      generation == adultsLoadGeneration &&
+        adultPasswordStore?.isUnlockedThisSession != false
+
+    // fix257: the comics row loads in its OWN launch and lands in
+    // state the moment it arrives — before, it was async-started
+    // but only awaited after getAdultFeeds returned, so a fast
+    // comics row waited for the slowest video side. Status is
+    // never changed here except reconciling a video feed that
+    // already failed (the exact old final branches), so lock /
+    // expiry / error behaviour is unchanged: CHECKING keeps the
+    // row hidden until the partial/final unlock, a silent
+    // UNLOCKED refresh shows it at once, and a superseded or
+    // re-locked load drops its result via isCurrentLoad.
+    adultsComicsJob = viewModelScope.launch {
+      val comicsResult =
+        comicRepository?.getHomeRow(forceRefresh = forceRefresh)
+      if (!isCurrentLoad()) return@launch
+      val comics =
+        (comicsResult as? NetworkResult.Success)?.data.orEmpty()
+          .distinctBy { comic -> comic.id }
+      val comicsFailed = comicsResult is NetworkResult.Error
+      comicsOutcome = comics to comicsFailed
+      when (videoFailed) {
+        true -> {
+          // Video side already failed: settle exactly as the old
+          // combined final branch did.
+          if (silent && _uiState.value.adultsStatus ==
+            AdultsStatus.UNLOCKED
+          ) {
+            // Silent refresh failure keeps the shown rows; only a
+            // fresh comics row still lands.
+            if (comics.isNotEmpty()) {
+              lastAdultsLoadedAtMs = System.currentTimeMillis()
+              _uiState.update {
+                it.copy(
+                  adultsComics = comics,
+                  adultsComicsFailed = false,
+                )
+              }
+            }
+          } else if (comics.isNotEmpty()) {
+            // The video side is unreachable but comics loaded —
+            // unlock with the comics row and honest failure flags.
+            _uiState.update {
+              it.copy(
+                adultsHanimeFailed = true,
+                adultsSexVideoFailed = true,
+                adultsAnimation = emptyList(),
+                adultsAnimationNewest = emptyList(),
+                adultsAnimationFailed = true,
+                adultsComics = comics,
+                adultsComicsFailed = false,
+                adultsStatus = AdultsStatus.UNLOCKED,
+              )
+            }
+          } else {
+            _uiState.update {
+              it.copy(
+                adultsComicsFailed = comicsFailed,
+                adultsStatus = AdultsStatus.UNREACHABLE,
+              )
+            }
+          }
+        }
+        false -> {
+          // Video side already unlocked; the comics row lands now.
+          _uiState.update {
+            it.copy(
+              adultsComics = comics,
+              adultsComicsFailed = comicsFailed,
+            )
+          }
+        }
+        null -> {
+          // Video side still loading. A silent refresh keeps the
+          // shown row on an empty/failed comics answer until the
+          // video outcome decides (old semantics); anything else
+          // lands in state immediately.
+          if (!(silent && comics.isEmpty())) {
+            _uiState.update {
+              it.copy(
+                adultsComics = comics,
+                adultsComicsFailed = comicsFailed,
+              )
+            }
+          }
+        }
+      }
+    }
+
     adultsJob = viewModelScope.launch {
       // 1.0.43: same re-check as the probe path (cheap no-op when the
       // cache is fresh) — covers the password-entry path, where the
       // probe ran just before but the bypass must still be current.
       VpnDetector.refreshIfStale()
-      // 1.0.71: the comics row loads in parallel with the video
-      // feeds — one side failing must not hide the other.
-      val comicsDeferred =
-        async { comicRepository?.getHomeRow(forceRefresh = forceRefresh) }
       // 1.0.88: rows appear as each side lands instead of all
       // waiting for the slowest (the animation fan-out). A
       // pending side is empty + not failed, so its current row
@@ -699,7 +808,7 @@ class HomeViewModel(
         animeRepository.getAdultFeeds(
           forceRefresh = forceRefresh,
           onPartial = { partial ->
-            _uiState.update { s ->
+            if (isCurrentLoad()) _uiState.update { s ->
               val sexReady =
                 partial.sexVideoTrending.isNotEmpty() ||
                   partial.sexVideoNewest.isNotEmpty() ||
@@ -804,17 +913,15 @@ class HomeViewModel(
             }
           },
           onTitlesUpdated = { updated ->
-            onAdultTitlesUpdated(updated)
+            if (isCurrentLoad()) onAdultTitlesUpdated(updated)
           },
         )
-      val comicsResult = comicsDeferred.await()
-      val comics =
-        (comicsResult as? NetworkResult.Success)?.data.orEmpty()
-          .distinctBy { comic -> comic.id }
-      val comicsFailed = comicsResult is NetworkResult.Error
+      if (!isCurrentLoad()) return@launch
       when (result) {
         is NetworkResult.Success -> {
+          videoFailed = false
           lastAdultsLoadedAtMs = System.currentTimeMillis()
+          val outcome = comicsOutcome
           _uiState.update {
             it.copy(
               adultsTrending = result.data.trending.distinctBy { anime -> anime.id },
@@ -851,28 +958,38 @@ class HomeViewModel(
                   .distinctBy { anime -> anime.id },
                 it.adultsAnimationNewest,
               ),
-              adultsComics = comics,
-              adultsComicsFailed = comicsFailed,
+              // fix257: comics still loading -> keep the current
+              // row; the comics launch replaces it on arrival.
+              adultsComics = outcome?.first ?: it.adultsComics,
+              adultsComicsFailed = outcome?.second ?: it.adultsComicsFailed,
               adultsStatus = AdultsStatus.UNLOCKED,
             )
           }
         }
         is NetworkResult.Error -> {
-          if (silent && _uiState.value.adultsStatus ==
+          videoFailed = true
+          val outcome = comicsOutcome
+          if (outcome == null) {
+            // fix257: comics still loading — do not wait for it
+            // here and do not flash UNREACHABLE either: CHECKING
+            // (or the silent UNLOCKED rows) stays until the
+            // comics launch reconciles above, exactly where the
+            // old combined branch landed.
+          } else if (silent && _uiState.value.adultsStatus ==
             AdultsStatus.UNLOCKED
           ) {
             // fix212: a silent refresh failure keeps the shown
             // rows; only a fresh comics row still lands.
-            if (comics.isNotEmpty()) {
+            if (outcome.first.isNotEmpty()) {
               lastAdultsLoadedAtMs = System.currentTimeMillis()
               _uiState.update {
                 it.copy(
-                  adultsComics = comics,
+                  adultsComics = outcome.first,
                   adultsComicsFailed = false,
                 )
               }
             }
-          } else if (comics.isNotEmpty()) {
+          } else if (outcome.first.isNotEmpty()) {
             // The video side is unreachable but comics loaded —
             // unlock with the comics row and honest failure flags.
             _uiState.update {
@@ -882,7 +999,7 @@ class HomeViewModel(
                 adultsAnimation = emptyList(),
                 adultsAnimationNewest = emptyList(),
                 adultsAnimationFailed = true,
-                adultsComics = comics,
+                adultsComics = outcome.first,
                 adultsComicsFailed = false,
                 adultsStatus = AdultsStatus.UNLOCKED,
               )
@@ -891,7 +1008,7 @@ class HomeViewModel(
             // Silent: the section just reports unreachable, no toast.
             _uiState.update {
               it.copy(
-                adultsComicsFailed = comicsFailed,
+                adultsComicsFailed = outcome.second,
                 adultsStatus = AdultsStatus.UNREACHABLE,
               )
             }
