@@ -308,6 +308,13 @@ class AnimeRepositoryImpl(
     )
   }
 
+  /** fix263: any real row at all (featured counts too). */
+  private fun SourceHomeFeeds.hasAnyRow(): Boolean =
+    trending.isNotEmpty() || latest.isNotEmpty() ||
+      topRated.isNotEmpty() || weekly.isNotEmpty() ||
+      airing.isNotEmpty() || completed.isNotEmpty() ||
+      featured.isNotEmpty()
+
   override suspend fun getSourceHomeFeeds(
     forceRefresh: Boolean,
     onPartial: ((SourceHomeFeeds) -> Unit)?,
@@ -324,7 +331,10 @@ class AnimeRepositoryImpl(
     val client = animexApiClient
     if (client == null) {
       // fix228: no Animex wired — Bolbol rows or the old error.
-      bolbolHomeFeeds()?.let { return NetworkResult.Success(it) }
+      // fix263: an all-empty fallback is not a success either.
+      bolbolHomeFeeds()
+        ?.takeIf { it.hasAnyRow() }
+        ?.let { return NetworkResult.Success(it) }
       return NetworkResult.Error(
         NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
       )
@@ -448,7 +458,13 @@ class AnimeRepositoryImpl(
         airing = sections.airing,
         completed = sections.completed,
       )
-    if (results.all { it is NetworkResult.Success }) {
+    // fix263: Success with every row empty is a dead source
+    // wearing a success costume (200 with an empty/reshaped
+    // JSON parses to empty lists, not an Error). It must not
+    // be cached or returned as healthy, and the fallback
+    // below must still run — Amin's vc148 home stayed empty
+    // while adults loaded exactly through this hole.
+    if (results.all { it is NetworkResult.Success } && feeds.hasAnyRow()) {
       // Healthy Animex: zero fallback work, and only this full
       // result is cached (the cache comment always promised that;
       // a partial result used to be cached too, pinning its empty
@@ -466,55 +482,17 @@ class AnimeRepositoryImpl(
     if (fallback != null) {
       val merged =
         feeds.copy(
-          trending =
-            if (sections.home is NetworkResult.Error) {
-              fallback.trending
-            } else {
-              feeds.trending
-            },
-          latest =
-            if (sections.home is NetworkResult.Error) {
-              fallback.latest
-            } else {
-              feeds.latest
-            },
-          topRated =
-            if (sections.topRated is NetworkResult.Error) {
-              fallback.topRated
-            } else {
-              feeds.topRated
-            },
-          weekly =
-            if (sections.schedule is NetworkResult.Error) {
-              fallback.weekly
-            } else {
-              feeds.weekly
-            },
-          airing =
-            if (sections.airing is NetworkResult.Error) {
-              fallback.airing
-            } else {
-              feeds.airing
-            },
-          completed =
-            if (sections.completed is NetworkResult.Error) {
-              fallback.completed
-            } else {
-              feeds.completed
-            },
-          featured =
-            if (sections.home is NetworkResult.Error) {
-              fallback.featured
-            } else {
-              feeds.featured
-            },
+          // fix263: fill every EMPTY row, whether its section
+          // errored or answered Success with nothing in it.
+          trending = feeds.trending.ifEmpty { fallback.trending },
+          latest = feeds.latest.ifEmpty { fallback.latest },
+          topRated = feeds.topRated.ifEmpty { fallback.topRated },
+          weekly = feeds.weekly.ifEmpty { fallback.weekly },
+          airing = feeds.airing.ifEmpty { fallback.airing },
+          completed = feeds.completed.ifEmpty { fallback.completed },
+          featured = feeds.featured.ifEmpty { fallback.featured },
         )
-      val anyRow =
-        listOf(
-          merged.trending, merged.latest, merged.topRated,
-          merged.weekly, merged.airing, merged.completed,
-        ).any { it.isNotEmpty() }
-      if (anyRow) {
+      if (merged.hasAnyRow()) {
         onPartial?.invoke(merged)
         return NetworkResult.Success(merged)
       }
@@ -529,6 +507,13 @@ class AnimeRepositoryImpl(
     // Partial Animex success and no fallback catalog: the answered
     // rows stand, the dead rows stay empty (retry in the UI), and
     // nothing is cached so the next load retries the dead sections.
+    // fix263: but ALL rows empty is an honest error, never a
+    // silent empty success the UI cannot retry from.
+    if (!feeds.hasAnyRow()) {
+      return NetworkResult.Error(
+        NetworkFailure.SourceUnavailable("منبع پخش در دسترس نیست.")
+      )
+    }
     return NetworkResult.Success(feeds)
   }
 
@@ -627,10 +612,18 @@ class AnimeRepositoryImpl(
       // fix228: a dead Animex scan falls back to the same AND over
       // the Bolbol catalog; the fallback page is never cached under
       // the Animex key, so Animex's return is not masked.
-      return if (intersection is NetworkResult.Error) {
+      // fix263: an empty first page is dead too — try the same
+      // AND over Bolbol and only keep the empty page when Bolbol
+      // also proves nothing matches.
+      val intersectionEmpty =
+        intersection is NetworkResult.Success &&
+          intersection.data.items.isEmpty() && page <= 1
+      return if (intersection is NetworkResult.Error || intersectionEmpty) {
         bolbolBrowseResult(
           sort, status, includedGenres, excludedGenres, seasonYear, page,
-        ).takeIf { it is NetworkResult.Success } ?: intersection
+        ).takeIf {
+          it is NetworkResult.Success && it.data.items.isNotEmpty()
+        } ?: intersection
       } else {
         intersection
       }
@@ -675,8 +668,20 @@ class AnimeRepositoryImpl(
           )
         if (paged.items.isNotEmpty()) {
           storeCached(browsePageCache, browseCacheKey, paged)
+          NetworkResult.Success(paged)
+        } else if (page <= 1) {
+          // fix263: empty first page = dead source until proven
+          // otherwise; Bolbol answers the same criteria, and the
+          // empty page stands only if Bolbol matches nothing.
+          bolbolBrowseResult(
+            sort, status, includedGenres, excludedGenres, seasonYear, page,
+          ).takeIf {
+            it is NetworkResult.Success && it.data.items.isNotEmpty()
+          } ?: NetworkResult.Success(paged)
+        } else {
+          // Past page 1 an empty page is the honest end of list.
+          NetworkResult.Success(paged)
         }
-        NetworkResult.Success(paged)
       }
       // fix228: same fallback as the multi-genre path above.
       is NetworkResult.Error ->
