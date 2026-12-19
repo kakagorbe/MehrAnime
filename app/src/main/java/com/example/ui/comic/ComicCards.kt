@@ -260,8 +260,12 @@ fun LazyListScope.comicGridRows(
   items: List<ComicSummary>,
   keyPrefix: String,
   onComicClick: (ComicSummary) -> Unit,
+  // fix257: callers in composition pass remember(items)-chunked
+  // rows; this LazyListScope block is not a @Composable context,
+  // so remember() cannot live here. Null keeps the old behaviour.
+  rows: List<List<ComicSummary>>? = null,
 ) {
-  val rows = items.chunked(3)
+  val rows = rows ?: items.chunked(3)
   itemsIndexed(
     items = rows,
     key = { _, row -> keyPrefix + "_" + row.joinToString("_") { it.id } },
