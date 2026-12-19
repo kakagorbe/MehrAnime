@@ -35,16 +35,16 @@ object NetworkModule {
    */
   private val streamingOkHttpClientInstance: OkHttpClient by lazy {
     OkHttpClient.Builder()
-      // fix257: the shared lane gets 10 requests per host
-      // (OkHttp's default is 5): one resolve/search round
-      // fans out to several same-host calls (and every adult
-      // call lands on the one current worker host), so 5 was
-      // queueing healthy work behind itself. Total stays at
-      // OkHttp's default 64; images keep their own lane.
+      // fix262: back to OkHttp's default 5 requests per host
+      // on the shared lane. fix257 raised it to 10, but every
+      // adult call lands on the one current worker host, so
+      // 10 simultaneous same-host calls could trip 429s and
+      // kill list loading; 5 was the proven value. Total
+      // stays 64; images keep their own 16/host lane below.
       .dispatcher(
         Dispatcher().apply {
           maxRequests = 64
-          maxRequestsPerHost = 10
+          maxRequestsPerHost = 5
         }
       )
       .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
