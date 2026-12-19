@@ -1,6 +1,7 @@
 package com.example.data.remote.common
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import com.example.data.remote.streaming.StreamingSource
 import java.io.IOException
@@ -355,6 +356,19 @@ object AdultWorkerManager {
   @Volatile private var current: String? = null
   @Volatile private var servedAdultRequest = false
 
+  // fix257: in-memory cooldown per worker (address -> elapsed
+  // realtime ms when it may be tried first again). A worker
+  // that just failed (network error / 5xx / 429 / blocked
+  // shell) goes to the END of the order for COOLDOWN_MS
+  // instead of being retried first on every request; when
+  // every worker is cooling down the plain order is used, so
+  // a request is never blocked by the cooldown itself. A
+  // success clears the worker's cooldown at once. Nothing is
+  // persisted and nothing here reaches the UI (no worker
+  // name/number is ever shown).
+  private val cooldownUntilMs = mutableMapOf<String, Long>()
+  private const val COOLDOWN_MS = 90_000L
+
   /** True while a VPN is on (non-Iranian IP): worker off, direct. */
   @Volatile var bypassActive: Boolean = false
     private set
@@ -451,6 +465,9 @@ object AdultWorkerManager {
 
   private fun applyListLocked(list: List<String>, repick: Boolean) {
     workers = list
+    // fix257: cooldowns for workers no longer in the list die
+    // with the old list.
+    cooldownUntilMs.keys.retainAll(list.toSet())
     current =
       when {
         list.isEmpty() -> null
@@ -511,7 +528,21 @@ object AdultWorkerManager {
     synchronized(lock) {
       val cur = current
       if (cur == null || workers.isEmpty()) return emptyList()
-      return listOf(cur) + workers.filter { it != cur }
+      val plain = listOf(cur) + workers.filter { it != cur }
+      // fix257: cooling-down workers last (relative order
+      // kept); all cooling down = plain order, never empty.
+      val now = SystemClock.elapsedRealtime()
+      val ready = plain.filter { (cooldownUntilMs[it] ?: 0L) <= now }
+      if (ready.isEmpty() || ready.size == plain.size) return plain
+      return ready + plain.filter { it !in ready }
+    }
+  }
+
+  /** fix257: [worker] just failed; deprioritise it for a while. */
+  fun markCooldown(worker: String) {
+    synchronized(lock) {
+      cooldownUntilMs[worker] =
+        SystemClock.elapsedRealtime() + COOLDOWN_MS
     }
   }
 
@@ -519,6 +550,8 @@ object AdultWorkerManager {
   fun promote(worker: String) {
     synchronized(lock) {
       servedAdultRequest = true
+      // fix257: a worker that just answered is healthy again.
+      cooldownUntilMs.remove(worker)
       if (worker in workers) current = worker
       _statusFlow.value = AdultWorkerStatus(current != null, workers.size)
     }
@@ -534,10 +567,16 @@ object AdultWorkerManager {
     withContext(Dispatchers.IO) {
       refreshListBlocking()
       val candidates =
-        synchronized(lock) { workers.filter { it != current }.shuffled() }
+        synchronized(lock) {
+          // fix257: cooling-down workers are health-checked last.
+          val now = SystemClock.elapsedRealtime()
+          workers.filter { it != current }.shuffled()
+            .sortedBy { if ((cooldownUntilMs[it] ?: 0L) > now) 1 else 0 }
+        }
       for (candidate in candidates) {
         if (healthOk(candidate)) {
           synchronized(lock) {
+            cooldownUntilMs.remove(candidate)
             current = candidate
             _statusFlow.value = AdultWorkerStatus(true, workers.size)
           }
@@ -602,15 +641,24 @@ class AdultWorkerInterceptor : Interceptor {
           .build()
       try {
         val response = chain.proceed(wrapped)
-        if (response.code in 500..599 && !last && retryableBody &&
-          !chain.call().isCanceled()
+        // fix257: 429 falls over to the next worker exactly
+        // like 5xx (a rate-limited worker must not sink the
+        // request while another worker can serve it). The
+        // failed worker also cools down, so following requests
+        // try a healthy worker first; the last worker's answer
+        // is still returned as-is, cooldown or not.
+        if ((response.code in 500..599 || response.code == 429) &&
+          retryableBody && !chain.call().isCanceled()
         ) {
-          DiagLogger.log(
-            "WORKER",
-            "worker 5xx host=${request.url.host} code=${response.code}, next worker",
-          )
-          response.close()
-          continue
+          AdultWorkerManager.markCooldown(worker)
+          if (!last) {
+            DiagLogger.log(
+              "WORKER",
+              "worker ${response.code} host=${request.url.host}, next worker",
+            )
+            response.close()
+            continue
+          }
         }
         // fix238: a 200 can still be a dead end — one Worker
         // serves Pornhub/Tube8/Thumbzilla as an empty shell
@@ -623,6 +671,8 @@ class AdultWorkerInterceptor : Interceptor {
         if (!last && retryableBody && !chain.call().isCanceled() &&
           looksLikeBlockedShell(response)
         ) {
+          // fix257: a blocked-shell worker cools down too.
+          AdultWorkerManager.markCooldown(worker)
           DiagLogger.log(
             "WORKER",
             "worker shell host=${request.url.host} code=${response.code}, next worker",
@@ -630,10 +680,22 @@ class AdultWorkerInterceptor : Interceptor {
           response.close()
           continue
         }
-        AdultWorkerManager.promote(worker)
+        // fix257: a last-worker's 5xx/429 is returned as-is
+        // but must not promote (promote clears the cooldown
+        // just marked above and would crown a failing worker
+        // as current).
+        if (response.code !in 500..599 && response.code != 429) {
+          AdultWorkerManager.promote(worker)
+        }
         return unwrapResponse(response)
       } catch (e: IOException) {
         lastError = e
+        // fix257: network/timeout failure cools this worker
+        // down (unless the caller cancelled — that says
+        // nothing about the worker's health).
+        if (!chain.call().isCanceled()) {
+          AdultWorkerManager.markCooldown(worker)
+        }
         if (last || !retryableBody || chain.call().isCanceled()) throw e
         DiagLogger.log(
           "WORKER",
