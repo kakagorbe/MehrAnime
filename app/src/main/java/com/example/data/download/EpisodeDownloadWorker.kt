@@ -22,6 +22,7 @@ import com.example.data.local.SettingsDataStoreRepository
 import com.example.data.local.db.MehrAnimeDatabase
 import com.example.data.remote.common.AdultHosts
 import com.example.data.remote.common.AdultProxyBackup
+import com.example.data.remote.common.HttpStatusException
 import com.example.data.remote.common.NetworkModule
 import com.example.data.remote.common.executeCancellable
 import com.example.data.remote.common.fetchTextCancellable
@@ -32,6 +33,7 @@ import com.example.domain.model.DownloadLocation
 import com.example.domain.model.DownloadStatus
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -67,11 +69,23 @@ class EpisodeDownloadWorker(
   // now run through fetchTextCancellable/executeCancellable, so stopping
   // (pause/delete) cancels the in-flight call immediately, and the
   // isStopped checks in the download loops still guard the body reads.
+  // fix257: that 300s cap stays for HLS playlists/segments only. A
+  // direct file can legitimately take far longer than 5 minutes on a
+  // slow leg, so the direct lane below drops the call cap entirely
+  // (0 = disabled, like the player) and relies on the 90s read
+  // timeout to kill a truly stalled connection. Both lanes are
+  // newBuilder() copies of the streaming client, so the adult
+  // worker/proxy routing is inherited unchanged on each.
   private val okHttpClient: OkHttpClient =
     NetworkModule.provideStreamingOkHttpClient()
       .newBuilder()
       .readTimeout(90, TimeUnit.SECONDS)
       .callTimeout(300, TimeUnit.SECONDS)
+      .build()
+  private val directOkHttpClient: OkHttpClient =
+    okHttpClient.newBuilder()
+      .readTimeout(90, TimeUnit.SECONDS)
+      .callTimeout(0, TimeUnit.SECONDS)
       .build()
 
   override suspend fun doWork(): Result =
@@ -390,6 +404,32 @@ class EpisodeDownloadWorker(
           // keeps a retry after a user pause from re-downloading.
           return@withContext Result.retry()
         }
+        // fix257: a transient failure (network drop, timeout,
+        // 408/429/5xx, truncated body) is not a failed download:
+        // the row stays DOWNLOADING (queue head, partial file
+        // kept) and WorkManager retries with its exponential
+        // backoff, up to MAX_TRANSIENT_ATTEMPTS attempts in
+        // total. No queue pump here — the head has not given up
+        // its turn, so the one-at-a-time queue is preserved.
+        // Permanent failures (403/404 and other 4xx, encrypted
+        // HLS, DASH, empty playlist/body) fall through to FAILED.
+        if (isTransientFailure(e) &&
+          runAttemptCount < MAX_TRANSIENT_ATTEMPTS - 1
+        ) {
+          val latest = downloadDao.getById(downloadId)
+          if (latest != null &&
+            latest.status == DownloadStatus.DOWNLOADING.raw
+          ) {
+            // Fresh timestamp for the stale-row checks while
+            // the backoff runs (the work itself stays ENQUEUED,
+            // so the pump sees live work and does not replace it).
+            runCatching { downloadDao.touchIfDownloading(downloadId) }
+            return@withContext Result.retry()
+          }
+          // Row was paused/deleted/re-queued under us: not ours
+          // to retry or fail any more.
+          return@withContext Result.success()
+        }
         downloadDao.updateStatus(
           id = downloadId,
           status = DownloadStatus.FAILED.raw,
@@ -417,6 +457,7 @@ class EpisodeDownloadWorker(
   ) {
     var startOffset = if (outputFile.exists()) outputFile.length().coerceAtLeast(0L) else 0L
     var retriedAfter416 = false
+    var retriedAfterRangeMismatch = false
 
     // HTTP 416 (Range Not Satisfiable) means the saved offset is no longer
     // valid for this URL: delete the partial file and retry once from byte 0
@@ -436,7 +477,9 @@ class EpisodeDownloadWorker(
       // delete) cancels the in-flight call instead of waiting for the
       // read/call timeout; the isStopped check in the read loop below
       // still guards the body copy itself.
-      okHttpClient.executeCancellable(requestBuilder.build()).use { response ->
+      // fix257: direct lane — no call cap, 90s read timeout
+      // (see directOkHttpClient); HLS keeps the 300s cap.
+      directOkHttpClient.executeCancellable(requestBuilder.build()).use { response ->
         if (response.code == 416 && !retriedAfter416) {
           retriedAfter416 = true
           outputFile.delete()
@@ -450,17 +493,58 @@ class EpisodeDownloadWorker(
         val body =
           response.body
             ?: throw IllegalStateException(applicationContext.getString(R.string.download_err_empty_body))
+        // fix257: a 206 must start exactly at the offset we
+        // asked for. Appending a range that starts anywhere
+        // else would silently corrupt the file, so a mismatch
+        // restarts once from byte 0 (like the 416 path) and a
+        // second mismatch is a transient failure for the
+        // WorkManager retry, never appended garbage. A plain
+        // 200 to a Range request keeps the old behaviour:
+        // truncate and write from 0 (appendMode stays false).
+        val contentRange = parseContentRange(response.header("Content-Range"))
+        if (response.code == 206 && contentRange != null &&
+          contentRange.first != startOffset
+        ) {
+          if (!retriedAfterRangeMismatch) {
+            retriedAfterRangeMismatch = true
+            outputFile.delete()
+            startOffset = 0L
+            retryFromZero = true
+            return@use
+          }
+          throw IOException(
+            "Content-Range start ${contentRange.first} != offset $startOffset"
+          )
+        }
         val isPartialResume = response.code == 206 && startOffset > 0L
         val appendMode = isPartialResume
         val downloadStart = if (isPartialResume) startOffset else 0L
         val contentLen = body.contentLength().coerceAtLeast(0L)
-        val totalBytes = if (contentLen > 0L) downloadStart + contentLen else 0L
+        // The range total (when the server sends one) is the
+        // true file size even when this response is chunked.
+        val rangeTotal =
+          if (response.code == 206) contentRange?.second else null
+        val totalBytes = when {
+          rangeTotal != null -> rangeTotal
+          contentLen > 0L -> downloadStart + contentLen
+          else -> 0L
+        }
+        // A declared Content-Length only counts the wire bytes
+        // when no content-encoding rewrites them in flight.
+        val expectedBodyBytes =
+          if (contentLen > 0L && response.header("Content-Encoding") == null) {
+            contentLen
+          } else {
+            0L
+          }
 
+        var downloaded = downloadStart
         body.byteStream().use { input ->
           FileOutputStream(outputFile, appendMode).use { output ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-            var downloaded = downloadStart
+            // fix257: 64 KB copy buffer (was the 8 KB default).
+            val buffer = ByteArray(64 * 1024)
             var lastDbUpdateMs = 0L
+            var lastPercent = -1
 
             while (true) {
               if (isStopped) {
@@ -471,12 +555,15 @@ class EpisodeDownloadWorker(
               output.write(buffer, 0, read)
               downloaded += read
 
+              // fix257: progress row + notification at most
+              // once a second, unless the percent moved.
+              val percent =
+                if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                else 0
               val now = System.currentTimeMillis()
-              if (now - lastDbUpdateMs >= 350L) {
+              if (now - lastDbUpdateMs >= 1_000L || percent != lastPercent) {
                 lastDbUpdateMs = now
-                val percent =
-                  if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                  else 0
+                lastPercent = percent
                 setProgress(workDataOf(KEY_PROGRESS to percent))
                 downloadDao.updateProgressIfDownloading(
                   id = downloadId,
@@ -497,6 +584,23 @@ class EpisodeDownloadWorker(
             }
             output.flush()
           }
+        }
+        // fix257: completeness — a body that ends early (or
+        // overruns) against a known total/length is a
+        // transient failure: the partial file stays and the
+        // retry resumes from its real length, instead of the
+        // truncated file being marked COMPLETED.
+        if (expectedBodyBytes > 0L &&
+          downloaded - downloadStart != expectedBodyBytes
+        ) {
+          throw IOException(
+            "Truncated body: ${downloaded - downloadStart} of $expectedBodyBytes bytes"
+          )
+        }
+        if (totalBytes > 0L && downloaded != totalBytes) {
+          throw IOException(
+            "Incomplete download: $downloaded of $totalBytes bytes"
+          )
         }
       }
       if (!retryFromZero) return
@@ -537,6 +641,8 @@ class EpisodeDownloadWorker(
       )
 
     var downloadedBytes = if (outputFile.exists()) outputFile.length() else 0L
+    var lastProgressMs = 0L
+    var lastPercent = -1
     // Next byte offset per URL for #EXT-X-BYTERANGE entries without an
     // explicit offset (they continue where the previous range for that URL ended).
     val byteRangeOffsets = mutableMapOf<String, Long>()
@@ -574,24 +680,34 @@ class EpisodeDownloadWorker(
         downloadedBytes += segmentBytes.size
         writeResumeMeta(metaFile, mediaPlaylistUrl, playlistSha, index + 1)
 
+        // fix257: resume meta above is written per segment
+        // (cheap, keeps resume exact); the progress row +
+        // notification are throttled to once a second unless
+        // the percent moved. The final COMPLETED upsert in
+        // doWork always lands, throttled or not.
         val percent = (((index + 1) * 100) / segments.size).coerceIn(0, 99)
-        val estimatedTotal =
-          ((downloadedBytes.toDouble() / (index + 1)) * segments.size).toLong().coerceAtLeast(downloadedBytes)
-        setProgress(workDataOf(KEY_PROGRESS to percent))
-        downloadDao.updateProgressIfDownloading(
-          id = downloadId,
-          downloadedBytes = downloadedBytes,
-          totalBytes = estimatedTotal,
-          progressPercent = percent,
-          status = DownloadStatus.DOWNLOADING.raw,
-          localFilePath = outputFile.absolutePath,
-        )
-        showProgressNotification(
-          downloadId = downloadId,
-          animeTitle = animeTitle,
-          episodeTitle = episodeTitle,
-          percent = percent,
-        )
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastProgressMs >= 1_000L || percent != lastPercent) {
+          lastProgressMs = nowMs
+          lastPercent = percent
+          val estimatedTotal =
+            ((downloadedBytes.toDouble() / (index + 1)) * segments.size).toLong().coerceAtLeast(downloadedBytes)
+          setProgress(workDataOf(KEY_PROGRESS to percent))
+          downloadDao.updateProgressIfDownloading(
+            id = downloadId,
+            downloadedBytes = downloadedBytes,
+            totalBytes = estimatedTotal,
+            progressPercent = percent,
+            status = DownloadStatus.DOWNLOADING.raw,
+            localFilePath = outputFile.absolutePath,
+          )
+          showProgressNotification(
+            downloadId = downloadId,
+            animeTitle = animeTitle,
+            episodeTitle = episodeTitle,
+            percent = percent,
+          )
+        }
       }
     }
 
@@ -845,7 +961,37 @@ class EpisodeDownloadWorker(
         .build()
     okHttpClient.executeCancellable(req).use { resp ->
       if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-      return resp.body?.bytes() ?: ByteArray(0)
+      val bytes = resp.body?.bytes() ?: ByteArray(0)
+      // fix257: completeness for segments/init — when the
+      // expected length is known (the BYTERANGE we asked for,
+      // else a declared Content-Length with no encoding in
+      // flight), a short/long body is a transient failure,
+      // never written into the output as a corrupt segment.
+      // A 206 whose Content-Range starts elsewhere than the
+      // requested range is rejected the same way. The resume
+      // meta has not advanced yet, so the retry refetches
+      // exactly this segment.
+      val rangeStartEnd = parseRangeHeader(range)
+      val contentRange = parseContentRange(resp.header("Content-Range"))
+      if (resp.code == 206 && rangeStartEnd != null &&
+        contentRange != null && contentRange.first != rangeStartEnd.first
+      ) {
+        throw IOException(
+          "Segment Content-Range start ${contentRange.first} != ${rangeStartEnd.first}"
+        )
+      }
+      val declared = resp.body?.contentLength()?.takeIf { it > 0L } ?: 0L
+      val expected = when {
+        rangeStartEnd != null -> rangeStartEnd.second - rangeStartEnd.first + 1
+        declared > 0L && resp.header("Content-Encoding") == null -> declared
+        else -> 0L
+      }
+      if (expected > 0L && bytes.size.toLong() != expected) {
+        throw IOException(
+          "Truncated segment: ${bytes.size} of $expected bytes"
+        )
+      }
+      return bytes
     }
   }
 
@@ -1015,7 +1161,9 @@ class EpisodeDownloadWorker(
       okHttpClient.executeCancellable(request).use { response ->
         if (!response.isSuccessful) return null
         val body = response.body ?: return null
-        target.outputStream().use { out -> body.byteStream().copyTo(out) }
+        target.outputStream().use { out ->
+          body.byteStream().copyTo(out, 64 * 1024)
+        }
       }
       target.takeIf { it.exists() && it.length() > 0 }
     }.getOrNull()
@@ -1105,10 +1253,64 @@ class EpisodeDownloadWorker(
     NotificationManagerCompat.from(applicationContext).notify(notificationId, notification)
   }
 
+  /**
+   * fix257: parses `Content-Range: bytes <start>-<end>/<total>`
+   * (total may be `*`). Returns (start, total?) or null when the
+   * header is absent/malformed — an unparseable header never
+   * blocks a download by itself.
+   */
+  private fun parseContentRange(header: String?): Pair<Long, Long?>? {
+    if (header.isNullOrBlank()) return null
+    val match = CONTENT_RANGE_REGEX.find(header.trim()) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val total = match.groupValues[3].toLongOrNull()?.takeIf { it > 0L }
+    return start to total
+  }
+
+  /** Parses a `Range: bytes=<start>-<end>` value we built ourselves. */
+  private fun parseRangeHeader(range: String?): Pair<Long, Long>? {
+    if (range.isNullOrBlank()) return null
+    val match = RANGE_REGEX.find(range.trim()) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].toLongOrNull() ?: return null
+    return if (end >= start) start to end else null
+  }
+
+  /**
+   * fix257: transient = worth a WorkManager retry. Network
+   * drops/timeouts ([IOException], incl. the truncated-body
+   * and Content-Range checks above) and HTTP 408/429/5xx
+   * (however they were thrown: [HttpStatusException] from the
+   * playlist fetch, or the "HTTP <code>" IllegalState from the
+   * direct/segment paths). Everything else — 403/404 and other
+   * 4xx, encrypted HLS, DASH, no segments, empty body — is
+   * permanent and fails the row at once.
+   */
+  private fun isTransientFailure(e: Exception): Boolean {
+    val httpCode = when (e) {
+      is HttpStatusException -> e.code
+      else -> HTTP_CODE_REGEX.find(e.message.orEmpty())
+        ?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+    if (httpCode != null) {
+      return httpCode == 408 || httpCode == 429 || httpCode in 500..599
+    }
+    return e is IOException
+  }
+
   companion object {
     const val KEY_DOWNLOAD_ID = "key_download_id"
     const val KEY_PROGRESS = "key_progress"
     private const val CHANNEL_ID = "mehr_anime_downloads"
+
+    // fix257: total attempts (first try + retries) for a
+    // transient failure before the row is marked FAILED.
+    private const val MAX_TRANSIENT_ATTEMPTS = 5
+    private val CONTENT_RANGE_REGEX =
+      Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+    private val RANGE_REGEX =
+      Regex("""bytes=(\d+)-(\d+)""", RegexOption.IGNORE_CASE)
+    private val HTTP_CODE_REGEX = Regex("""HTTP (\d{3})""")
 
     // Fail-fast error for encrypted HLS playlists (see
     // R.string.download_err_hls_encrypted): real AES-128/CBC decryption is
