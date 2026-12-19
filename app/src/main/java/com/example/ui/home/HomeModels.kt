@@ -228,4 +228,7 @@ enum class AdultsPasswordError {
   WRONG,
   SUBSCRIPTION_INVALID,
   UNREACHABLE,
+
+  /** fix257: too many failed attempts; wait out the cooldown. */
+  TOO_MANY_ATTEMPTS,
 }
