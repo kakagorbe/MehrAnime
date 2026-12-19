@@ -1,6 +1,7 @@
 package com.example.data.remote.adult
 
 import android.util.Base64
+import com.example.data.remote.anilist.CoilImageConfig
 import com.example.data.remote.common.AdultContentBlacklist
 import com.example.data.remote.common.AdultHosts
 import com.example.data.remote.common.HttpStatusException
@@ -33,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -350,6 +352,7 @@ class AnimationApiClient(
     page: Int,
     hasMore: Boolean,
   ) {
+    if (CoilImageConfig.isDataSaverEnabled) return
     if (!hasMore || selected.isNotEmpty()) return
     val key = pageCacheKey(query, selected, page + 1)
     if (cachedPage(key) != null) return
@@ -400,8 +403,7 @@ class AnimationApiClient(
           // pass: free fixes (session title cache included)
           // apply now, every still-weak title keeps
           // strengthening behind the shown cards.
-          val shown = cheapTitles(cached.items)
-          val shownNewest = cheapTitles(cached.newest)
+          val (shown, shownNewest) = withContext(Dispatchers.Default) { cheapTitles(cached.items) to cheapTitles(cached.newest) }
           launchTitleFetches(shown + shownNewest, onTitlesUpdated)
           launchPosterFetches(shown + shownNewest, onTitlesUpdated)
           val refreshed =
@@ -535,29 +537,14 @@ class AnimationApiClient(
                       emptyList()
                     }
                   }
-                val snapshotMerged =
-                  mergePages(
-                    lists = snapshotLists,
-                    query = query,
-                    aiSelected =
-                      cleanSelected.any { it.key == "ai-generated" },
-                  )
-                if (snapshotMerged.isNotEmpty()) {
-                  onPartial(
-                    AnimationPage(
-                      items =
-                        cheapTitles(snapshotMerged)
-                          .take(MAX_MERGED_PAGE_ITEMS),
-                      hasMore = true,
-                      newest =
-                        cheapTitles(
-                          newestFreshItems(
-                            snapshotLists, query, cleanSelected,
-                            channels, safePage,
+                val snapshotPage = withContext(Dispatchers.Default) {
+                    val snapshotMerged = mergePages(lists = snapshotLists, query = query, aiSelected = cleanSelected.any { it.key == "ai-generated" })
+                    if (snapshotMerged.isEmpty()) { null
+                    } else { AnimationPage(items = cheapTitles(snapshotMerged).take(MAX_MERGED_PAGE_ITEMS), hasMore = true,
+                        newest = cheapTitles(newestFreshItems(snapshotLists, query, cleanSelected, channels, safePage),
                           ),
-                        ),
-                    ),
-                  )
+                      ) } }
+                if (snapshotPage != null) { onPartial(snapshotPage)
                 }
               }
             }
@@ -582,25 +569,13 @@ class AnimationApiClient(
       if (pages.all { it.failed }) {
         return NetworkResult.Error(NetworkFailure.SourceUnavailable())
       }
-      val merged =
-        mergePages(
-          lists = pages.map { it.items },
-          query = query,
-          aiSelected = cleanSelected.any { it.key == "ai-generated" },
-        )
       // Free title fixes over the whole merge first (a
       // blocked slug still drops its card and the page
       // backfills), cap to the shown page, then EVERY weak
       // title left on it strengthens in the background.
-      val shown =
-        cheapTitles(merged).take(MAX_MERGED_PAGE_ITEMS)
-      val shownNewest =
-        cheapTitles(
-          newestFreshItems(
-            pages.map { it.items }, query, cleanSelected,
-            channels, safePage,
-          ),
-        )
+      val (shown, shownNewest) = withContext(Dispatchers.Default) {
+          val merged = mergePages(lists = pages.map { it.items }, query = query, aiSelected = cleanSelected.any { it.key == "ai-generated" })
+          cheapTitles(merged).take(MAX_MERGED_PAGE_ITEMS) to cheapTitles(newestFreshItems(pages.map { it.items }, query, cleanSelected, channels, safePage)) }
       launchTitleFetches(shown + shownNewest, onTitlesUpdated)
       launchPosterFetches(shown + shownNewest, onTitlesUpdated)
       val resultPage =
@@ -1166,9 +1141,11 @@ class AnimationApiClient(
       }
     }
     // fix236: typed search — relevance, then freshness.
+    val nq = TitleNormalizer.normalizeSearchText(query)
     return TitleNormalizer.rankByRelevanceThenFreshness(
       out,
-      score = { TitleNormalizer.score(query, it.title) },
+      score = { TitleNormalizer.scoreNormalized(normalizedQuery = nq, normalizedTitle = TitleNormalizer.normalizeSearchText(it.title), rawQuery = query,
+          rawTitle = it.title) },
       dateEpochSec = { it.publishedAtUnix },
     )
   }
