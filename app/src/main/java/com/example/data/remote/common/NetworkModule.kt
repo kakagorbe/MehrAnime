@@ -35,6 +35,18 @@ object NetworkModule {
    */
   private val streamingOkHttpClientInstance: OkHttpClient by lazy {
     OkHttpClient.Builder()
+      // fix257: the shared lane gets 10 requests per host
+      // (OkHttp's default is 5): one resolve/search round
+      // fans out to several same-host calls (and every adult
+      // call lands on the one current worker host), so 5 was
+      // queueing healthy work behind itself. Total stays at
+      // OkHttp's default 64; images keep their own lane.
+      .dispatcher(
+        Dispatcher().apply {
+          maxRequests = 64
+          maxRequestsPerHost = 10
+        }
+      )
       .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
       .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
       .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -62,7 +74,7 @@ object NetworkModule {
    * 1.0.45: images get their OWN client, built from the shared one
    * (same worker interceptor + proxy selector, so routing and the VPN
    * bypass are unchanged). The shared client was starving them:
-   * ONE Dispatcher (5/host) served the feed fetches, the 4.5 MB
+   * ONE Dispatcher served the feed fetches, the 4.5 MB
    * Hanime catalog AND every poster at once, and the 60 s call
    * timeout — which starts at enqueue, so queued requests burn
    * it while waiting — killed the queued posters on a slow phone
