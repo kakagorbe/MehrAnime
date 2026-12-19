@@ -14,6 +14,11 @@ import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.ComicRepository
 import com.example.ui.home.AnimeGenreOption
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 
 /**
  * fix220: executes an [AssistantPlan] against the EXISTING search
@@ -384,12 +389,24 @@ class AssistantSearchEngine(
   // ---------- ANIMATION ----------
 
   private suspend fun searchAnimationSection(plan: AssistantPlan): Outcome {
-    val options = resolveAnimationOptions(
-      expandGenreTerms(plan.genres, AssistantSection.ANIMATION),
-    )
-    val channels = resolveChannels(plan.channels) { name ->
-      animeRepository.suggestAnimationChannels(name)
-    }
+    // fix258: vocabulary and channel resolution are independent
+    // network work; run them together, not one after the other.
+    val (options, channels) =
+      coroutineScope {
+        val optionsJob =
+          async {
+            resolveAnimationOptions(
+              expandGenreTerms(plan.genres, AssistantSection.ANIMATION),
+            )
+          }
+        val channelsJob =
+          async {
+            resolveChannels(plan.channels) { name ->
+              animeRepository.suggestAnimationChannels(name)
+            }
+          }
+        optionsJob.await() to channelsJob.await()
+      }
     val attempts =
       listOf(
         Triple(plan.query, options, channels),
@@ -459,29 +476,40 @@ class AssistantSearchEngine(
     val popular =
       runCatching { animeRepository.popularAnimationVocabulary() }
         .getOrDefault(emptyList())
-    val out = mutableListOf<AnimationVocabularyOption>()
-    for (term in terms) {
-      val fromPopular =
-        popular.firstOrNull {
-          it.key.equals(term.trim(), ignoreCase = true) ||
-            it.label.equals(term.trim(), ignoreCase = true) ||
-            it.aliases.any { alias ->
-              alias.equals(term.trim(), ignoreCase = true)
+    // fix258: each term resolves independently (vocabulary
+    // search, then live suggest); terms used to wait for each
+    // other one by one. Parallel now, term order preserved.
+    val resolved =
+      coroutineScope {
+        terms.map { term ->
+          async {
+            val fromPopular =
+              popular.firstOrNull {
+                it.key.equals(term.trim(), ignoreCase = true) ||
+                  it.label.equals(term.trim(), ignoreCase = true) ||
+                  it.aliases.any { alias ->
+                    alias.equals(term.trim(), ignoreCase = true)
+                  }
+              }
+            if (fromPopular != null) {
+              fromPopular
+            } else {
+              val found =
+                runCatching {
+                  animeRepository.searchAnimationVocabulary(term)
+                }
+                  .getOrDefault(emptyList())
+                  .ifEmpty {
+                    runCatching {
+                      animeRepository.suggestAnimationVocabulary(term)
+                    }.getOrDefault(emptyList())
+                  }
+              bestOption(term, found)
             }
-        }
-      if (fromPopular != null) {
-        out.add(fromPopular)
-        continue
-      }
-      val found =
-        runCatching { animeRepository.searchAnimationVocabulary(term) }
-          .getOrDefault(emptyList())
-          .ifEmpty {
-            runCatching { animeRepository.suggestAnimationVocabulary(term) }
-              .getOrDefault(emptyList())
           }
-      bestOption(term, found)?.let { out.add(it) }
-    }
+        }.awaitAll()
+      }
+    val out = resolved.filterNotNull()
     return out.distinctBy { it.key }
   }
 
@@ -502,23 +530,30 @@ class AssistantSearchEngine(
   // ---------- COMIC ----------
 
   private suspend fun searchComicSection(plan: AssistantPlan): Outcome {
-    val genreOptions = resolveComicOptions(
-      expandGenreTerms(plan.genres, AssistantSection.COMIC),
-    )
+    // fix258: genre and channel (artist/group/parody) resolution
+    // are independent; they run together below.
+    val genreTerms = expandGenreTerms(plan.genres, AssistantSection.COMIC)
     // fix252: channels used to be ignored for comics, so an
     // artist / group / parody ask silently became a plain
     // search. They resolve onto the vocabulary dimensions of
     // the same names and ride filters.genres exactly like the
     // comic search screen's dimension picks.
-    val channelOptions =
-      resolveComicOptions(
-        plan.channels,
-        setOf(
-          ComicTagGroup.ARTIST,
-          ComicTagGroup.GROUP,
-          ComicTagGroup.PARODY,
-        ),
-      )
+    val (genreOptions, channelOptions) =
+      coroutineScope {
+        val genreJob = async { resolveComicOptions(genreTerms) }
+        val channelJob =
+          async {
+            resolveComicOptions(
+              plan.channels,
+              setOf(
+                ComicTagGroup.ARTIST,
+                ComicTagGroup.GROUP,
+                ComicTagGroup.PARODY,
+              ),
+            )
+          }
+        genreJob.await() to channelJob.await()
+      }
     val status =
       when (plan.status?.uppercase()) {
         "ONGOING", "RELEASING" -> ComicStatus.ONGOING
@@ -593,13 +628,21 @@ class AssistantSearchEngine(
         plan.excludeTitles.map { normalize(it) }.toSet()
       // fix227: an empty query keeps the source order (newest /
       // most popular); only a real query re-ranks by similarity.
+      // fix258: similarity (normalize + edit distance) was
+      // recomputed inside the sort comparator — O(n log n)
+      // times, on the main thread. Score once per card, off
+      // main; the stable sort keeps the same order.
       val ordered =
         if (plan.query.isBlank()) {
           items.filter { normalize(it.title) !in excluded }
         } else {
-          items
-            .filter { normalize(it.title) !in excluded }
-            .sortedByDescending { similarity(plan.query, it.title) }
+          withContext(Dispatchers.Default) {
+            items
+              .filter { normalize(it.title) !in excluded }
+              .map { it to similarity(plan.query, it.title) }
+              .sortedByDescending { it.second }
+              .map { it.first }
+          }
         }
       val cards =
         ordered
@@ -642,39 +685,45 @@ class AssistantSearchEngine(
     val popular =
       runCatching { comicRepository.popularVocabulary() }
         .getOrDefault(emptyList())
-    val out = mutableSetOf<ComicGenreOption>()
-    for (term in terms) {
-      val t = normalize(term)
-      val fromPopular =
-        popular.firstOrNull {
-          allowed(it) &&
-            (normalize(it.key) == t || normalize(it.label) == t ||
-              it.aliases.any { alias -> normalize(alias) == t })
-        }
-      if (fromPopular != null) {
-        out.add(fromPopular)
-        continue
-      }
-      var found =
-        runCatching { comicRepository.searchVocabulary(term) }
-          .getOrDefault(emptyList())
-          .filter { allowed(it) }
-      if (found.isEmpty()) {
-        found =
-          runCatching { comicRepository.suggestVocabulary(term) }
-            .getOrDefault(emptyList())
-            .filter { allowed(it) }
-      }
-      val best =
-        found.firstOrNull { normalize(it.key) == t }
-          ?: found.firstOrNull { normalize(it.label) == t }
-          ?: found.firstOrNull { option ->
-            option.aliases.any { alias -> normalize(alias) == t }
+    // fix258: per-term resolution in parallel (see
+    // resolveAnimationOptions); term order preserved, so the
+    // resulting set is identical.
+    val resolved =
+      coroutineScope {
+        terms.map { term ->
+          async {
+            val t = normalize(term)
+            val fromPopular =
+              popular.firstOrNull {
+                allowed(it) &&
+                  (normalize(it.key) == t || normalize(it.label) == t ||
+                    it.aliases.any { alias -> normalize(alias) == t })
+              }
+            if (fromPopular != null) {
+              fromPopular
+            } else {
+              var found =
+                runCatching { comicRepository.searchVocabulary(term) }
+                  .getOrDefault(emptyList())
+                  .filter { allowed(it) }
+              if (found.isEmpty()) {
+                found =
+                  runCatching { comicRepository.suggestVocabulary(term) }
+                    .getOrDefault(emptyList())
+                    .filter { allowed(it) }
+              }
+              found.firstOrNull { normalize(it.key) == t }
+                ?: found.firstOrNull { normalize(it.label) == t }
+                ?: found.firstOrNull { option ->
+                  option.aliases.any { alias -> normalize(alias) == t }
+                }
+                ?: found.maxByOrNull { similarity(term, it.label) }
+                  ?.takeIf { similarity(term, it.label) >= 0.45 }
+            }
           }
-          ?: found.maxByOrNull { similarity(term, it.label) }
-            ?.takeIf { similarity(term, it.label) >= 0.45 }
-      if (best != null) out.add(best)
-    }
+        }.awaitAll()
+      }
+    val out = resolved.filterNotNull().toSet()
     return out
   }
 
@@ -803,18 +852,20 @@ class AssistantSearchEngine(
     suggest: suspend (String) -> List<AdultChannelOption>,
   ): Set<AdultChannelOption> {
     if (names.isEmpty()) return emptySet()
-    val out = mutableSetOf<AdultChannelOption>()
-    for (name in names) {
-      val found =
-        runCatching { suggest(name) }.getOrDefault(emptyList())
-      val best =
-        found.firstOrNull {
-          it.label.equals(name.trim(), ignoreCase = true)
-        } ?: found.maxByOrNull { similarity(name, it.label) }
-          ?.takeIf { similarity(name, it.label) >= 0.5 }
-      if (best != null) out.add(best)
+    // fix258: one live suggest per name, in parallel instead of
+    // one after another; name order preserved.
+    return coroutineScope {
+      names.map { name ->
+        async {
+          val found =
+            runCatching { suggest(name) }.getOrDefault(emptyList())
+          found.firstOrNull {
+            it.label.equals(name.trim(), ignoreCase = true)
+          } ?: found.maxByOrNull { similarity(name, it.label) }
+            ?.takeIf { similarity(name, it.label) >= 0.5 }
+        }
+      }.awaitAll().filterNotNull().toSet()
     }
-    return out
   }
 
   /** Map free model terms onto a real vocabulary, nearest wins. */
@@ -831,11 +882,14 @@ class AssistantSearchEngine(
     }.distinct()
   }
 
-  private fun rankAnime(
+  // fix258: ranking scores every title + synonym with edit
+  // distance; that CPU work now runs off the main thread.
+  // Same pool, same scores, same order.
+  private suspend fun rankAnime(
     items: List<Anime>,
     plan: AssistantPlan,
     section: AssistantSection,
-  ): List<AssistantCard> {
+  ): List<AssistantCard> = withContext(Dispatchers.Default) {
     val excluded = plan.excludeTitles.map { normalize(it) }.toSet()
     var pool =
       items.distinctBy { it.id }
@@ -858,10 +912,10 @@ class AssistantSearchEngine(
     // source order exactly; score-sorting it scrambled the
     // newest-first / popular-first list the source returned.
     if (plan.query.isBlank()) {
-      return pool
+      pool
         .take(plan.limit)
         .map { AssistantCard.AnimeCard(it, section) }
-    }
+    } else {
     val scored =
       pool.map { anime ->
         val titles =
@@ -877,7 +931,7 @@ class AssistantSearchEngine(
           }
         anime to score
       }
-    return scored
+    scored
       .sortedWith(
         compareByDescending<Pair<Anime, Double>> { it.second }
           .thenByDescending { it.first.averageScore ?: 0 }
@@ -885,6 +939,7 @@ class AssistantSearchEngine(
       )
       .take(plan.limit)
       .map { AssistantCard.AnimeCard(it.first, section) }
+    }
   }
 
   private fun isExact(plan: AssistantPlan, cards: List<AssistantCard>): Boolean {
