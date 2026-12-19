@@ -139,6 +139,14 @@ class AnimeRepositoryImpl(
     LinkedHashMap<String, Pair<Long, PagedAnimeResult>>()
   private val searchResultCache =
     LinkedHashMap<String, Pair<Long, List<Anime>>>()
+  // fix257: details cache — same shape/TTL/cap as the page caches
+  // above (freshCached/storeCached, 5 min, MAX_CACHED_PAGES=24),
+  // keyed by animeId. Only a Success carrying real episodes or
+  // real specs is stored (see isCacheableDetails); errors and
+  // bare title+poster seeds never are, so a dead source is
+  // retried on the next open instead of being remembered.
+  private val detailsCache =
+    LinkedHashMap<String, Pair<Long, Anime>>()
   internal val searchGenreCache = LinkedHashMap<Int, List<String>>()
 
   internal val borrowPosterCache =
@@ -170,6 +178,35 @@ class AnimeRepositoryImpl(
       while (cache.size > MAX_CACHED_PAGES) {
         cache.remove(cache.keys.first())
       }
+    }
+  }
+
+  /** fix257: real episodes or real specs — never a bare seed. */
+  private fun isCacheableDetails(anime: Anime): Boolean =
+    anime.episodes.isNotEmpty() ||
+      !anime.description.isNullOrBlank() ||
+      anime.genres.isNotEmpty() ||
+      anime.episodesCount != null ||
+      anime.seasonYear != null ||
+      anime.averageScore != null ||
+      anime.durationMinutes != null ||
+      anime.durationSeconds != null ||
+      anime.characters.isNotEmpty() ||
+      anime.relations.isNotEmpty() ||
+      !anime.studioName.isNullOrBlank() ||
+      !anime.uploaderName.isNullOrBlank()
+
+  /** fix257: store [anime] under the requested id when cacheable. */
+  private fun cacheDetailsIfReal(animeId: Int, anime: Anime): Anime {
+    if (isCacheableDetails(anime)) {
+      storeCached(detailsCache, animeId.toString(), anime)
+    }
+    return anime
+  }
+
+  private fun evictCachedDetails(animeId: Int) {
+    synchronized(browsePageCacheLock) {
+      detailsCache.remove(animeId.toString())
     }
   }
 
@@ -1635,9 +1672,19 @@ class AnimeRepositoryImpl(
     seedTitle: String?,
     seedTitles: List<String>,
   ): NetworkResult<Anime> {
-    // 1.0.10: dispatch on the id's source. `forceRefresh` is accepted
-    // for signature compatibility; details are fetched fresh on every
-    // call (no per-item cache in the repository).
+    // fix257: a fresh cached details answer returns at once
+    // (back-and-forth to the same page, related/similar lookups).
+    // forceRefresh bypasses the cache AND drops the old entry, so
+    // a failed forced reload cannot resurrect stale details; the
+    // fresh Success below replaces it via cacheDetailsIfReal.
+    if (forceRefresh) {
+      evictCachedDetails(animeId)
+    } else {
+      freshCached(detailsCache, animeId.toString())?.let { cached ->
+        return NetworkResult.Success(cached)
+      }
+    }
+    // 1.0.10: dispatch on the id's source.
     val kind = SourceIds.kindOf(animeId)
     val result = when (kind) {
       SourceIds.SourceKind.FILMJOO -> filmjooDetails(animeId)
@@ -1688,7 +1735,7 @@ class AnimeRepositoryImpl(
         adultResolver?.rescueAdultDetailsByTitle(animeId, knownTitle)
       if (rescued is NetworkResult.Success) {
         return NetworkResult.Success(
-          rescued.data.withRepairedPosters(),
+          cacheDetailsIfReal(animeId, rescued.data.withRepairedPosters()),
         )
       }
       return result
@@ -1707,7 +1754,9 @@ class AnimeRepositoryImpl(
       val rescued =
         rescueDetailsFromSavedTitle(animeId, kind, result, seedTitle, seedTitles)
       return if (rescued is NetworkResult.Success) {
-        NetworkResult.Success(fillEmptyNormalDetails(rescued.data))
+        NetworkResult.Success(
+          cacheDetailsIfReal(animeId, fillEmptyNormalDetails(rescued.data))
+        )
       } else {
         rescued
       }
@@ -1719,8 +1768,11 @@ class AnimeRepositoryImpl(
           kind == SourceIds.SourceKind.BOLBOL_JAN ||
           kind == SourceIds.SourceKind.LEGACY_ANILIST
       return NetworkResult.Success(
-        if (isNormal) fillEmptyNormalDetails(result.data)
-        else result.data.withRepairedPosters()
+        cacheDetailsIfReal(
+          animeId,
+          if (isNormal) fillEmptyNormalDetails(result.data)
+          else result.data.withRepairedPosters(),
+        )
       )
     }
     return result
@@ -1745,8 +1797,14 @@ class AnimeRepositoryImpl(
     anime: Anime,
     onProgress: ((DetailsRefreshSource) -> Unit)?,
     onPartial: ((Anime) -> Unit)?,
-  ): DetailsRefreshOutcome =
-    refreshDetailsInternal(anime, onProgress, onPartial)
+  ): DetailsRefreshOutcome {
+    val outcome = refreshDetailsInternal(anime, onProgress, onPartial)
+    // fix257: the manual update may have found newer episodes —
+    // the cached details must not shadow them on the next open.
+    // (Button and its three-state message are untouched.)
+    evictCachedDetails(anime.id)
+    return outcome
+  }
 
   // fix232: the episode union moved to
   // AnimeRepositoryEnrich (payload cap) with the
