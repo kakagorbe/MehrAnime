@@ -23,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -67,7 +68,7 @@ fun LazyListScope.AdultsHomeSection(
   sexVideoFullVideoTitle: String,
   // 1.0.42: "Brazzers" studio row — FreePornVideos ONLY.
   sexVideoBrazzersTitle: String,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   sharedTransitionScope: SharedTransitionScope? = null,
   animatedVisibilityScope: AnimatedVisibilityScope? = null,
   // 1.0.26d: navigation for the "مشاهده همه" header link (the pull
