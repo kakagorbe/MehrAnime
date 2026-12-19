@@ -1,5 +1,6 @@
 package com.example.data.remote.adult
 
+import com.example.data.remote.anilist.CoilImageConfig
 import com.example.data.remote.common.AdultContentBlacklist
 import com.example.data.remote.common.DiagLogger
 import com.example.data.remote.common.NetworkFailure
@@ -349,6 +350,9 @@ class SexVideoResolver(
   }
 
   private fun prefetch(key: String, block: suspend () -> Unit) {
+    // fix258: Data Saver means no speculative downloads — the
+    // next page loads when the user actually scrolls to it.
+    if (CoilImageConfig.isDataSaverEnabled) return
     if (cachedPage<Any>(key) != null) return
     val started = synchronized(pageCacheLock) { prefetching.add(key) }
     if (!started) return
