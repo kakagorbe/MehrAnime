@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,7 +53,7 @@ fun ContinueWatchingSection(
   items: List<ContinueWatchingProgress>,
   onContinueClick: (ContinueWatchingProgress) -> Unit,
   onSeeAllClick: () -> Unit,
-  parallaxOffset: ParallaxOffset = ParallaxOffset(),
+  parallaxOffset: State<ParallaxOffset> = ZeroParallaxOffsetState,
   modifier: Modifier = Modifier,
 ) {
   if (items.isEmpty()) return
@@ -91,7 +92,7 @@ fun ContinueWatchingSection(
 @Composable
 private fun ContinueWatchingCard(
   item: ContinueWatchingProgress,
-  parallaxOffset: ParallaxOffset,
+  parallaxOffset: State<ParallaxOffset>,
   onClick: () -> Unit,
 ) {
   val mehrColors = LocalMehrColors.current
