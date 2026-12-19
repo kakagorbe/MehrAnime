@@ -68,6 +68,8 @@ fun AdultsPasswordDialog(
                   AdultsPasswordError.SUBSCRIPTION_INVALID ->
                     R.string.adults_password_subscription_invalid
                   AdultsPasswordError.UNREACHABLE -> R.string.adults_password_unreachable
+                  AdultsPasswordError.TOO_MANY_ATTEMPTS ->
+                    R.string.adults_password_too_many_attempts
                 },
               ),
             color = MaterialTheme.colorScheme.error,
