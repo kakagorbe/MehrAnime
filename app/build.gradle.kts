@@ -90,7 +90,7 @@ android {
     applicationId = "com.mehranime.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 146
+    versionCode = 147
     versionName = "1.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
