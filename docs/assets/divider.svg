@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="54" viewBox="0 0 1200 54" role="img" aria-label="">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff1744"/>
+      <stop offset=".35" stop-color="#ff9100"/>
+      <stop offset=".65" stop-color="#00e5ff"/>
+      <stop offset="1" stop-color="#7c4dff"/>
+      <animate attributeName="x1" values="0;.25;0" dur="5s" repeatCount="indefinite"/>
+      <animate attributeName="x2" values="1;.75;1" dur="5s" repeatCount="indefinite"/>
+    </linearGradient>
+  </defs>
+  <path d="M0 30 C150 4 300 52 450 28 S750 4 900 28 S1125 48 1200 26" fill="none" stroke="url(#g)" stroke-width="7" stroke-linecap="round">
+    <animate attributeName="stroke-dasharray" values="0 1400;1400 0;0 1400" dur="6s" repeatCount="indefinite"/>
+  </path>
+  <circle cx="600" cy="27" r="9" fill="#ffffff" stroke="#ff1744" stroke-width="5">
+    <animate attributeName="r" values="7;11;7" dur="2.4s" repeatCount="indefinite"/>
+  </circle>
+</svg>
