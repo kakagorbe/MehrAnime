@@ -6,6 +6,7 @@ import com.example.data.local.db.dao.ComicContinueReadingDao
 import com.example.data.local.db.dao.ComicDownloadDao
 import com.example.data.local.db.entity.ComicChapterProgressEntity
 import com.example.data.local.db.entity.ComicContinueReadingEntity
+import com.example.data.remote.anilist.CoilImageConfig
 import com.example.data.remote.comic.ComicSourceClient
 import com.example.data.remote.comic.ComicVocabulary
 import com.example.data.remote.comic.comicIdOf
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -165,6 +167,9 @@ class ComicRepositoryImpl(
   }
 
   private fun prefetchNextPage(filters: ComicFilters, page: Int) {
+    // fix258: Data Saver means no speculative downloads — the
+    // next page loads when the user actually scrolls to it.
+    if (CoilImageConfig.isDataSaverEnabled) return
     val key = pageCacheKey(filters, page + 1)
     if (cachedPage(key) != null) return
     val started = synchronized(pageCacheLock) { prefetching.add(key) }
@@ -345,55 +350,60 @@ class ComicRepositoryImpl(
     // source page (freshness evidence for dateless cards) and
     // round-robin display index (the old order, kept for
     // popular / typed-query pages and as the final tiebreak).
-    val perSource =
-      successPages.map { (client, archive, pageData) ->
-        // fix218: a card with no cover or no title is a black
-        // card — drop it here, once, for every source, before
-        // dedupe (so a covered same-title copy from another
-        // source survives). hasMore below still comes from the
-        // raw pages, so paging never stalls on a dropped card.
-        // fix252: a card whose id does not route back to its
-        // own source (blank / unknown prefix / mismatched
-        // sourceKey) drops here too — it used to render and
-        // its click could only ever NotFound.
-        pageData.items
-          .filter {
-            !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() &&
-              hasValidComicId(it)
-          }
-          .mapIndexed { position, item ->
-            ComicCandidate(
-              item = item,
-              client = client,
-              provenByConstruction =
-                archive || client.kind == ComicSourceKind.MANHWA18,
-              priority = clients.indexOf(client),
-              sourcePosition = position,
-              displayIndex = Int.MAX_VALUE,
-            )
-          }
-      }
-    val displayIndexById =
-      interleave(perSource)
-        .distinctBy { it.item.id }
-        .mapIndexed { index, candidate -> candidate.item.id to index }
-        .toMap()
-    // Chain order from here on: grouping, multi-genre proof
-    // attempts and dedupe all meet the highest-priority copy
-    // of a work first. Display order is decided at the end.
+    // fix258: interleave + dedupe-by-id + priority sort over
+    // every source page is pure CPU work; off the main thread.
+    // Same candidates, same order.
     val candidates =
-      perSource.flatten()
-        .map { candidate ->
-          candidate.copy(
-            displayIndex =
-              displayIndexById[candidate.item.id] ?: Int.MAX_VALUE
-          )
-        }
-        .distinctBy { it.item.id }
-        .sortedWith(
-          compareBy<ComicCandidate> { it.priority }
-            .thenBy { it.sourcePosition }
-        )
+      withContext(Dispatchers.Default) {
+        val perSource =
+          successPages.map { (client, archive, pageData) ->
+            // fix218: a card with no cover or no title is a black
+            // card — drop it here, once, for every source, before
+            // dedupe (so a covered same-title copy from another
+            // source survives). hasMore below still comes from the
+            // raw pages, so paging never stalls on a dropped card.
+            // fix252: a card whose id does not route back to its
+            // own source (blank / unknown prefix / mismatched
+            // sourceKey) drops here too — it used to render and
+            // its click could only ever NotFound.
+            pageData.items
+              .filter {
+                !it.coverUrl.isNullOrBlank() && it.title.isNotBlank() &&
+                  hasValidComicId(it)
+              }
+              .mapIndexed { position, item ->
+                ComicCandidate(
+                  item = item,
+                  client = client,
+                  provenByConstruction =
+                    archive || client.kind == ComicSourceKind.MANHWA18,
+                  priority = clients.indexOf(client),
+                  sourcePosition = position,
+                  displayIndex = Int.MAX_VALUE,
+                )
+              }
+          }
+        val displayIndexById =
+          interleave(perSource)
+            .distinctBy { it.item.id }
+            .mapIndexed { index, candidate -> candidate.item.id to index }
+            .toMap()
+        // Chain order from here on: grouping, multi-genre proof
+        // attempts and dedupe all meet the highest-priority copy
+        // of a work first. Display order is decided at the end.
+          perSource.flatten()
+            .map { candidate ->
+              candidate.copy(
+                displayIndex =
+                  displayIndexById[candidate.item.id] ?: Int.MAX_VALUE
+              )
+            }
+            .distinctBy { it.item.id }
+            .sortedWith(
+              compareBy<ComicCandidate> { it.priority }
+                .thenBy { it.sourcePosition }
+            )
+      }
     // fix215: verify the multi-genre AND before title dedupe, so
     // a same-title group keeps its first PROVEN copy instead of
     // whichever copy happened to merge first.
@@ -421,9 +431,12 @@ class ComicRepositoryImpl(
     // order, at zero extra requests. Multi-genre pages
     // already collapsed each group inside verification,
     // where only cheaply-proven copies donate covers.
-    val mergedResult =
-      verification ?: dedupeWithCoverFallbacks(candidates)
-    val merged = orderMerged(mergedResult, candidates, filters)
+    // fix258: title dedupe + final ordering off main too.
+    val (mergedResult, merged) =
+      withContext(Dispatchers.Default) {
+        val result = verification ?: dedupeWithCoverFallbacks(candidates)
+        result to orderMerged(result, candidates, filters)
+      }
     val resultPage =
       ComicListPage(
         items = merged,
@@ -548,9 +561,20 @@ class ComicRepositoryImpl(
     if (filters.query.isNotBlank()) {
       // fix236: typed search — relevance band first, then
       // freshness (newest copy date); round-robin tiebreak.
+      // fix258: normalize the query once, not per card.
+      val normalizedQuery =
+        TitleNormalizer.normalizeSearchText(filters.query)
       return TitleNormalizer.rankByRelevanceThenFreshness(
         result.items.sortedBy { keyOf(it).displayIndex },
-        score = { TitleNormalizer.score(filters.query, it.title) },
+        score = {
+          TitleNormalizer.scoreNormalized(
+            normalizedQuery = normalizedQuery,
+            normalizedTitle =
+              TitleNormalizer.normalizeSearchText(it.title),
+            rawQuery = filters.query,
+            rawTitle = it.title,
+          )
+        },
         dateEpochSec = { keyOf(it).dateEpochSec },
       )
     }
