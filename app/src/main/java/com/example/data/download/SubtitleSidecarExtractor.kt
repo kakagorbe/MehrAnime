@@ -106,6 +106,16 @@ private const val MAX_TOTAL_CUES = 5000
 /** Display length of the last cue, which has no following cue to end it. */
 private const val LAST_CUE_DURATION_MS = 4000L
 
+/**
+ * fix257: longest a cue may stay on screen. A cue ends at the
+ * next cue's start, but across a long pause (scene change,
+ * opening, silence) that left one line stuck for tens of
+ * seconds; the end is now min(next start, start + this cap).
+ * 7s keeps genuinely long dialogue lines whole while cutting
+ * the stuck-across-a-pause case.
+ */
+private const val MAX_CUE_DURATION_MS = 7000L
+
 /** Track MIME types whose samples are plain subtitle text. */
 private val SUBTITLE_MIME_TYPES =
   setOf("text/x-subrip", "text/x-ssa", "text/vtt", "application/x-subrip")
@@ -347,7 +357,9 @@ fun findPersianSubtitleTrack(video: File): Int? {
  * Extracts the Persian subtitle track of [video] to "<stem>.srt" next
  * to it and returns the sidecar file — or null when the file has no
  * Persian track, has no readable cues, or anything fails. A cue ends
- * where the next one starts; the last cue runs 4 seconds. Never throws.
+ * where the next one starts, capped at [MAX_CUE_DURATION_MS] so a
+ * line never sticks across a long pause; the last cue runs
+ * 4 seconds. Never throws.
  */
 fun extractPersianSidecar(video: File): File? {
   if (!video.exists() || !video.isFile) return null
@@ -364,8 +376,14 @@ fun extractPersianSidecar(video: File): File? {
       for ((index, sample) in sorted.withIndex()) {
         val startMs = sample.first / 1_000
         val endMs =
-          if (index + 1 < sorted.size) sorted[index + 1].first / 1_000
-          else startMs + LAST_CUE_DURATION_MS
+          if (index + 1 < sorted.size) {
+            minOf(
+              sorted[index + 1].first / 1_000,
+              startMs + MAX_CUE_DURATION_MS,
+            )
+          } else {
+            startMs + LAST_CUE_DURATION_MS
+          }
         val text = stripSubtitleTags(stripDialoguePrefix(sample.second))
         if (text.isBlank()) continue
         if (endMs <= startMs) continue
