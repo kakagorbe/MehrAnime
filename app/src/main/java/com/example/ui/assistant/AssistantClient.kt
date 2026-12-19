@@ -71,7 +71,7 @@ class AssistantClient(
     val bases =
       AdultPasswordStore.SUBSCRIPTION_URLS
         .map { it.trim().trimEnd('/') }
-        .filter { it.startsWith("https://") || it.startsWith("http://") }
+        .filter { it.startsWith("https://") } // fix257: HTTPS only
         .distinct()
     if (bases.isEmpty()) return Outcome.NotActivated
     var sawNotActivated = false
