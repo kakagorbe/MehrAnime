@@ -115,7 +115,11 @@ class HentaiReadComicClient(
           items = items,
           hasMore = items.isNotEmpty() && hasNextPage(html, page),
         )
-      putCache(searchCache, url, listPage)
+      // fix266: an empty page (blocked shell) is never
+      // cached, so the next attempt reaches the network.
+      if (listPage.items.isNotEmpty()) {
+        putCache(searchCache, url, listPage)
+      }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
@@ -232,7 +236,13 @@ class HentaiReadComicClient(
     cached(detailsCache, sourceKey)?.let { return it }
     val html = okHttpClient.fetchComicHtml("$BASE/hentai/$sourceKey")
     val parsed = parseDetails(html, sourceKey)
-    putCache(detailsCache, sourceKey, parsed)
+    // fix266: shell details (no real title/pages) stay
+    // uncached so a retry can reach the network.
+    if (parsed.details.summary.title.isNotBlank() &&
+        ((parsed.details.summary.pageCount ?: 0) > 0 ||
+          !parsed.readerUrl.isNullOrBlank())) {
+      putCache(detailsCache, sourceKey, parsed)
+    }
     return parsed
   }
 
