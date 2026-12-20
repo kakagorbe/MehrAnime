@@ -162,7 +162,9 @@ class HanimeApiClient(
     val startMs = System.currentTimeMillis()
     if (!forceRefresh) {
       val now = System.currentTimeMillis()
-      val memory = inMemoryCatalog
+      // fix266: an empty catalog is a blocked shell, never a
+      // cache hit — treat it as no cache at all.
+      val memory = inMemoryCatalog?.takeIf { it.isNotEmpty() }
       if (memory != null && now - inMemoryCatalogAtMs < CATALOG_TTL_MS) {
         DiagLogger.log("FEED", "source=HANIME result=CACHE n=${memory.size} ms=${System.currentTimeMillis() - startMs}")
         return NetworkResult.Success(memory, fromCache = true)
@@ -207,6 +209,14 @@ class HanimeApiClient(
           .build()
       val body = fetchCatalogBody(request)
       val items = parseCatalogJson(body)
+      if (items.isEmpty()) {
+        // fix266: a 200 with no data is a blocked shell. It is
+        // never cached (memory or disk, so a healthy disk cache
+        // is not overwritten) and answers Error so the WP
+        // fallback and the next attempt can run.
+        DiagLogger.log("FEED", "source=HANIME result=EMPTY ms=${System.currentTimeMillis() - startMs}")
+        return NetworkResult.Error(NetworkFailure.SourceUnavailable())
+      }
       DiagLogger.log("FEED", "source=HANIME result=OK n=${items.size} ms=${System.currentTimeMillis() - startMs}")
       inMemoryCatalog = items
       inMemoryCatalogAtMs = System.currentTimeMillis()
@@ -386,7 +396,11 @@ class HanimeApiClient(
     return try {
       val file = File(cacheDir, CATALOG_CACHE_FILE)
       if (!file.exists()) return null
-      parseCatalogJson(file.readText()) to file.lastModified()
+      // fix266: an empty disk catalog (written before this fix)
+      // is no cache at all.
+      parseCatalogJson(file.readText())
+        .takeIf { it.isNotEmpty() }
+        ?.let { it to file.lastModified() }
     } catch (_: Exception) {
       null
     }
