@@ -150,7 +150,10 @@ class Manhwa18ComicClient(
           )
         )
       }
-      genreCache = options to System.currentTimeMillis()
+      // fix266: empty vocabulary is never cached.
+      if (options.isNotEmpty()) {
+        genreCache = options to System.currentTimeMillis()
+      }
       NetworkResult.Success(options)
     } catch (e: CancellationException) {
       throw e
