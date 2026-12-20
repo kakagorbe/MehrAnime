@@ -64,10 +64,33 @@ import okhttp3.Response
  *
  * Exception (Amin's decision): XVideos, XNXX, Eporner and xHamster
  * block Cloudflare egress IPs, so their hosts/CDNs
- * ([AdultHosts.PROXY_HOST_SUFFIXES]) are NOT wrapped here — they go
- * through the private-proxy backup ([AdultProxyBackup]) instead.
- * Every host has exactly one fallback route; the routes never
- * interfere.
+ * ([AdultHosts.PROXY_HOST_SUFFIXES]) are NOT wrapped here — their
+ * PRIMARY route is the private-proxy backup ([AdultProxyBackup]).
+ *
+ * fix266 (audit holes: HQPorner search 403-challenged on the proxy
+ * with no fallback; Pornhub animation API answering redirect HTML
+ * instead of JSON; Thumbzilla age-wall shells; hdporncomics
+ * 403-challenged on both Workers): the two routes are primary
+ * routes, no longer the only route. With the bypass OFF, a failed
+ * primary leg crosses ONCE to the other route — a worker host
+ * whose whole Worker loop failed (403 / 429 / 5xx / blocked shell
+ * / IOException on every Worker) retries once through the
+ * private-proxy chain, and a proxy host whose proxy leg failed
+ * (403 / 429 / 5xx / blocked shell / IOException) retries once
+ * through the Worker loop. The cross leg itself never crosses
+ * back, a healthy primary answer is returned untouched, and
+ * while the bypass is OFF adult traffic still never falls back
+ * to direct — redirects included: both proxy legs (primary and
+ * cross) run signalled via [AdultProxyFallback], so a redirect
+ * to a different adult host stays on the proxy chain instead of
+ * going direct (redirects never re-enter this interceptor).
+ * One exception: a request carrying a Range header (resumable
+ * download / media segment) never crosses — its failure is
+ * returned honestly, so one file is never spliced from two
+ * egress routes; the caller's resume re-enters this layer with
+ * a fresh Range request on the primary route. With the bypass
+ * ON, fix264 is unchanged: direct first, then the primary
+ * route, no third leg.
  */
 
 /** Which hosts belong to the Adults section (static suffixes + dynamic). */
@@ -206,7 +229,8 @@ object AdultHosts {
     )
 
   /**
-   * The ONLY hosts on the private-proxy backup route: the four
+   * The hosts whose PRIMARY route is the private-proxy backup:
+   * the four
    * sources that block Cloudflare egress IPs (XVideos, XNXX,
    * Eporner, xHamster) and their page/poster/media CDNs, plus
    * (fix218) the two comic cover CDNs that refuse datacenter IPs
@@ -216,8 +240,11 @@ object AdultHosts {
    * the cover CDNs move; the comic sites themselves stay on the
    * Worker route. Eporner's subdomains (www, static-eu-cdn
    * posters, vid-*-cdn MP4s, dash-*-cdn HLS, imggen) are covered
-   * by "eporner.com". Everything else adult is on the Worker
-   * route.
+   * by "eporner.com". Everything else adult has the Worker as
+   * its primary route. fix266: primary is not exclusive any
+   * more — after a failed primary leg a request crosses once
+   * to the other route (see the file header); these suffixes
+   * still decide which route goes first.
    */
   val PROXY_HOST_SUFFIXES =
     setOf(
@@ -269,13 +296,15 @@ object AdultHosts {
     Collections.synchronizedSet(mutableSetOf<String>())
 
   /**
-   * Registers the host of one adult stream/download URL on exactly
-   * one route (no-op when unparseable): proxy route when the host
-   * matches [PROXY_HOST_SUFFIXES] or the stream came from one of
-   * the four proxy sources (unknown/rotated CDN of theirs — its
-   * links can be IP-bound to the proxy leg), worker route
+   * Registers the host of one adult stream/download URL on its
+   * primary route (no-op when unparseable): proxy route when the
+   * host matches [PROXY_HOST_SUFFIXES] or the stream came from
+   * one of the four proxy sources (unknown/rotated CDN of theirs
+   * — its links can be IP-bound to the proxy leg), worker route
    * otherwise. A proxy registration wins over an earlier worker
-   * registration of the same host, never the reverse.
+   * registration of the same host, never the reverse. fix266:
+   * the registration picks the FIRST route only; a failed first
+   * leg may still cross once to the other route.
    */
   fun rememberStreamHost(url: String?, source: StreamingSource? = null) {
     val host =
@@ -292,7 +321,7 @@ object AdultHosts {
   private fun matchesSuffix(host: String, suffixes: Set<String>): Boolean =
     suffixes.any { suffix -> host == suffix || host.endsWith(".$suffix") }
 
-  /** True when [host] is on the private-proxy backup route. */
+  /** True when [host]'s primary route is the private proxy. */
   fun isProxyHost(host: String?): Boolean {
     val h = host?.lowercase().orEmpty()
     if (h.isBlank()) return false
@@ -300,7 +329,7 @@ object AdultHosts {
     return matchesSuffix(h, PROXY_HOST_SUFFIXES)
   }
 
-  /** True when [host] is an adult host on the Worker route. */
+  /** True when [host] is an adult host with the Worker primary. */
   fun isWorkerHost(host: String?): Boolean {
     val h = host?.lowercase().orEmpty()
     if (h.isBlank() || isProxyHost(h)) return false
@@ -613,21 +642,34 @@ object AdultWorkerManager {
 /**
  * Application interceptor on the shared + image clients (the image
  * client is built from the shared one, so posters get exactly the
- * same routing and the same fix264 fallback): worker-host requests
- * are rewritten to the current Worker, with in-request fallback to
- * the next Worker on network error / 5xx / timeout. Proxy hosts
- * (the four Cloudflare-blocked sources) pass through unwrapped —
- * [AdultProxyBackupSelector] routes them through the private
- * proxy. Everything else (normal anime, subscription check, list
- * file, VPN trace) passes through direct and untouched.
+ * same routing and the same fallbacks): worker-host requests are
+ * rewritten to the current Worker, with in-request fallback to the
+ * next Worker on network error / 403 / 429 / 5xx / blocked shell.
+ * Proxy hosts pass through unwrapped — [AdultProxyBackupSelector]
+ * routes them through the private proxy. Everything else (normal
+ * anime, subscription check, list file, VPN trace) passes through
+ * direct and untouched.
+ *
+ * fix266, bypass OFF: a failed primary leg crosses ONCE to the
+ * other route (worker host -> private-proxy chain after the whole
+ * Worker loop failed; proxy host -> Worker loop after the proxy
+ * leg failed). The cross leg never crosses back and a healthy
+ * primary answer is returned untouched, so the healthy path costs
+ * nothing beyond the peek that already existed. Both proxy legs
+ * run signalled ([AdultProxyFallback]) so their redirects to
+ * other adult hosts stay on the chain, never direct. A request
+ * with a Range header never crosses (see [hasRangeHeader]): its
+ * primary failure stands honestly and a resume re-enters here
+ * with a fresh request.
  *
  * While the VPN bypass is on, adult requests go direct FIRST
  * (fix264): only a failed direct leg (IOException / 403 / 429 /
  * 5xx / blocked shell, repeatable body, not cancelled) retries the
- * same request once on its normal route — Workers for worker
- * hosts, the private-proxy chain for proxy hosts. A healthy
- * direct answer is returned exactly as received. While the bypass
- * is OFF nothing here ever falls back to direct.
+ * same request once on its primary route — Workers for worker
+ * hosts, the private-proxy chain for proxy hosts — with NO cross
+ * leg after that. A healthy direct answer is returned exactly as
+ * received. While the bypass is OFF nothing here ever falls back
+ * to direct.
  *
  * The final response's request URL is unwrapped back to the original
  * target, so callers that read `response.request.url` (redirect-
@@ -645,12 +687,26 @@ class AdultWorkerInterceptor : Interceptor {
     if (!AdultWorkerManager.workerActive()) {
       return bypassDirectFirst(chain, request, workerHost)
     }
-    if (proxyHost) return chain.proceed(request)
+    // fix266: proxy primary leg, one Worker-loop cross leg on
+    // failure (never the reverse inside that leg).
+    if (proxyHost) return proceedViaProxyThenWorkers(chain, request)
     val workers = AdultWorkerManager.orderedWorkersBlocking()
     if (workers.isEmpty()) {
-      throw IOException("Adult worker list unavailable")
+      // fix266: no Worker at all is a failed primary leg too —
+      // one private-proxy cross leg instead of an instant error,
+      // unless the body cannot be replayed, the caller left, or
+      // the request carries a Range header (Range requests never
+      // cross; the list error stands honestly and a resume
+      // re-enters this layer with a fresh request).
+      val listError = IOException("Adult worker list unavailable")
+      if (!retryableBody(request) || chain.call().isCanceled() ||
+        hasRangeHeader(request)
+      ) {
+        throw listError
+      }
+      return proceedViaProxyCross(chain, request, null, listError)
     }
-    return proceedViaWorkers(chain, request, workers)
+    return proceedViaWorkers(chain, request, workers, crossFallback = true)
   }
 
   /**
@@ -689,7 +745,7 @@ class AdultWorkerInterceptor : Interceptor {
         return fallbackAfterDirectFailure(chain, request, workerHost, e)
       }
     if (!retryableBody || chain.call().isCanceled() ||
-      !isDirectFailure(directResponse)
+      !isFailureResponse(directResponse)
     ) {
       return directResponse
     }
@@ -704,7 +760,7 @@ class AdultWorkerInterceptor : Interceptor {
       // result instead of being replaced by a list error.
       if (workers.isEmpty()) return directResponse
       directResponse.close()
-      return proceedViaWorkers(chain, request, workers)
+      return proceedViaWorkers(chain, request, workers, crossFallback = false)
     }
     directResponse.close()
     return proceedViaProxyFallback(chain, request, null)
@@ -722,21 +778,22 @@ class AdultWorkerInterceptor : Interceptor {
     // No Worker to try: surface the original direct error, honest
     // and unmasked.
     if (workers.isEmpty()) throw directError
-    return proceedViaWorkers(chain, request, workers)
+    return proceedViaWorkers(chain, request, workers, crossFallback = false)
   }
 
   /**
-   * One retry of a proxy-host request through the private-proxy
-   * chain. [AdultProxyFallback] tells the selector (same thread,
-   * synchronous proceed) to answer with the chain despite the
-   * bypass; it is cleared in a finally inside [withProxy].
+   * fix264 bypass leg: one retry of a proxy-host request through
+   * the private-proxy chain. [AdultProxyFallback] tells the
+   * selector (same thread, synchronous proceed) to answer with
+   * the chain for exactly this host despite the bypass; it is
+   * cleared in a finally inside `withProxy`.
    */
   private fun proceedViaProxyFallback(
     chain: Interceptor.Chain,
     request: Request,
     directError: IOException?,
   ): Response =
-    AdultProxyFallback.withProxy {
+    AdultProxyFallback.withProxy(request.url.host) {
       try {
         chain.proceed(request)
       } catch (e: IOException) {
@@ -748,30 +805,228 @@ class AdultWorkerInterceptor : Interceptor {
     }
 
   /**
-   * True when a direct bypass answer is a failure worth one
-   * fallback retry: 403/429/5xx, or a blocked shell. Everything
-   * else (2xx media/JSON/HTML, 206 ranges, 3xx handled downstream,
-   * honest 404/410) is returned untouched.
+   * fix266, bypass OFF, proxy host: the private-proxy chain is
+   * the primary leg; on failure (403 / 429 / 5xx / blocked shell
+   * / IOException, repeatable body, not cancelled) the same
+   * request crosses ONCE to the Worker loop, which itself never
+   * crosses back. A Range request never crosses (see
+   * [hasRangeHeader]): its proxy failure — answer or error — is
+   * returned honestly. A healthy proxy answer is returned
+   * untouched.
+   * If the cross leg throws, a first-leg error answer (403 / 429
+   * / 5xx) is returned as the honest result instead of being
+   * masked by the second leg's network error; a first-leg shell
+   * (a useless 200) is closed and the cross error surfaces, with
+   * the shell code in the diagnostic log. If both legs answer,
+   * the cross leg's answer is final.
+   *
+   * The primary leg runs signalled ([AdultProxyFallback] for
+   * exactly this host; this function only runs with the bypass
+   * OFF) purely for redirect closure: the leg itself already
+   * gets the chain as a proxy host, but a redirect from it to a
+   * worker host is followed downstream without re-entering this
+   * interceptor, and unsignalled the selector would answer
+   * NO_PROXY for that worker host — a direct adult request with
+   * the bypass OFF. Signalled, the selector keeps any adult
+   * redirect target on the chain; non-adult targets still go
+   * direct. The signal is cleared before the cross leg, which
+   * targets Worker URLs and needs no proxy routing.
    */
-  private fun isDirectFailure(response: Response): Boolean =
-    response.code == 403 || response.code == 429 ||
-      response.code in 500..599 || looksLikeBlockedShell(response)
+  private fun proceedViaProxyThenWorkers(
+    chain: Interceptor.Chain,
+    request: Request,
+  ): Response {
+    val retryableBody = retryableBody(request)
+    // fix266 (final): a Range request (resumable download /
+    // segment) never crosses to the Workers — bytes for one
+    // file must not splice from two egress routes. Its failure
+    // below is returned honestly; the resume re-enters the
+    // interceptor with a fresh Range request.
+    val rangeRequest = hasRangeHeader(request)
+    val proxyResponse =
+      try {
+        AdultProxyFallback.withProxy(request.url.host) {
+          chain.proceed(request)
+        }
+      } catch (e: IOException) {
+        if (!retryableBody || chain.call().isCanceled() || rangeRequest) throw e
+        val workers = AdultWorkerManager.orderedWorkersBlocking()
+        // No Worker to cross to: the proxy error stands, honest
+        // and unmasked.
+        if (workers.isEmpty()) throw e
+        DiagLogger.log(
+          "PROXY",
+          "cross fallback proxy->worker host=${request.url.host} " +
+            "err=${DiagLogger.errLabel(e)}",
+        )
+        return try {
+          proceedViaWorkers(chain, request, workers, crossFallback = false)
+        } catch (crossError: IOException) {
+          if (crossError !== e) crossError.addSuppressed(e)
+          throw crossError
+        }
+      }
+    if (!retryableBody || chain.call().isCanceled() || rangeRequest ||
+      !isFailureResponse(proxyResponse)
+    ) {
+      return proxyResponse
+    }
+    val workers = AdultWorkerManager.orderedWorkersBlocking()
+    // No Worker to cross to: the proxy answer stands as the
+    // honest result instead of being replaced by a list error.
+    if (workers.isEmpty()) return proxyResponse
+    DiagLogger.log(
+      "PROXY",
+      "cross fallback proxy->worker host=${request.url.host} " +
+        "code=${proxyResponse.code}",
+    )
+    val crossResponse =
+      try {
+        proceedViaWorkers(chain, request, workers, crossFallback = false)
+      } catch (e: IOException) {
+        if (chain.call().isCanceled() ||
+          !isErrorCode(proxyResponse.code)
+        ) {
+          proxyResponse.close()
+          throw e
+        }
+        DiagLogger.log(
+          "WORKER",
+          "cross fallback proxy->worker failed host=${request.url.host} " +
+            "err=${DiagLogger.errLabel(e)}, returning proxy answer " +
+            "code=${proxyResponse.code}",
+        )
+        return proxyResponse
+      } catch (e: RuntimeException) {
+        proxyResponse.close()
+        throw e
+      }
+    proxyResponse.close()
+    return crossResponse
+  }
+
+  /**
+   * fix266, bypass OFF, worker host: the ONE private-proxy cross
+   * leg after the Worker loop failed as a whole (or no Worker
+   * list exists at all). [AdultProxyFallback] tells the selector
+   * to answer with the chain for this request's host — and, for
+   * this synchronous leg only, for any adult host its redirects
+   * land on, so a redirect to a different adult host never goes
+   * direct (non-adult targets still do). The leg never crosses
+   * back to the Workers. First-leg preservation
+   * mirrors [proceedViaProxyThenWorkers]: a first-leg error
+   * answer survives a cross-leg IOException, a first-leg shell
+   * does not mask it, a first-leg IOException rides along as
+   * suppressed, and when both legs answer the cross answer is
+   * final.
+   */
+  private fun proceedViaProxyCross(
+    chain: Interceptor.Chain,
+    request: Request,
+    firstResponse: Response?,
+    firstError: IOException?,
+  ): Response {
+    DiagLogger.log(
+      "WORKER",
+      "cross fallback worker->proxy host=${request.url.host} " +
+        (firstResponse?.let { "code=${it.code}" }
+          ?: "err=${firstError?.let { DiagLogger.errLabel(it) } ?: "?"}"),
+    )
+    val crossResponse =
+      try {
+        AdultProxyFallback.withProxy(request.url.host) {
+          chain.proceed(request)
+        }
+      } catch (e: IOException) {
+        if (chain.call().isCanceled()) {
+          firstResponse?.close()
+          throw e
+        }
+        if (firstError != null && e !== firstError) {
+          e.addSuppressed(firstError)
+        }
+        if (firstResponse != null && isErrorCode(firstResponse.code)) {
+          DiagLogger.log(
+            "PROXY",
+            "cross fallback worker->proxy failed host=${request.url.host} " +
+              "err=${DiagLogger.errLabel(e)}, returning worker answer " +
+              "code=${firstResponse.code}",
+          )
+          return unwrapResponse(firstResponse)
+        }
+        firstResponse?.close()
+        throw e
+      } catch (e: RuntimeException) {
+        firstResponse?.close()
+        throw e
+      }
+    firstResponse?.close()
+    return crossResponse
+  }
+
+  /**
+   * True when an answer is a failure worth one fallback retry
+   * (fix264 direct leg, fix266 cross legs): 403 / 429 / 5xx, or
+   * a blocked shell. Everything else (2xx media/JSON/HTML, 206
+   * ranges, 3xx handled downstream, honest 404/410) is returned
+   * untouched.
+   */
+  private fun isErrorCode(code: Int): Boolean =
+    code == 403 || code == 429 || code in 500..599
+
+  private fun isFailureResponse(response: Response): Boolean =
+    isErrorCode(response.code) || looksLikeBlockedShell(response)
 
   private fun retryableBody(request: Request): Boolean =
     request.body?.let { !it.isOneShot() && !it.isDuplex() } ?: true
 
   /**
-   * The Worker loop, shared by the normal route (bypass off) and
-   * the fix264 bypass fallback: current Worker first, fall over on
-   * network error / 429 / 5xx / blocked shell, cooldown + promote
-   * exactly as before. [workers] is non-empty (callers check).
+   * True when the request carries a (non-blank) Range header:
+   * a resumable download or a media segment. fix266 (final):
+   * such a request never takes the cross leg. The primary leg
+   * may already have served earlier bytes of the same file from
+   * its egress route, and a Content-Range offset check cannot
+   * prove the cross route serves the identical encode, so
+   * crossing could splice one file from two outputs. The
+   * primary failure (answer or IOException) is returned
+   * honestly instead; the caller's resume issues a fresh Range
+   * request, which re-enters this interceptor and takes the
+   * primary route again. Only the cross leg is gated — the
+   * primary legs themselves (Worker loop fallover, proxy chain
+   * fallthrough, fix264 bypass fallback) are unchanged.
+   */
+  private fun hasRangeHeader(request: Request): Boolean =
+    !request.header("Range").isNullOrBlank()
+
+  /**
+   * The Worker loop: current Worker first, fall over to the next
+   * on network error / 403 / 429 / 5xx / blocked shell, cooldown
+   * on every failed Worker, promote only a Worker that answered
+   * healthy. [workers] is non-empty (callers check).
+   *
+   * fix266: [crossFallback] is true only for the normal route
+   * (bypass OFF, worker host primary). When the LAST Worker also
+   * fails, the request crosses once to the private-proxy chain
+   * ([proceedViaProxyCross]) instead of returning the failure.
+   * It is false for the fix264 bypass fallback leg and for the
+   * proxy->worker cross leg, so no request ever crosses twice
+   * and bypass behaviour is unchanged: there the last Worker's
+   * answer/error is final, exactly as before. A Range request
+   * never crosses either (see [hasRangeHeader]): the last
+   * Worker's failure stands honestly, while fallover between
+   * Workers inside this primary loop is unchanged.
    */
   private fun proceedViaWorkers(
     chain: Interceptor.Chain,
     request: Request,
     workers: List<String>,
+    crossFallback: Boolean,
   ): Response {
     val retryableBody = retryableBody(request)
+    // fix266 (final): Range requests never cross to the proxy
+    // chain (see hasRangeHeader); every other cross condition
+    // is unchanged.
+    val crossAllowed = crossFallback && !hasRangeHeader(request)
     var lastError: IOException? = null
     for ((index, worker) in workers.withIndex()) {
       val last = index == workers.lastIndex
@@ -787,48 +1042,53 @@ class AdultWorkerInterceptor : Interceptor {
         val response = chain.proceed(wrapped)
         // fix257: 429 falls over to the next worker exactly
         // like 5xx (a rate-limited worker must not sink the
-        // request while another worker can serve it). The
-        // failed worker also cools down, so following requests
-        // try a healthy worker first; the last worker's answer
-        // is still returned as-is, cooldown or not.
-        if ((response.code in 500..599 || response.code == 429) &&
-          retryableBody && !chain.call().isCanceled()
+        // request while another worker can serve it).
+        // fix266: 403 falls over too — a challenge/block page
+        // is per-egress-IP, so the next Worker (and after the
+        // loop, the proxy chain) may serve the same host whole;
+        // before, a non-shell 403 was promoted and returned from
+        // the first Worker. The failed worker cools down either
+        // way, so following requests try a healthy worker first.
+        val errorCode = isErrorCode(response.code)
+        // fix238: a 200 can still be a dead end — one Worker
+        // serves Pornhub/Tube8/Thumbzilla as an empty shell
+        // (200, no cards) while the other serves them whole,
+        // and challenge/ban pages also arrive as 200. The
+        // session picks a Worker at random, so without this
+        // half the sessions saw those sources empty. Peek
+        // (never consume); an error code needs no peek, it is
+        // already a failure. fix266: the last Worker's shell
+        // is a failure too (cooldown, no promote, cross leg
+        // when allowed) instead of being promoted as healthy.
+        val shell = !errorCode && looksLikeBlockedShell(response)
+        if ((errorCode || shell) && retryableBody &&
+          !chain.call().isCanceled()
         ) {
           AdultWorkerManager.markCooldown(worker)
           if (!last) {
             DiagLogger.log(
               "WORKER",
-              "worker ${response.code} host=${request.url.host}, next worker",
+              if (shell) {
+                "worker shell host=${request.url.host} " +
+                  "code=${response.code}, next worker"
+              } else {
+                "worker ${response.code} host=${request.url.host}, next worker"
+              },
             )
             response.close()
             continue
           }
+          if (crossAllowed) {
+            return proceedViaProxyCross(chain, request, response, null)
+          }
+          return unwrapResponse(response)
         }
-        // fix238: a 200 can still be a dead end — one Worker
-        // serves Pornhub/Tube8/Thumbzilla as an empty shell
-        // (200, no cards) while the other serves them whole,
-        // and challenge/ban pages also arrive as 200/403.
-        // The session picks a Worker at random, so without
-        // this half the sessions saw those sources empty.
-        // Peek (never consume) and fall to the next Worker;
-        // the last Worker's answer is always returned as-is.
-        if (!last && retryableBody && !chain.call().isCanceled() &&
-          looksLikeBlockedShell(response)
-        ) {
-          // fix257: a blocked-shell worker cools down too.
-          AdultWorkerManager.markCooldown(worker)
-          DiagLogger.log(
-            "WORKER",
-            "worker shell host=${request.url.host} code=${response.code}, next worker",
-          )
-          response.close()
-          continue
-        }
-        // fix257: a last-worker's 5xx/429 is returned as-is
-        // but must not promote (promote clears the cooldown
-        // just marked above and would crown a failing worker
-        // as current).
-        if (response.code !in 500..599 && response.code != 429) {
+        // fix257: a failing answer must not promote (promote
+        // clears the cooldown just marked above and would crown
+        // a failing worker as current). fix266 extends that to
+        // 403 and shells; a one-shot/duplex failure answer is
+        // returned as-is here, unpromoted and unretried.
+        if (!errorCode && !shell) {
           AdultWorkerManager.promote(worker)
         }
         return unwrapResponse(response)
@@ -840,34 +1100,63 @@ class AdultWorkerInterceptor : Interceptor {
         if (!chain.call().isCanceled()) {
           AdultWorkerManager.markCooldown(worker)
         }
-        if (last || !retryableBody || chain.call().isCanceled()) throw e
-        DiagLogger.log(
-          "WORKER",
-          "worker failed host=${request.url.host} err=${DiagLogger.errLabel(e)}, next worker",
-        )
+        if (!retryableBody || chain.call().isCanceled()) throw e
+        if (!last) {
+          DiagLogger.log(
+            "WORKER",
+            "worker failed host=${request.url.host} " +
+              "err=${DiagLogger.errLabel(e)}, next worker",
+          )
+          continue
+        }
+        // fix266: every Worker threw — one proxy cross leg on
+        // the normal route (never for a Range request); final
+        // and honest everywhere else.
+        if (crossAllowed) {
+          return proceedViaProxyCross(chain, request, null, e)
+        }
+        throw e
       }
     }
     throw lastError ?: IOException("Adult worker unavailable")
   }
 
   /**
-   * True when an HTML answer is a block page rather than the
-   * target: a Cloudflare challenge, an IP-ban page, or an
-   * empty shell (tiny body with no links at all — real list
-   * and detail pages are far larger and always link out).
-   * Only the first bytes are peeked; the body is never
-   * consumed, and non-HTML answers (media, JSON, images)
-   * are never judged here.
+   * True when an answer is a block page rather than the target:
+   * a Cloudflare challenge, an IP-ban page, an empty shell (tiny
+   * body with no links at all — real list and detail pages are
+   * far larger and always link out), or (fix266) an HTML answer
+   * to a `/webmasters/` API path (that API must answer JSON; a
+   * redirect/challenge HTML page there is a dead end even at
+   * 200) or an age-wall page with no real video card/link in it.
+   * Only the first bytes are peeked; the body is never consumed,
+   * and non-HTML answers (media, JSON, images) are never judged
+   * here — the one exception is the `/webmasters/` path check,
+   * which peeks just enough to tell JSON from HTML because a
+   * mislabelled content type must not hide the shell.
    */
   private fun looksLikeBlockedShell(response: Response): Boolean {
     if (response.code != 200 && response.code != 403) return false
     val body = response.body ?: return false
     val type = body.contentType()?.toString()?.lowercase().orEmpty()
-    if ("text/html" !in type) return false
+    val apiPath = isWebmastersApiPath(response)
+    if ("text/html" !in type && !apiPath) return false
     val text =
       runCatching { response.peekBody(32_768).string().lowercase() }
         .getOrDefault("")
     if (text.isEmpty()) return response.code == 200
+    if (apiPath) {
+      val trimmed = text.trimStart()
+      // Real API JSON, whatever the content type claims.
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) return false
+      if ("text/html" in type || trimmed.startsWith("<!doctype") ||
+        trimmed.startsWith("<html")
+      ) {
+        return true
+      }
+      // Neither JSON nor HTML: not judged as a shell here.
+      return false
+    }
     val markers =
       listOf(
         "challenge-platform",
@@ -881,9 +1170,68 @@ class AdultWorkerInterceptor : Interceptor {
       )
     if (markers.any { it in text }) return true
     if (response.code != 200) return false
+    // fix266: age-wall shells (Thumbzilla answered one with zero
+    // cards and no retry). Age wording alone is NOT a shell —
+    // healthy pages carry it in the footer — so it only counts
+    // when the peeked page holds no real video card/link at all.
+    val ageMarkers =
+      listOf(
+        "age verification",
+        "age-verification",
+        "verify your age",
+        "confirm your age",
+        "age gate",
+        "age-gate",
+        "agegate",
+        "are you 18",
+        "you must be 18",
+        "must be 18 years",
+        "18 years of age or older",
+      )
+    if (ageMarkers.any { it in text } && !hasVideoCardLink(text)) {
+      return true
+    }
     val declared = body.contentLength()
     val tiny = declared in 0..8192 || text.length < 8192
     return tiny && "<a " !in text && "<a>" !in text
+  }
+
+  /**
+   * True when the ORIGINAL target path is a `/webmasters/` API
+   * path. On the Worker route the response request URL is the
+   * wrapped Worker URL, so it is unwrapped first; on the direct
+   * and proxy routes the request URL already is the target.
+   */
+  private fun isWebmastersApiPath(response: Response): Boolean {
+    val target =
+      AdultWorkerManager.unwrapUrl(response.request.url)
+        ?: response.request.url.toString()
+    val path = target.toHttpUrlOrNull()?.encodedPath?.lowercase().orEmpty()
+    return "/webmasters/" in path
+  }
+
+  /**
+   * True when the peeked HTML holds a real video card/link
+   * (detail/watch/embed hrefs or card markup), as opposed to an
+   * age-wall's exit/terms links. Deliberately conservative: a
+   * healthy page misread here only costs one fallback leg,
+   * while an age-wall read as healthy costs the whole section.
+   */
+  private fun hasVideoCardLink(text: String): Boolean {
+    val cardMarkers =
+      listOf(
+        "/video/",
+        "/videos/",
+        "view_video",
+        "/watch/",
+        "watch?v=",
+        "/embed/",
+        "/hdporn/",
+        "video-thumb",
+        "video-card",
+        "data-video",
+      )
+    return cardMarkers.any { it in text }
   }
 
   private fun unwrapResponse(response: Response): Response {
