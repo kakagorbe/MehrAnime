@@ -46,16 +46,28 @@ import okhttp3.Response
  * Worker should be on.
  *
  * Behaviour kept from before: VPN detection ([VpnDetector]) —
- * a non-Iranian IP means a VPN is on, so the Worker turns OFF and
- * adult traffic goes direct through the VPN; a normal (Iranian) IP
- * keeps the Worker on. Only adult hosts ([AdultHosts]) are routed;
- * normal anime always stays direct.
+ * a non-Iranian IP means a VPN is on, so adult traffic goes direct
+ * through the VPN FIRST; a normal (Iranian) IP keeps the Worker on.
+ * Only adult hosts ([AdultHosts]) are routed; normal anime always
+ * stays direct.
+ *
+ * fix264 (device log vc149: VPN on in SE, feeds fine, but xnxx and
+ * tube8 detail pages failed 5x each with a direct IOException and
+ * no fallback at all): bypass direct is now only the FIRST leg.
+ * When it fails — IOException (not a cancellation, repeatable
+ * body), 403/429/5xx, or a blocked shell — the same request is
+ * retried once on its normal route: worker hosts through the
+ * Worker loop below, proxy hosts through the private-proxy chain
+ * (signalled via [AdultProxyFallback]). A healthy direct answer is
+ * returned untouched. The reverse rule is unchanged: while the
+ * bypass is OFF, adult traffic never falls back to direct.
  *
  * Exception (Amin's decision): XVideos, XNXX, Eporner and xHamster
  * block Cloudflare egress IPs, so their hosts/CDNs
  * ([AdultHosts.PROXY_HOST_SUFFIXES]) are NOT wrapped here — they go
  * through the private-proxy backup ([AdultProxyBackup]) instead.
- * Every host has exactly one route; the routes never interfere.
+ * Every host has exactly one fallback route; the routes never
+ * interfere.
  */
 
 /** Which hosts belong to the Adults section (static suffixes + dynamic). */
@@ -599,15 +611,23 @@ object AdultWorkerManager {
 }
 
 /**
- * Application interceptor on the shared + image clients: worker-host
- * requests are rewritten to the current Worker, with in-request
- * fallback to the next Worker on network error / 5xx / timeout.
- * Proxy hosts (the four Cloudflare-blocked sources) pass through
- * unwrapped — [AdultProxyBackupSelector] routes them through the
- * private proxy. Everything else (normal anime, subscription
- * check, list file, VPN trace) passes through direct and
- * untouched. While the VPN bypass is on, adult requests also pass
- * direct.
+ * Application interceptor on the shared + image clients (the image
+ * client is built from the shared one, so posters get exactly the
+ * same routing and the same fix264 fallback): worker-host requests
+ * are rewritten to the current Worker, with in-request fallback to
+ * the next Worker on network error / 5xx / timeout. Proxy hosts
+ * (the four Cloudflare-blocked sources) pass through unwrapped —
+ * [AdultProxyBackupSelector] routes them through the private
+ * proxy. Everything else (normal anime, subscription check, list
+ * file, VPN trace) passes through direct and untouched.
+ *
+ * While the VPN bypass is on, adult requests go direct FIRST
+ * (fix264): only a failed direct leg (IOException / 403 / 429 /
+ * 5xx / blocked shell, repeatable body, not cancelled) retries the
+ * same request once on its normal route — Workers for worker
+ * hosts, the private-proxy chain for proxy hosts. A healthy
+ * direct answer is returned exactly as received. While the bypass
+ * is OFF nothing here ever falls back to direct.
  *
  * The final response's request URL is unwrapped back to the original
  * target, so callers that read `response.request.url` (redirect-
@@ -619,15 +639,139 @@ class AdultWorkerInterceptor : Interceptor {
     if (AdultWorkerManager.isWorkerUrl(request.url)) {
       return unwrapResponse(chain.proceed(request))
     }
-    if (!AdultHosts.isWorkerHost(request.url.host)) return chain.proceed(request)
-    if (!AdultWorkerManager.workerActive()) return chain.proceed(request)
-
+    val workerHost = AdultHosts.isWorkerHost(request.url.host)
+    val proxyHost = !workerHost && AdultHosts.isProxyHost(request.url.host)
+    if (!workerHost && !proxyHost) return chain.proceed(request)
+    if (!AdultWorkerManager.workerActive()) {
+      return bypassDirectFirst(chain, request, workerHost)
+    }
+    if (proxyHost) return chain.proceed(request)
     val workers = AdultWorkerManager.orderedWorkersBlocking()
     if (workers.isEmpty()) {
       throw IOException("Adult worker list unavailable")
     }
-    val retryableBody =
-      request.body?.let { !it.isOneShot() && !it.isDuplex() } ?: true
+    return proceedViaWorkers(chain, request, workers)
+  }
+
+  /**
+   * fix264: bypass leg. Direct first; on failure, one retry on the
+   * host's normal route. Never loops: the fallback leg's answer or
+   * error is final and honest.
+   */
+  private fun bypassDirectFirst(
+    chain: Interceptor.Chain,
+    request: Request,
+    workerHost: Boolean,
+  ): Response {
+    val retryableBody = retryableBody(request)
+    // Proxy hosts only: `Connection: close` on the direct leg so
+    // its connection is never pooled and silently reused by the
+    // proxy fallback leg (same host) instead of really going
+    // through the proxy. Worker hosts need no such guard — the
+    // fallback leg targets a different host. Trade-off: bypass
+    // direct requests to proxy hosts lose keep-alive reuse.
+    val directRequest =
+      if (workerHost) {
+        request
+      } else {
+        request.newBuilder().header("Connection", "close").build()
+      }
+    val directResponse =
+      try {
+        chain.proceed(directRequest)
+      } catch (e: IOException) {
+        if (!retryableBody || chain.call().isCanceled()) throw e
+        DiagLogger.log(
+          if (workerHost) "WORKER" else "PROXY",
+          "bypass direct failed host=${request.url.host} " +
+            "err=${DiagLogger.errLabel(e)}, fallback",
+        )
+        return fallbackAfterDirectFailure(chain, request, workerHost, e)
+      }
+    if (!retryableBody || chain.call().isCanceled() ||
+      !isDirectFailure(directResponse)
+    ) {
+      return directResponse
+    }
+    DiagLogger.log(
+      if (workerHost) "WORKER" else "PROXY",
+      "bypass direct failed host=${request.url.host} " +
+        "code=${directResponse.code}, fallback",
+    )
+    if (workerHost) {
+      val workers = AdultWorkerManager.orderedWorkersBlocking()
+      // No Worker to try: the direct answer stands as the honest
+      // result instead of being replaced by a list error.
+      if (workers.isEmpty()) return directResponse
+      directResponse.close()
+      return proceedViaWorkers(chain, request, workers)
+    }
+    directResponse.close()
+    return proceedViaProxyFallback(chain, request, null)
+  }
+
+  /** Fallback leg after the direct attempt threw [directError]. */
+  private fun fallbackAfterDirectFailure(
+    chain: Interceptor.Chain,
+    request: Request,
+    workerHost: Boolean,
+    directError: IOException,
+  ): Response {
+    if (!workerHost) return proceedViaProxyFallback(chain, request, directError)
+    val workers = AdultWorkerManager.orderedWorkersBlocking()
+    // No Worker to try: surface the original direct error, honest
+    // and unmasked.
+    if (workers.isEmpty()) throw directError
+    return proceedViaWorkers(chain, request, workers)
+  }
+
+  /**
+   * One retry of a proxy-host request through the private-proxy
+   * chain. [AdultProxyFallback] tells the selector (same thread,
+   * synchronous proceed) to answer with the chain despite the
+   * bypass; it is cleared in a finally inside [withProxy].
+   */
+  private fun proceedViaProxyFallback(
+    chain: Interceptor.Chain,
+    request: Request,
+    directError: IOException?,
+  ): Response =
+    AdultProxyFallback.withProxy {
+      try {
+        chain.proceed(request)
+      } catch (e: IOException) {
+        if (directError != null && e !== directError) {
+          e.addSuppressed(directError)
+        }
+        throw e
+      }
+    }
+
+  /**
+   * True when a direct bypass answer is a failure worth one
+   * fallback retry: 403/429/5xx, or a blocked shell. Everything
+   * else (2xx media/JSON/HTML, 206 ranges, 3xx handled downstream,
+   * honest 404/410) is returned untouched.
+   */
+  private fun isDirectFailure(response: Response): Boolean =
+    response.code == 403 || response.code == 429 ||
+      response.code in 500..599 || looksLikeBlockedShell(response)
+
+  private fun retryableBody(request: Request): Boolean =
+    request.body?.let { !it.isOneShot() && !it.isDuplex() } ?: true
+
+  /**
+   * The Worker loop, shared by the normal route (bypass off) and
+   * the fix264 bypass fallback: current Worker first, fall over on
+   * network error / 429 / 5xx / blocked shell, cooldown + promote
+   * exactly as before. [workers] is non-empty (callers check).
+   */
+  private fun proceedViaWorkers(
+    chain: Interceptor.Chain,
+    request: Request,
+    workers: List<String>,
+  ): Response {
+    val retryableBody = retryableBody(request)
     var lastError: IOException? = null
     for ((index, worker) in workers.withIndex()) {
       val last = index == workers.lastIndex
@@ -699,7 +843,7 @@ class AdultWorkerInterceptor : Interceptor {
         if (last || !retryableBody || chain.call().isCanceled()) throw e
         DiagLogger.log(
           "WORKER",
-          "worker failed host=${request.url.host} err=${e::class.simpleName}, next worker",
+          "worker failed host=${request.url.host} err=${DiagLogger.errLabel(e)}, next worker",
         )
       }
     }
