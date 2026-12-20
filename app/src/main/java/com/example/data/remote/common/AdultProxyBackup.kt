@@ -25,16 +25,30 @@ import okhttp3.Response
 import okhttp3.Route
 
 /**
- * Proxy backup for ONLY the four adult sources that block
- * Cloudflare egress IPs: XVideos, XNXX, Eporner and xHamster
- * (see [AdultHosts.PROXY_HOST_SUFFIXES] and their CDNs). Every other
- * adult host goes through a Cloudflare Worker
- * ([AdultWorkerInterceptor]); the two routes are mutually exclusive
- * per host, so they never interfere:
+ * Proxy backup whose PRIMARY hosts are the adult sources that
+ * block Cloudflare egress IPs: XVideos, XNXX, Eporner and
+ * xHamster (see [AdultHosts.PROXY_HOST_SUFFIXES] and their CDNs).
+ * Every other adult host has a Cloudflare Worker
+ * ([AdultWorkerInterceptor]) as its primary route. fix266: the
+ * routes are primary, not exclusive — with the bypass OFF a
+ * failed primary leg crosses once to the other route, so:
  *
- * - [AdultWorkerInterceptor] never wraps a proxy host.
- * - [AdultProxyBackupSelector] returns [Proxy.NO_PROXY] for every
- *   host that is not a proxy host (worker hosts included).
+ * - [AdultWorkerInterceptor] never wraps a proxy host on its
+ *   primary leg, but a proxy host whose proxy leg failed retries
+ *   once through the Worker loop.
+ * - [AdultProxyBackupSelector] returns the chain for proxy hosts
+ *   and, during a signalled proxy leg with the bypass OFF (the
+ *   worker->proxy cross leg, and the primary proxy leg itself),
+ *   for any adult host ([AdultHosts.isAdultHost]) — so a redirect
+ *   from that leg to a different adult host (worker host included)
+ *   stays on the chain instead of going direct. Redirects are
+ *   followed downstream and never re-enter the application
+ *   interceptor, so the selector is the only gate there. Every
+ *   non-adult host — normal anime included — still gets
+ *   [Proxy.NO_PROXY], signal or not. The selector also fails
+ *   closed: an internal error while selecting still answers the
+ *   chain for a proxy host (and, during a signalled leg with the
+ *   bypass OFF, for any adult host), never [Proxy.NO_PROXY].
  *
  * Chain for the four sources (Amin's call): his private proxy
  * FIRST (the address saved by older app versions in Settings,
@@ -57,8 +71,9 @@ import okhttp3.Route
  * (IOException, 403/429/5xx, blocked shell), [AdultWorkerInterceptor]
  * retries the same request once through this proxy chain, signalled
  * to the selector via [AdultProxyFallback]. A healthy direct answer
- * is never touched, and while the bypass is OFF nothing changes:
- * proxy hosts still never go direct.
+ * is never touched. While the bypass is OFF, adult hosts never go
+ * direct: a failed primary leg crosses once to the other route
+ * (fix266) and that cross leg is final.
  */
 object AdultProxyBackup {
 
@@ -127,7 +142,7 @@ object AdultProxyBackup {
   fun current(): ProxyEndpoint = active
 
   /**
-   * Ordered fallback chain for proxy hosts: active first, then the
+   * Ordered fallback chain: active first, then the
    * private primary, then the last healthy backup, then the ZEUS
    * candidates. OkHttp tries the next proxy inside the same request
    * when connecting through one fails. Never DIRECT.
@@ -158,7 +173,10 @@ object AdultProxyBackup {
   fun onConnectFailed(failed: InetSocketAddress?) {
     // fix264: during a bypass fallback the chain IS in use, so a
     // dead active proxy still deserves background recovery. Pure
-    // bypass (direct only) keeps the old early return.
+    // bypass (direct only) keeps the old early return. fix266
+    // cross legs run with the bypass OFF, so they never hit the
+    // early return and recovery works there exactly as on the
+    // primary proxy route.
     if (AdultWorkerManager.bypassActive && !AdultProxyFallback.isActive()) return
     val failedEndpoint =
       failed?.let { credentialsFor(it.hostString.orEmpty(), it.port) } ?: return
@@ -231,40 +249,110 @@ object AdultProxyBackup {
 }
 
 /**
- * fix264: per-thread signal that the CURRENT synchronous
- * `chain.proceed` is the proxy fallback leg of a bypass request
- * whose direct attempt just failed.
+ * Per-thread signal that the CURRENT synchronous `chain.proceed`
+ * is a leg that must ride the private-proxy chain even though
+ * the plain selector rules would not send it there:
+ *
+ * - fix264: the proxy fallback leg of a bypass request whose
+ *   direct attempt just failed (proxy host, bypass ON).
+ * - fix266: the worker->proxy cross leg of a worker host whose
+ *   whole Worker loop just failed (worker host, bypass OFF).
+ * - fix266 (redirect closure): the primary proxy leg itself
+ *   (proxy host, bypass OFF), signalled for the same reason —
+ *   a redirect from it to a worker host must not go direct.
+ *
+ * The signal carries exactly ONE host — the host of the request
+ * being retried — and only runs for that one leg. What the
+ * selector does with it depends on the bypass: with the bypass
+ * ON (fix264, unchanged) the chain answers only for that one
+ * proxy host; with the bypass OFF the chain answers for any
+ * adult host during the leg, because the leg's own redirects
+ * land on other adult hosts without re-entering the interceptor
+ * and must never fall back to direct. Non-adult hosts never get
+ * the chain either way.
  *
  * Why a ThreadLocal is safe here:
- * - OkHttp application interceptors run synchronously: the second
- *   `chain.proceed` in [AdultWorkerInterceptor] executes the whole
- *   downstream chain — route selection ([AdultProxyBackupSelector
- *   .select]) included — on the very thread that set this flag,
- *   before `proceed` returns. There is no thread hand-off inside a
- *   single call, for synchronous and asynchronous calls alike (an
- *   async call's dispatcher thread runs the interceptors itself).
+ * - OkHttp application interceptors run synchronously: the retry
+ *   `chain.proceed` in [AdultWorkerInterceptor] executes the
+ *   whole downstream chain — route selection
+ *   ([AdultProxyBackupSelector.select]) included — on the very
+ *   thread that set this flag, before `proceed` returns. There
+ *   is no thread hand-off inside a single call, for synchronous
+ *   and asynchronous calls alike (an async call's dispatcher
+ *   thread runs the interceptors itself).
  * - The flag is set immediately before that one `proceed` and
- *   removed in a `finally`, so it cannot outlive the fallback leg:
- *   the next request that reuses this pooled dispatcher thread
+ *   removed in a `finally`, so it cannot outlive the leg: the
+ *   next request that reuses this pooled dispatcher thread
  *   starts clean, and concurrent requests on other threads never
  *   see it.
- * - Even in the worst case (a hypothetical nested synchronous call
- *   to a proxy host on the same thread during the fallback leg),
- *   the selector still gates on [AdultHosts.isProxyHost], so the
- *   flag can only ever route a proxy host through the proxy chain —
- *   the same route it would take with the bypass off. It can never
- *   send a worker host or a normal-anime host through the proxy,
- *   and it can never make a proxy host go direct.
+ * - Even in the worst case (a hypothetical nested synchronous
+ *   call on the same thread during the leg), the selector still
+ *   gates on the host: with the bypass ON only the one signalled
+ *   proxy host gets the chain; with the bypass OFF only adult
+ *   hosts do (a nested worker-host call is wrapped to a Worker
+ *   URL by the interceptor first, so the selector sees the
+ *   Worker domain — non-adult — and answers [Proxy.NO_PROXY]
+ *   exactly as usual). It can never send a normal-anime or any
+ *   other non-adult host through the proxy, and it can never
+ *   make an adult host go direct while the bypass is OFF.
  */
 object AdultProxyFallback {
-  private val active = ThreadLocal<Boolean>()
+  // null = no leg running; "" = legacy host-less leg (proxy
+  // hosts only, see the host-less withProxy below); anything
+  // else = the one signalled host, lowercased.
+  private val active = ThreadLocal<String>()
 
-  fun isActive(): Boolean = active.get() == true
+  fun isActive(): Boolean = active.get() != null
 
-  /** Runs [block] with the fallback flag set; always clears it. */
-  fun <T> withProxy(block: () -> T): T {
+  /** True only when the running leg was signalled for [host]. */
+  fun isActiveFor(host: String): Boolean {
+    val signalled = active.get() ?: return false
+    return signalled.isNotEmpty() && signalled == host.lowercase()
+  }
+
+  /**
+   * True when a host-carrying leg is running (the legacy
+   * host-less form does not count). With the bypass OFF the
+   * selector uses this to keep the leg's redirects to other
+   * adult hosts on the chain; with the bypass ON it changes
+   * nothing (fix264 stays pinned to the signalled proxy host).
+   */
+  fun hasSignalledHost(): Boolean = !active.get().isNullOrEmpty()
+
+  /**
+   * True when the running leg may route the proxy host [host]:
+   * signalled for exactly that host, or a legacy host-less leg.
+   * The selector additionally gates on [AdultHosts.isProxyHost],
+   * so the legacy form can still only ever route proxy hosts.
+   */
+  fun isActiveForProxyHost(host: String): Boolean =
+    active.get() == "" || isActiveFor(host)
+
+  /**
+   * Runs [block] with the fallback flag set for exactly [host];
+   * always clears it. A blank host signals nothing and just runs
+   * the block, so a malformed request can never widen the flag.
+   * (Bypass OFF, the selector widens a signalled leg to adult
+   * redirect targets only — see the object doc; non-adult hosts
+   * are never widened to.)
+   */
+  fun <T> withProxy(host: String, block: () -> T): T {
+    val signalled = host.lowercase().trim()
+    if (signalled.isEmpty()) return block()
+    return withFlag(signalled, block)
+  }
+
+  /**
+   * Legacy host-less form (fix264 callers): routes proxy hosts
+   * only and never widens to adult redirect targets. New code
+   * passes the request host so the leg is pinned to one host
+   * (plus, bypass OFF, that leg's adult redirects).
+   */
+  fun <T> withProxy(block: () -> T): T = withFlag("", block)
+
+  private fun <T> withFlag(flag: String, block: () -> T): T {
     val previous = active.get()
-    active.set(true)
+    active.set(flag)
     try {
       return block()
     } finally {
@@ -275,24 +363,78 @@ object AdultProxyFallback {
 
 /**
  * The shared client's ProxySelector: the proxy chain for proxy
- * hosts only, [Proxy.NO_PROXY] for everything else (worker hosts,
- * normal anime, subscription check). While the VPN bypass is on,
- * proxy hosts go direct — except during the one fallback leg
- * signalled by [AdultProxyFallback] (fix264), where the chain
- * answers exactly as it does with the bypass off. Never throws.
+ * hosts, [Proxy.NO_PROXY] for everything else (normal anime,
+ * subscription check). While the VPN bypass is on, proxy hosts
+ * go direct — except during the one fallback leg signalled by
+ * [AdultProxyFallback] (fix264), where the chain answers for
+ * exactly the signalled host; bypass-ON behaviour is unchanged
+ * by fix266. With the bypass OFF, during a signalled proxy leg
+ * (the primary proxy leg or the worker->proxy cross leg) any
+ * adult host gets the chain, so a redirect from that leg to a
+ * different adult host — worker host included — never goes
+ * direct (redirects never re-enter the application interceptor,
+ * so this selector is the only gate). Outside a signalled leg
+ * a worker host is [Proxy.NO_PROXY], which is correct because
+ * the interceptor wraps it to a Worker URL before route
+ * selection; every non-adult host is always [Proxy.NO_PROXY].
+ *
+ * fix266 (final): selection fails closed, never direct. The host
+ * and its proxy/adult classification (plus the bypass and signal
+ * state the catch needs) are resolved BEFORE the try, so an
+ * internal error inside selection can still answer the chain
+ * for a proxy host — and, during a signalled leg with the
+ * bypass OFF, for any adult host — instead of leaking that
+ * request direct via [Proxy.NO_PROXY]. A non-adult host still
+ * gets [Proxy.NO_PROXY] on error, exactly as on success. If
+ * even building the chain in the catch fails, that error
+ * propagates and the request fails honestly rather than going
+ * direct.
  */
 class AdultProxyBackupSelector : ProxySelector() {
   override fun select(uri: URI?): List<Proxy> {
+    val host = uri?.host?.lowercase().orEmpty()
+    val proxyHost = host.isNotBlank() && AdultHosts.isProxyHost(host)
+    val adultHost = host.isNotBlank() && AdultHosts.isAdultHost(host)
+    val bypassActive = AdultWorkerManager.bypassActive
+    val signalledLeg = AdultProxyFallback.hasSignalledHost()
     return try {
-      val host = uri?.host?.lowercase().orEmpty()
       if (host.isBlank()) return listOf(Proxy.NO_PROXY)
-      if (!AdultHosts.isProxyHost(host)) return listOf(Proxy.NO_PROXY)
-      if (AdultWorkerManager.bypassActive && !AdultProxyFallback.isActive()) {
-        return listOf(Proxy.NO_PROXY)
+      if (proxyHost) {
+        if (bypassActive &&
+          !AdultProxyFallback.isActiveForProxyHost(host)
+        ) {
+          return listOf(Proxy.NO_PROXY)
+        }
+        return AdultProxyBackup.chain().map { it.toJavaProxy() }
       }
-      AdultProxyBackup.chain().map { it.toJavaProxy() }
-    } catch (_: Exception) {
+      // fix266, bypass OFF, signalled proxy leg (primary proxy
+      // leg or worker->proxy cross leg): any adult host gets
+      // the chain. Proxy hosts already returned above, so this
+      // is what keeps the leg's own request (cross leg: the
+      // signalled worker host) and its redirects to other adult
+      // hosts — above all a worker host, which the interceptor
+      // never sees because redirects are followed downstream —
+      // off the direct route. Never with the bypass on (fix264:
+      // there the chain stays pinned to the signalled proxy
+      // host and adult redirects ride the VPN direct, as
+      // before), and never for a non-adult host: normal anime
+      // falls through to NO_PROXY below, signal or not.
+      if (!bypassActive && adultHost && signalledLeg) {
+        return AdultProxyBackup.chain().map { it.toJavaProxy() }
+      }
       listOf(Proxy.NO_PROXY)
+    } catch (_: Exception) {
+      // Fail closed (see the class doc): a proxy host, and an
+      // adult host during a signalled leg with the bypass OFF,
+      // get the chain on an internal selection error too —
+      // never a silent direct leak. Non-adult hosts keep
+      // NO_PROXY. Classification was resolved before the try,
+      // so it is available here even if selection itself threw.
+      if (proxyHost || (!bypassActive && adultHost && signalledLeg)) {
+        AdultProxyBackup.chain().map { it.toJavaProxy() }
+      } else {
+        listOf(Proxy.NO_PROXY)
+      }
     }
   }
 
