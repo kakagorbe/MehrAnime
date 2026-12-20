@@ -139,7 +139,11 @@ class HdPornComicsComicClient(
           hasMore = items.isNotEmpty() &&
             html.contains("/page/${page + 1}/"),
         )
-      putCache(searchCache, url, listPage)
+      // fix266: an empty page (blocked shell) is never
+      // cached, so the next attempt reaches the network.
+      if (listPage.items.isNotEmpty()) {
+        putCache(searchCache, url, listPage)
+      }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
@@ -205,7 +209,9 @@ class HdPornComicsComicClient(
         }
       }
       val sorted = options.sortedBy { it.label.lowercase() }
-      genreCache = Cached(sorted, System.currentTimeMillis())
+      if (sorted.isNotEmpty()) {
+        genreCache = Cached(sorted, System.currentTimeMillis())
+      }
       NetworkResult.Success(sorted)
     } catch (e: CancellationException) {
       throw e
@@ -265,7 +271,11 @@ class HdPornComicsComicClient(
     cached(detailsCache, sourceKey)?.let { return it }
     val html = okHttpClient.fetchComicHtml("$BASE/$sourceKey/")
     val parsed = parseDetails(html, sourceKey)
-    putCache(detailsCache, sourceKey, parsed)
+    // fix266: shell details (no real title/pages) stay
+    // uncached so a retry can reach the network.
+    if (parsed.details.summary.title.isNotBlank() && parsed.pageUrls.isNotEmpty()) {
+      putCache(detailsCache, sourceKey, parsed)
+    }
     return parsed
   }
 
