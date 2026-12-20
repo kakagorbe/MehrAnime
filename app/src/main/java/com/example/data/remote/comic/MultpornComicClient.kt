@@ -204,7 +204,11 @@ class MultpornComicClient(
         items = items,
         hasMore = items.isNotEmpty() && hasNextPage(html, page, filters),
       )
-    putCache(searchCache, url, listPage)
+    // fix266: an empty page (blocked shell) is never
+    // cached, so the next attempt reaches the network.
+    if (listPage.items.isNotEmpty()) {
+      putCache(searchCache, url, listPage)
+    }
     return listPage
   }
 
@@ -274,7 +278,9 @@ class MultpornComicClient(
             )
           }
           .sortedBy { it.label }
-      genreCache = Cached(options, System.currentTimeMillis())
+      if (options.isNotEmpty()) {
+        genreCache = Cached(options, System.currentTimeMillis())
+      }
       NetworkResult.Success(options)
     } catch (e: CancellationException) {
       throw e
@@ -334,7 +340,11 @@ class MultpornComicClient(
     cached(detailsCache, sourceKey)?.let { return it }
     val html = okHttpClient.fetchComicHtml("$BASE/$sourceKey")
     val parsed = parseDetails(html, sourceKey)
-    putCache(detailsCache, sourceKey, parsed)
+    // fix266: shell details (no real title/pages) stay
+    // uncached so a retry can reach the network.
+    if (parsed.details.summary.title.isNotBlank() && parsed.pageUrls.isNotEmpty()) {
+      putCache(detailsCache, sourceKey, parsed)
+    }
     return parsed
   }
 
