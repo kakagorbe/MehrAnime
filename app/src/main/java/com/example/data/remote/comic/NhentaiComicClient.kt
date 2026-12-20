@@ -123,7 +123,11 @@ class NhentaiComicClient(
       }
       val numPages = root.optInt("num_pages", page)
       val listPage = ComicListPage(items = items, hasMore = page < numPages)
-      putCache(searchCache, url, listPage)
+      // fix266: an empty page (blocked shell) is never
+      // cached, so the next attempt reaches the network.
+      if (listPage.items.isNotEmpty()) {
+        putCache(searchCache, url, listPage)
+      }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
@@ -318,7 +322,12 @@ class NhentaiComicClient(
     }
     return try {
       val details = parseDetails(JSONObject(fetch("$API_BASE/galleries/$sourceKey")), sourceKey)
-      putCache(detailsCache, sourceKey, details)
+      // fix266: shell details (no real title/pages) stay
+      // uncached so a retry can reach the network.
+      if (details.summary.title.isNotBlank() &&
+          (details.summary.pageCount ?: 0) > 0) {
+        putCache(detailsCache, sourceKey, details)
+      }
       NetworkResult.Success(details)
     } catch (e: CancellationException) {
       throw e
