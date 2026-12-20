@@ -20,8 +20,13 @@ import okhttp3.Request
  *
  * Non-GET adult requests cannot be intercepted with a body through
  * this API; while the Worker should be on they are answered with an
- * honest empty 502 instead of leaking direct. Returns null for
- * everything that may load normally (non-adult, or bypass on).
+ * honest empty 502 instead of leaking direct, and while the bypass
+ * is on they load normally as before. Adult GETs always go through
+ * the shared client (fix266): it already tries direct first while
+ * the bypass is on and falls back on failure, so the WebView keeps
+ * that fallback instead of loading direct with none. Returns null
+ * for everything that may load normally (non-adult, or non-GET
+ * while the bypass is on).
  */
 object AdultWebViewWorker {
 
@@ -29,8 +34,10 @@ object AdultWebViewWorker {
     val uri = request?.url ?: return null
     val host = uri.host?.lowercase().orEmpty()
     if (!AdultHosts.isAdultHost(host)) return null
-    if (!AdultWorkerManager.workerActive()) return null
     if (!request.method.equals("GET", ignoreCase = true)) {
+      // Non-GET keeps its old behaviour exactly: direct while the
+      // bypass is on, honest 502 while the Worker should be on.
+      if (!AdultWorkerManager.workerActive()) return null
       return WebResourceResponse(
         "text/plain", "utf-8", 502, "Bad Gateway",
         emptyMap(), ByteArrayInputStream(ByteArray(0)),
