@@ -7,13 +7,20 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.example.BuildConfig
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.ProtocolException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import javax.net.ssl.SSLException
 import okhttp3.Request
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -35,7 +42,10 @@ private const val SLOW_MS = 10_000L
  * Privacy, plainly: the log NEVER contains passwords, tokens, worker
  * addresses, or full URL query strings (search text and titles can
  * hide in queries) — only host + path. The adults-section password
- * and every key stay out of it.
+ * and every key stay out of it. Error lines use [errLabel]: a fixed
+ * label plus a sanitized message (URLs, hosts, IPs and long tokens
+ * stripped), never the raw exception text — OkHttp messages embed
+ * the full request URL, worker address included.
  *
  * OFF by default (same agreement as CrashLogger): the user turns it
  * on in Settings only while debugging. When OFF, [log] is a no-op —
@@ -44,7 +54,7 @@ private const val SLOW_MS = 10_000L
  * it to Downloads first, and the "save" row writes it on demand.
  * Format (one line per event, grep-able):
  * `08:41:02.123 IMG host=img.freepornvideos.xxx path=/93677000/.../1.jpg route=DIRECT ms=1204 result=200`
- * `08:41:02.123 IMG host=... path=... route=WORKER ms=60000 result=FAIL err=SocketTimeoutException SLOW`
+ * `08:41:02.123 IMG host=... path=... route=WORKER ms=60000 result=FAIL err=SocketTimeout:timeout SLOW`
  * `08:41:02.123 FEED source=FPV-BRAZZERS result=TIMEOUT ms=20000`
  * `08:41:02.123 VPN check country=SE bypass=true ms=420`
  */
@@ -120,6 +130,108 @@ object DiagLogger {
     val host = uri?.host?.lowercase().orEmpty().ifBlank { "?" }
     val path = uri?.rawPath.orEmpty().ifBlank { "/" }
     return host to path
+  }
+
+  /**
+   * fix264: readable error name for `err=` log fields. The old
+   * `e::class.simpleName` is useless in release builds — R8 obfuscates
+   * app classes AND the OkHttp/JDK subclasses it renames, so vc149's
+   * phone log showed `err=ua4` for the xnxx/tube8 detail failures and
+   * a bare `err=IOException` elsewhere: no way to tell a timeout from
+   * an SSL or connect failure. instanceof checks are not affected by
+   * obfuscation, so known IOException types map to fixed labels.
+   * Order matters: SocketTimeoutException is an InterruptedIOException,
+   * so it is checked first. Anything else is OtherIO (e.g.
+   * SocketException "Connection reset", UnknownServiceException
+   * cleartext) — the sanitized message after the colon says which.
+   * Public so AdultWorker/AdultProxyBackup use it for their
+   * `err=` fields too (fix264).
+   */
+  fun errLabel(e: IOException): String {
+    val label =
+      when (e) {
+        is UnknownHostException -> "UnknownHost"
+        is SocketTimeoutException -> "SocketTimeout"
+        is ConnectException -> "Connect"
+        is SSLException -> "SSL"
+        is EOFException -> "EOF"
+        is InterruptedIOException -> "InterruptedIO"
+        is ProtocolException -> "Protocol"
+        else -> "OtherIO"
+      }
+    val message = safeErrMessage(e.message)
+    return if (message.isEmpty()) label else "$label:$message"
+  }
+
+  // Sanitizer patterns for safeErrMessage, applied in declaration
+  // order there. Compiled once; only ever run on a failure.
+  private val ERR_URL_REGEX = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+  private val ERR_BRACE_REGEX = Regex("\\{[^}]*\\}")
+  // Authorization/Cookie consume to end of message: their value is
+  // multi-word ("Bearer <token>", "a=1; b=2") and a single-token
+  // redaction would leave the actual secret behind.
+  private val ERR_HEADER_REGEX =
+    Regex("\\b(authorization|cookie)\\b\\s*[:=][\\s\\S]*", RegexOption.IGNORE_CASE)
+  private val ERR_BEARER_REGEX = Regex("\\bbearer\\s+\\S+", RegexOption.IGNORE_CASE)
+  private val ERR_SECRET_REGEX =
+    Regex(
+      "\\b(password|passwd|token|secret|api[-_]?key)\\b\\s*[:=]\\s*\\S+",
+      RegexOption.IGNORE_CASE,
+    )
+  private val ERR_USERINFO_REGEX = Regex("[^\\s/@]+(?::[^\\s/@]*)?@")
+  private val ERR_HOST_KV_REGEX =
+    Regex("\\b(hostAddress|proxy|host|address)\\s*=\\s*[^\\s,]+", RegexOption.IGNORE_CASE)
+  private val ERR_HOST_AFTER_REGEX =
+    Regex(
+      "\\b(communication to|resolve host|connect to|connected to)\\s+\"?[A-Za-z0-9_.-]+\"?",
+      RegexOption.IGNORE_CASE,
+    )
+  private val ERR_IPV4_REGEX = Regex("\\b\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?\\b")
+  private val ERR_IPV6_REGEX = Regex("\\[[0-9a-fA-F:]+\\](:\\d+)?")
+  private val ERR_HOSTNAME_REGEX = Regex("\\b[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+\\b")
+  private val ERR_PATH_REGEX = Regex("/\\S*")
+  private val ERR_QUERY_REGEX = Regex("\\?\\S*")
+  private val ERR_HEX_REGEX = Regex("0x[0-9a-fA-F]+")
+  private val ERR_LONG_TOKEN_REGEX = Regex("[A-Za-z0-9_-]{24,}")
+  private val ERR_LONG_NUMBER_REGEX = Regex("\\b\\d{6,}\\b")
+  private val ERR_PORT_REGEX = Regex(":\\d+")
+  private val ERR_UNSAFE_CHAR_REGEX = Regex("[^A-Za-z0-9 ._-]")
+  private val ERR_SPACE_REGEX = Regex("\\s+")
+
+  /**
+   * Short, log-safe form of an exception message: one token (spaces
+   * become "_", max 60 chars) with anything identifying stripped —
+   * URLs and paths/queries (titles and tokens hide there), hostnames
+   * (a wrapped request's host IS the worker address), IPs, userinfo,
+   * secret key=value pairs, bearer tokens, long tokens/numbers and
+   * ports. What survives is the diagnostic part: "Connection_reset",
+   * "Read_timed_out", "SSL_handshake_aborted_...". A message that is
+   * only a host/IP/URL sanitizes to "" and the label stands alone.
+   */
+  private fun safeErrMessage(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    var s = raw.trim()
+    s = ERR_URL_REGEX.replace(s, "url")
+    s = ERR_BRACE_REGEX.replace(s, " ")
+    s = ERR_HEADER_REGEX.replace(s) { "${it.groupValues[1]}=redacted" }
+    s = ERR_BEARER_REGEX.replace(s, "bearer redacted")
+    s = ERR_SECRET_REGEX.replace(s) { "${it.groupValues[1]}=redacted" }
+    s = ERR_USERINFO_REGEX.replace(s, "redacted@")
+    s = ERR_HOST_KV_REGEX.replace(s) { "${it.groupValues[1]}=redacted" }
+    s = ERR_HOST_AFTER_REGEX.replace(s) { "${it.groupValues[1]} host" }
+    s = ERR_IPV4_REGEX.replace(s, "ip")
+    s = ERR_IPV6_REGEX.replace(s, "ip")
+    s = ERR_HOSTNAME_REGEX.replace(s, "host")
+    s = ERR_PATH_REGEX.replace(s, " ")
+    s = ERR_QUERY_REGEX.replace(s, " ")
+    s = ERR_HEX_REGEX.replace(s, "hex")
+    s = ERR_LONG_TOKEN_REGEX.replace(s, "redacted")
+    s = ERR_LONG_NUMBER_REGEX.replace(s, "num")
+    s = ERR_PORT_REGEX.replace(s, "")
+    s = ERR_UNSAFE_CHAR_REGEX.replace(s, " ")
+    s = ERR_SPACE_REGEX.replace(s, " ").trim().replace(' ', '_').trim('_', '.')
+    s = s.take(60).trimEnd('_', '.')
+    return if (s in setOf("host", "ip", "url", "redacted", "num", "hex")) "" else s
   }
 
   /** Route a URL would take: PROXY for the four Cloudflare-blocked
@@ -286,7 +398,7 @@ class DiagImageNetworkInterceptor : Interceptor {
       DiagLogger.log(
         "IMG",
         "host=$host path=$path route=${DiagLogger.routeOf(request)} " +
-          "ms=$ms result=FAIL err=${e::class.simpleName}${if (ms > SLOW_MS) " SLOW" else ""}",
+          "ms=$ms result=FAIL err=${DiagLogger.errLabel(e)}${if (ms > SLOW_MS) " SLOW" else ""}",
       )
       throw e
     }
@@ -340,7 +452,7 @@ class DiagAdultNetworkInterceptor : Interceptor {
       DiagLogger.log(
         "NET",
         "host=$h path=$path route=${DiagLogger.routeOf(request)} " +
-          "ms=$ms result=FAIL err=${e::class.simpleName}${if (ms > SLOW_MS) " SLOW" else ""}",
+          "ms=$ms result=FAIL err=${DiagLogger.errLabel(e)}${if (ms > SLOW_MS) " SLOW" else ""}",
       )
       throw e
     }
