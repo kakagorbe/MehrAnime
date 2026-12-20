@@ -51,8 +51,12 @@ import kotlinx.coroutines.sync.withLock
  *   Persian HTML. There is NO alternate host — the single-host rotator
  *   still retries transient failures and records host health, and the
  *   framework is ready the day a mirror appears.
- * - animex: `https://animex.click` first, `https://animex.pro`
- *   second, `https://aiofilm.com` third (fix228, temporary order).
+ * - animex: `https://animex.ing` first, `https://animex.click`
+ *   second, `https://animex.pro` third, `https://aiofilm.com`
+ *   fourth (fix265). Verified live 2026-12-20: the site moved to
+ *   animex.ing and the same app API answers there (home, search,
+ *   items, details with episodes); click/pro/aiofilm are dead or
+ *   challenged from this VM and stay only as fallbacks.
  *   Verified 2026-12-13: animex.pro now resolves to a server that
  *   presents another domain's certificate (`*.lumenlink.vip`) and a
  *   placeholder page — every correct client rejects it, so it must
@@ -343,10 +347,10 @@ object SourceHostRegistry {
 
   private val animexCandidates =
     listOf(
-      // fix228 temporary order — see the file KDoc. pro's server
-      // currently presents another domain's certificate plus a
-      // placeholder; click first, pro kept for its return,
-      // aiofilm last (it only redirects to click).
+      // fix265: the site moved to animex.ing (same app API,
+      // verified live 2026-12-20) — ing first; click/pro/aiofilm
+      // kept after it as fallbacks for its return. See file KDoc.
+      "https://animex.ing",
       "https://animex.click",
       "https://animex.pro",
       "https://aiofilm.com",
