@@ -118,7 +118,11 @@ class MangaDistrictComicClient(
       val items = parseList(html, filters.status)
       val listPage =
         ComicListPage(items = items, hasMore = hasNextPage(html, page))
-      putCache(searchCache, url, listPage)
+      // fix266: an empty page (blocked shell) is never
+      // cached, so the next attempt reaches the network.
+      if (listPage.items.isNotEmpty()) {
+        putCache(searchCache, url, listPage)
+      }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
@@ -168,7 +172,11 @@ class MangaDistrictComicClient(
       val html =
         okHttpClient.fetchComicHtml("$BASE/series/${comicEncode(sourceKey)}/")
       val details = parseDetails(html, sourceKey)
-      putCache(detailsCache, sourceKey, details)
+      // fix266: shell details (no real title/pages) stay
+      // uncached so a retry can reach the network.
+      if (details.summary.title.isNotBlank() && details.chapters.isNotEmpty()) {
+        putCache(detailsCache, sourceKey, details)
+      }
       NetworkResult.Success(details)
     } catch (e: CancellationException) {
       throw e
