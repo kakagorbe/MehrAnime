@@ -51,9 +51,14 @@ import okhttp3.Route
  * There is no proxy UI: Settings keeps the approved adult-traffic
  * sample (status + IP + VPN state + switch-worker button) and
  * nothing here is shown or logged with credentials. While the VPN
- * bypass is on (non-Iranian IP), this route is off too and the
- * four sources go direct through the VPN, exactly like the worker
- * route.
+ * bypass is on (non-Iranian IP), the four sources go direct through
+ * the VPN FIRST, exactly like the worker route — but direct is no
+ * longer the only chance (fix264): when the direct attempt fails
+ * (IOException, 403/429/5xx, blocked shell), [AdultWorkerInterceptor]
+ * retries the same request once through this proxy chain, signalled
+ * to the selector via [AdultProxyFallback]. A healthy direct answer
+ * is never touched, and while the bypass is OFF nothing changes:
+ * proxy hosts still never go direct.
  */
 object AdultProxyBackup {
 
@@ -151,7 +156,10 @@ object AdultProxyBackup {
    * recovery — the request already fell through to the next proxy.
    */
   fun onConnectFailed(failed: InetSocketAddress?) {
-    if (AdultWorkerManager.bypassActive) return
+    // fix264: during a bypass fallback the chain IS in use, so a
+    // dead active proxy still deserves background recovery. Pure
+    // bypass (direct only) keeps the old early return.
+    if (AdultWorkerManager.bypassActive && !AdultProxyFallback.isActive()) return
     val failedEndpoint =
       failed?.let { credentialsFor(it.hostString.orEmpty(), it.port) } ?: return
     if (failedEndpoint.key() != active.key()) return
@@ -211,7 +219,7 @@ object AdultProxyBackup {
     }
     DiagLogger.log(
       "PROXY",
-      "recovery: active proxy now ${winner.host}:${winner.port} " +
+      "recovery: active proxy switched " +
         "(pool ${toTest.size}, healthy ${outcomes.count { it.latencyMs != null }})",
     )
   }
@@ -223,19 +231,65 @@ object AdultProxyBackup {
 }
 
 /**
+ * fix264: per-thread signal that the CURRENT synchronous
+ * `chain.proceed` is the proxy fallback leg of a bypass request
+ * whose direct attempt just failed.
+ *
+ * Why a ThreadLocal is safe here:
+ * - OkHttp application interceptors run synchronously: the second
+ *   `chain.proceed` in [AdultWorkerInterceptor] executes the whole
+ *   downstream chain — route selection ([AdultProxyBackupSelector
+ *   .select]) included — on the very thread that set this flag,
+ *   before `proceed` returns. There is no thread hand-off inside a
+ *   single call, for synchronous and asynchronous calls alike (an
+ *   async call's dispatcher thread runs the interceptors itself).
+ * - The flag is set immediately before that one `proceed` and
+ *   removed in a `finally`, so it cannot outlive the fallback leg:
+ *   the next request that reuses this pooled dispatcher thread
+ *   starts clean, and concurrent requests on other threads never
+ *   see it.
+ * - Even in the worst case (a hypothetical nested synchronous call
+ *   to a proxy host on the same thread during the fallback leg),
+ *   the selector still gates on [AdultHosts.isProxyHost], so the
+ *   flag can only ever route a proxy host through the proxy chain —
+ *   the same route it would take with the bypass off. It can never
+ *   send a worker host or a normal-anime host through the proxy,
+ *   and it can never make a proxy host go direct.
+ */
+object AdultProxyFallback {
+  private val active = ThreadLocal<Boolean>()
+
+  fun isActive(): Boolean = active.get() == true
+
+  /** Runs [block] with the fallback flag set; always clears it. */
+  fun <T> withProxy(block: () -> T): T {
+    val previous = active.get()
+    active.set(true)
+    try {
+      return block()
+    } finally {
+      if (previous == null) active.remove() else active.set(previous)
+    }
+  }
+}
+
+/**
  * The shared client's ProxySelector: the proxy chain for proxy
  * hosts only, [Proxy.NO_PROXY] for everything else (worker hosts,
  * normal anime, subscription check). While the VPN bypass is on,
- * proxy hosts also go direct. Never throws.
+ * proxy hosts go direct — except during the one fallback leg
+ * signalled by [AdultProxyFallback] (fix264), where the chain
+ * answers exactly as it does with the bypass off. Never throws.
  */
 class AdultProxyBackupSelector : ProxySelector() {
   override fun select(uri: URI?): List<Proxy> {
     return try {
       val host = uri?.host?.lowercase().orEmpty()
-      if (host.isBlank() || AdultWorkerManager.bypassActive) {
+      if (host.isBlank()) return listOf(Proxy.NO_PROXY)
+      if (!AdultHosts.isProxyHost(host)) return listOf(Proxy.NO_PROXY)
+      if (AdultWorkerManager.bypassActive && !AdultProxyFallback.isActive()) {
         return listOf(Proxy.NO_PROXY)
       }
-      if (!AdultHosts.isProxyHost(host)) return listOf(Proxy.NO_PROXY)
       AdultProxyBackup.chain().map { it.toJavaProxy() }
     } catch (_: Exception) {
       listOf(Proxy.NO_PROXY)
@@ -248,8 +302,7 @@ class AdultProxyBackupSelector : ProxySelector() {
       DiagLogger.log(
         "PROXY",
         "connect-failed host=${uri?.host ?: "?"} " +
-          "proxy=${address?.let { "${it.hostString}:${it.port}" } ?: "?"} " +
-          "err=${ioe?.let { it::class.simpleName } ?: "?"}",
+          "err=${ioe?.let { DiagLogger.errLabel(it) } ?: "?"}",
       )
       AdultProxyBackup.onConnectFailed(address)
     }
