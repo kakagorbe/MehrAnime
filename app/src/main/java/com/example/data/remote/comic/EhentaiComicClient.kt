@@ -173,7 +173,11 @@ class EhentaiComicClient(
         cursors.getOrPut(signature) { HashMap() }[page + 1] = next
       }
       val listPage = ComicListPage(items = items, hasMore = next != null)
-      putCache(searchCache, url, listPage)
+      // fix266: an empty page (blocked shell) is never
+      // cached, so the next attempt reaches the network.
+      if (listPage.items.isNotEmpty()) {
+        putCache(searchCache, url, listPage)
+      }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
@@ -202,7 +206,9 @@ class EhentaiComicClient(
     }
     val html = okHttpClient.fetchComicHtml(url)
     val all = parseList(html)
-    putCache(searchCache, url, ComicListPage(items = all, hasMore = false))
+    if (all.isNotEmpty()) {
+      putCache(searchCache, url, ComicListPage(items = all, hasMore = false))
+    }
     return NetworkResult.Success(
       ComicListPage(items = filterPopular(all, filters), hasMore = false)
     )
@@ -236,7 +242,12 @@ class EhentaiComicClient(
     return try {
       val html = okHttpClient.fetchComicHtml("$BASE/g/$gid/$token/")
       val details = parseDetails(html, sourceKey)
-      putCache(detailsCache, sourceKey, details)
+      // fix266: shell details (no real title/pages) stay
+      // uncached so a retry can reach the network.
+      if (details.summary.title.isNotBlank() &&
+        (details.summary.pageCount ?: 0) > 0) {
+        putCache(detailsCache, sourceKey, details)
+      }
       NetworkResult.Success(details)
     } catch (e: CancellationException) {
       throw e
@@ -315,7 +326,9 @@ class EhentaiComicClient(
             ),
           pages = pages,
         )
-      putCache(chapterCache, sourceKey, content)
+      if (content.pages.isNotEmpty()) {
+        putCache(chapterCache, sourceKey, content)
+      }
       NetworkResult.Success(content)
     } catch (e: CancellationException) {
       throw e
