@@ -1446,7 +1446,9 @@ class AnimexApiClient(
     private const val COUNTRY_SCAN_MAX_PAGES = 80
     private const val MAX_COUNTRY_SCAN_CACHE = 8
     private const val COUNTRY_SCAN_CACHE_TTL_MS = 5 * 60 * 1000L
-    const val ANIMEX_BASE = "https://animex.pro"
+    // fix265: site moved to animex.ing; request hosts still rotate
+    // per attempt, this prefix only anchors relative poster URLs.
+    const val ANIMEX_BASE = "https://animex.ing"
     private const val MAX_RESULTS_TO_TRY = 3
     private const val MIN_MATCH_SCORE = 0.80
     private const val MIN_TOKEN_SIMILARITY = 0.5
