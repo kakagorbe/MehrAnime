@@ -1479,31 +1479,6 @@ class SexVideoApiClient(
       mp4.sortedByDescending { it.height ?: 0 }
   }
 
-  /** The JSON array text after `"key":`, bracket-matched. */
-  private fun extractJsonArray(html: String, key: String): String? {
-    val keyIndex = html.indexOf(key)
-    if (keyIndex < 0) return null
-    val start = html.indexOf('[', keyIndex)
-    if (start < 0) return null
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for (i in start until html.length) {
-      val c = html[i]
-      when {
-        escaped -> escaped = false
-        c == '\\' && inString -> escaped = true
-        c == '"' -> inString = !inString
-        !inString && c == '[' -> depth += 1
-        !inString && c == ']' -> {
-          depth -= 1
-          if (depth == 0) return html.substring(start, i + 1)
-        }
-      }
-    }
-    return null
-  }
-
   /** mediaDefinitions quality: number, "720", or [720, ...]. */
   private fun pornhubQualityHeight(value: Any?): Int? =
     when (value) {
