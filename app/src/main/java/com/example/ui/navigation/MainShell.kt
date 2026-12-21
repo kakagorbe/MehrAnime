@@ -362,10 +362,12 @@ fun MainShell(
       )
     }
   val downloadRepository =
-    remember(appContext, database) {
+    remember(appContext, database, animeRepository) {
       DownloadRepositoryImpl(
         appContext = appContext,
         downloadDao = database.downloadDao(),
+        // fix267: fresh-link re-resolve on FAILED resume.
+        animeRepository = animeRepository,
       )
     }
 
