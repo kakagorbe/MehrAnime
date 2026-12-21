@@ -38,11 +38,11 @@ import okhttp3.OkHttpClient
  * Honest mapping: the catalogue is western/English, so only
  * type COMIC / country WESTERN / language ENGLISH are served;
  * status exists only as the ongoing tag (completed archives
- * 404). There is NO working text search (`?s=` and `/search/`
- * answer "no posts matched", wp-json search 404s — re-verified
- * this round), so a typed query is not supported rather than
- * faked; searching this source happens through the genre/tag
- * filter. Genre vocabulary comes from the live tag index
+ * 404). fix267: a typed query now runs the site search and
+ * title-filters its cards (falling back to the archive page
+ * with the same title filter), instead of declining the
+ * source outright. Genre vocabulary comes from the live tag
+ * index
  * ordered by count (`/comics/tags/?orderby=count`, 24/page,
  * first ten pages); the taxonomy is messy — elongated slugs
  * (big-breastss, full-colorrr) and misspellings (beastiality) —
@@ -75,8 +75,8 @@ class HdPornComicsComicClient(
     // 1.0.81: multi-genre AND is native here — WordPress tag
     // archives join slugs with '+' (/tag/a+b/; verified live:
     // every card carries both tags, a nonsense tag empties it).
-    // No working text search on the site; never fake one.
-    if (filters.query.isNotBlank()) return false
+    // fix267: query is served by site search + title filter
+    // in search(); it combines with one archive route.
     if (filters.type != null && filters.type != ComicType.COMIC) {
       return false
     }
@@ -129,10 +129,33 @@ class HdPornComicsComicClient(
     page: Int,
   ): NetworkResult<ComicListPage> {
     return try {
+      val query = filters.query.trim()
       val url = listUrl(filters, page)
-      cached(searchCache, url)?.let { return NetworkResult.Success(it) }
-      val html = okHttpClient.fetchComicHtml(url)
-      val items = parseCards(html)
+      val cacheKey = if (query.isBlank()) url else "$url|q=$query"
+      cached(searchCache, cacheKey)?.let { return NetworkResult.Success(it) }
+      var html = ""
+      var items: List<ComicSummary> = emptyList()
+      if (query.isNotBlank()) {
+        // fix267: site search first, title-filtered; when it
+        // answers no matching card, the archive route with the
+        // same title filter is the honest fallback.
+        val searchUrl =
+          if (page > 1) {
+            "$BASE/page/$page/?s=" + comicEncode(query)
+          } else {
+            "$BASE/?s=" + comicEncode(query)
+          }
+        html = runCatching { okHttpClient.fetchComicHtml(searchUrl) }
+          .getOrDefault("")
+        items = titleFiltered(parseCards(html), query)
+        if (items.isEmpty()) {
+          html = okHttpClient.fetchComicHtml(url)
+          items = titleFiltered(parseCards(html), query)
+        }
+      } else {
+        html = okHttpClient.fetchComicHtml(url)
+        items = parseCards(html)
+      }
       val listPage =
         ComicListPage(
           items = items,
@@ -142,13 +165,27 @@ class HdPornComicsComicClient(
       // fix266: an empty page (blocked shell) is never
       // cached, so the next attempt reaches the network.
       if (listPage.items.isNotEmpty()) {
-        putCache(searchCache, url, listPage)
+        putCache(searchCache, cacheKey, listPage)
       }
       NetworkResult.Success(listPage)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       NetworkResult.Error(comicMapFailure(e))
+    }
+  }
+
+  /** fix267: every query token must appear in the title. */
+  private fun titleFiltered(
+    items: List<ComicSummary>,
+    query: String,
+  ): List<ComicSummary> {
+    val tokens = query.lowercase().split(Regex("\\s+"))
+      .filter { it.isNotBlank() }
+    if (tokens.isEmpty()) return items
+    return items.filter { item ->
+      val title = item.title.lowercase()
+      tokens.all { it in title }
     }
   }
 
