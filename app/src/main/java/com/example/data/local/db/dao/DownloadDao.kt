@@ -122,6 +122,27 @@ interface DownloadDao {
     updatedAt: Long = System.currentTimeMillis(),
   )
 
+  /**
+   * fix267: swap in a freshly re-resolved link on resume
+   * (expired-token recovery) without touching progress.
+   */
+  @Query(
+    "UPDATE downloads SET streamUrl = :streamUrl, referer = :referer, " +
+      "userAgent = :userAgent, subtitleUrl = :subtitleUrl, " +
+      "sourceName = :sourceName, qualityLabel = :qualityLabel, " +
+      "errorMessage = NULL, updatedAtEpochMs = :updatedAt WHERE id = :id"
+  )
+  suspend fun updateFreshLink(
+    id: String,
+    streamUrl: String,
+    referer: String,
+    userAgent: String,
+    subtitleUrl: String?,
+    sourceName: String,
+    qualityLabel: String,
+    updatedAt: Long = System.currentTimeMillis(),
+  )
+
   @Query("DELETE FROM downloads WHERE id = :id")
   suspend fun deleteById(id: String)
 
