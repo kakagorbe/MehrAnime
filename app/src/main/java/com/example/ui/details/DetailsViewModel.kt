@@ -11,6 +11,7 @@ import com.example.data.remote.streaming.SourceIds
 import com.example.data.remote.streaming.StreamAudioType
 import com.example.data.remote.streaming.StreamLink
 import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.streaming.pickNearestQualityIndex
 import com.example.domain.model.Anime
 import com.example.domain.model.ContinueWatchingProgress
 import com.example.domain.model.DownloadItem
@@ -1322,12 +1323,11 @@ class DetailsViewModel(
         if (qualities.isEmpty()) {
           _downloadFeedback.emit(DownloadFeedbackEvent.NoDirectLink)
         } else {
-          val selected =
-            if (qualities.any { it.contains(preferredQualityLabel, ignoreCase = true) }) {
-              qualities.first { it.contains(preferredQualityLabel, ignoreCase = true) }
-            } else {
-              qualities.first()
-            }
+          // fix267: exact, nearest lower, nearest higher.
+          val selected = qualities[
+            pickNearestQualityIndex(qualities, preferredQualityLabel)
+              .coerceAtLeast(0)
+          ]
           _uiState.update { state ->
             if (state is DetailsUiState.Success) {
               state.copy(
@@ -1390,16 +1390,7 @@ class DetailsViewModel(
       viewModelScope.launch {
         _streamResolutionState.value =
           StreamResolutionState.Resolving(episodeNumber = episode.episodeNumber)
-        val subResult =
-          withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            animeRepository.resolveEpisodeStreams(
-              anime = anime,
-              episodeNumber = episode.episodeNumber,
-              audioType = StreamAudioType.PERSIAN_SUB,
-              seasonNumber = effectiveSeasonNumber(episode),
-            )
-          }
-        val chosen = subResult?.let { pickDownloadable(it, preferredQualityLabel) }
+        val chosen = resolveDownloadable(anime, episode, preferredQualityLabel)
 
         _streamResolutionState.value = StreamResolutionState.Idle
         if (chosen != null) {
@@ -1408,6 +1399,8 @@ class DetailsViewModel(
               url = chosen.url,
               episode = episode,
               qualityLabel = preferredQualityLabel,
+              needsHeaders = chosen.headers["Referer"]
+                ?.isNotBlank() == true,
             )
           )
         } else {
@@ -1441,16 +1434,7 @@ class DetailsViewModel(
       viewModelScope.launch {
         _streamResolutionState.value =
           StreamResolutionState.Resolving(episodeNumber = episode.episodeNumber)
-        val subResult =
-          withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-            animeRepository.resolveEpisodeStreams(
-              anime = anime,
-              episodeNumber = episode.episodeNumber,
-              audioType = StreamAudioType.PERSIAN_SUB,
-              seasonNumber = effectiveSeasonNumber(episode),
-            )
-          }
-        val chosen = subResult?.let { pickDownloadable(it, preferredQualityLabel) }
+        val chosen = resolveDownloadable(anime, episode, preferredQualityLabel)
 
         if (chosen != null) {
           repo.enqueueDownload(anime = anime, episode = episode, streamLink = chosen)
@@ -1498,16 +1482,49 @@ class DetailsViewModel(
    * Picks the best direct link from a resolve result, swapping in the
    * source's preferred download URL when one is provided.
    */
+  /**
+   * fix267: resolve for download, walking to the NEXT
+   * downloadable source when the winning source only serves
+   * playback-only links (DASH / streaming-only). Bounded;
+   * each tried source is excluded once.
+   */
+  private suspend fun resolveDownloadable(
+    anime: Anime,
+    episode: Episode,
+    preferredQualityLabel: String,
+  ): StreamLink? {
+    val excluded = mutableSetOf<StreamingSource>()
+    repeat(4) {
+      val result = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
+        animeRepository.resolveEpisodeStreams(
+          anime = anime,
+          episodeNumber = episode.episodeNumber,
+          audioType = StreamAudioType.PERSIAN_SUB,
+          seasonNumber = effectiveSeasonNumber(episode),
+          excludedSources = excluded,
+        )
+      } ?: return null
+      pickDownloadable(result, preferredQualityLabel)?.let { return it }
+      val active = (result as? NetworkResult.Success)?.data?.activeSource
+        ?: return null
+      if (!excluded.add(active)) return null
+    }
+    return null
+  }
+
   private fun pickDownloadable(
     result: NetworkResult<ResolvedStreamsResult>,
     preferredQualityLabel: String,
   ): com.example.data.remote.streaming.StreamLink? {
     val data = (result as? NetworkResult.Success)?.data ?: return null
     val directLinks = data.links.filter { it.isDirectHlsOrVideo && isDownloadable(it) }
-    val chosen =
-      directLinks.firstOrNull {
-        it.qualityLabel.contains(preferredQualityLabel, ignoreCase = true)
-      } ?: directLinks.firstOrNull()
+    // fix267: exact, nearest lower, nearest higher.
+    val chosen = directLinks.getOrNull(
+      pickNearestQualityIndex(
+        directLinks.map { it.qualityLabel },
+        preferredQualityLabel,
+      ),
+    )
     return chosen?.let { link ->
       link.downloadUrl?.takeIf { it.isNotBlank() }?.let { link.copy(url = it) } ?: link
     }
