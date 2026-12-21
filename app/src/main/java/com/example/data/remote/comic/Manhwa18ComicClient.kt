@@ -45,10 +45,10 @@ import org.json.JSONObject
  * - genre browse: `/genre/<slug>?page=…`, client-filtered to
  *   items whose genre slugs carry an adult marker (the genre
  *   route items embed their genre slugs; live-verified)
- * - text search without a genre is NOT served by this source:
- *   `/tim-kiem` items carry no genres and its `is_adult_content`
- *   field is always 0, so adult items cannot be told apart
- *   there; supports() declines it and the other sources answer
+ * - text search (fix267): `/tim-kiem?q=` — its items may
+ *   carry no genres, so every candidate is adult-proven from
+ *   its embedded genres or, when absent, its details genres
+ *   before it can show; unproven items never serve
  * - details: `/manga/<slug>` (manga + chapters, newest first)
  * - chapter: `/manga/<slug>/<chapter-slug>` (chapterImages +
  *   prev/next chapter URLs)
@@ -70,8 +70,7 @@ class Manhwa18ComicClient(
   private var genreCache: Pair<List<ComicGenreOption>, Long>? = null
 
   override fun supports(filters: ComicFilters): Boolean {
-    // Typed search with no genre cannot be adult-verified here.
-    if (filters.query.isNotBlank() && filters.genres.isEmpty()) return false
+    // fix267: typed search runs /tim-kiem with adult proof.
     if (filters.type != null && filters.type != ComicType.MANHWA) return false
     if (filters.country != null && filters.country != ComicCountry.KOREA) return false
     if (filters.language != null && filters.language != ComicLanguage.ENGLISH) return false
@@ -92,26 +91,40 @@ class Manhwa18ComicClient(
       // here, so non-adult catalogue items are filtered out.
       val pickedSlugs =
         filters.genres.mapNotNull { it.manhwaSlug?.takeIf { s -> s.isNotBlank() } }
-      val genreSlug = pickedSlugs.firstOrNull() ?: "adult"
-      val url = "$BASE/genre/${encode(genreSlug)}?page=$page"
+      val query = filters.query.trim()
+      // fix267: a typed query goes to the site's own search
+      // route; plain browse/genre keeps the genre route.
+      val url = if (query.isNotBlank()) {
+        "$BASE/tim-kiem?q=${encode(query)}&page=$page"
+      } else {
+        val genreSlug = pickedSlugs.firstOrNull() ?: "adult"
+        "$BASE/genre/${encode(genreSlug)}?page=$page"
+      }
       val props = fetchProps(url)
       val paginate = props.optJSONObject("paginate") ?: props.optJSONObject("mangas")
       val data = paginate?.optJSONArray("data") ?: JSONArray()
       var items = ArrayList<ComicSummary>(data.length())
       for (i in 0 until data.length()) {
         val obj = data.optJSONObject(i) ?: continue
-        if (!isAdultItem(obj)) continue
-        // 1.0.79: multi-genre AND on the embedded genre slugs.
-        if (!genreSlugsOf(obj).containsAll(pickedSlugs)) continue
-        items.add(parseListItem(obj))
-      }
-      // The genre route takes no q/status — apply them here.
-      val query = filters.query.trim()
-      if (query.isNotBlank()) {
-        items =
-          ArrayList(
-            items.filter { it.title.contains(query, ignoreCase = true) }
-          )
+        val slugs = genreSlugsOf(obj)
+        if (slugs.isNotEmpty()) {
+          if (!isAdultItem(obj)) continue
+          if (!slugs.containsAll(pickedSlugs)) continue
+          items.add(parseListItem(obj))
+        } else if (query.isNotBlank()) {
+          // No embedded genres on the search route: prove
+          // adult + picked genres from the details payload.
+          val slug = obj.optString("slug").trim()
+          if (slug.isBlank()) continue
+          val proven = runCatching {
+            val manga = fetchProps("$BASE/manga/${encode(slug)}")
+              .optJSONObject("manga")
+            val detailSlugs = manga?.let { genreSlugsOf(it) }.orEmpty()
+            detailSlugs.any { it in ADULT_GENRE_SLUGS } &&
+              detailSlugs.containsAll(pickedSlugs)
+          }.getOrDefault(false)
+          if (proven) items.add(parseListItem(obj))
+        }
       }
       if (filters.status != null) {
         items = ArrayList(items.filter { it.status == filters.status })
