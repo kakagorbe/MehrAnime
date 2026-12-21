@@ -251,6 +251,42 @@ fun normalizeQualityLabel(raw: String?): String {
   }
 }
 
+/** Height in a quality label ("720p" -> 720), null when unknown. */
+fun qualityHeightOf(label: String?): Int? =
+  Regex("(\\d{3,4})").find(label.orEmpty())
+    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+/**
+ * fix267: the ONE quality-fallback rule everywhere (initial
+ * pick, playback fallback, download pick): exact height first,
+ * then the nearest LOWER height, then the nearest higher.
+ * Unknown-height labels are last resorts in list order.
+ * Returns an index into [labels], or -1 when empty.
+ */
+fun pickNearestQualityIndex(
+  labels: List<String>,
+  preferredLabel: String,
+): Int {
+  if (labels.isEmpty()) return -1
+  val preferred = qualityHeightOf(preferredLabel)
+  val exact =
+    labels.indexOfFirst { it.contains(preferredLabel, ignoreCase = true) }
+  if (exact >= 0) return exact
+  if (preferred == null) return 0
+  val heights = labels.map { qualityHeightOf(it) }
+  val lower =
+    heights.indices
+      .filter { (heights[it] ?: Int.MAX_VALUE) < preferred }
+      .maxByOrNull { heights[it] ?: 0 }
+  if (lower != null) return lower
+  val higher =
+    heights.indices
+      .filter { (heights[it] ?: 0) > preferred }
+      .minByOrNull { heights[it] ?: Int.MAX_VALUE }
+  if (higher != null) return higher
+  return heights.indexOfFirst { it == null }.takeIf { it >= 0 } ?: 0
+}
+
 /**
  * Audio type of a stream link.
  *
