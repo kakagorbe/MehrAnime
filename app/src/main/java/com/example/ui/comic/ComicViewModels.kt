@@ -829,6 +829,11 @@ data class ComicReaderUiState(
   val isUnreachable: Boolean = false,
   // 1.0.77: see ComicDetailsUiState.isNotFound.
   val isNotFound: Boolean = false,
+  // fix267: a failed chapter switch stays VISIBLE over the
+  // current chapter (it used to fail silently behind it),
+  // with the failure kind for an honest message + retry.
+  val chapterError: NetworkFailure? = null,
+  val failedChapterId: String? = null,
   // fix220: download state per chapter id; the top bar shows the
   // current chapter's state (download / progress / downloaded).
   val downloadsByChapter: Map<String, ComicDownloadItem> = emptyMap(),
@@ -922,7 +927,9 @@ class ComicReaderViewModel(
   }
 
   fun retry() {
-    val chapterId = _uiState.value.content?.chapter?.id ?: initialChapterId
+    // fix267: retry the chapter that actually failed.
+    val chapterId = _uiState.value.failedChapterId
+      ?: _uiState.value.content?.chapter?.id ?: initialChapterId
     loadDetails()
     openChapter(chapterId, _uiState.value.initialPage)
   }
@@ -935,6 +942,8 @@ class ComicReaderViewModel(
         isLoading = true,
         isUnreachable = false,
         isNotFound = false,
+        chapterError = null,
+        failedChapterId = null,
         initialPage = page,
       )
     }
@@ -969,6 +978,8 @@ class ComicReaderViewModel(
                 isLoading = false,
                 isUnreachable = false,
                 isNotFound = false,
+                chapterError = null,
+                failedChapterId = null,
                 initialPage =
                   page.coerceIn(0, (result.data.pages.size - 1).coerceAtLeast(0)),
               )
@@ -981,6 +992,8 @@ class ComicReaderViewModel(
                 isLoading = false,
                 isUnreachable = true,
                 isNotFound = result.failure is NetworkFailure.NotFound,
+                chapterError = result.failure,
+                failedChapterId = chapterId,
               )
             }
         }
