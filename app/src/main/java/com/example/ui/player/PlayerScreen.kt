@@ -492,6 +492,29 @@ fun PlayerScreen(
               Text(text = stringResource(R.string.cd_back))
             }
           }
+          // fix267: the error card always has an escape —
+          // external player, or picking another quality —
+          // not only retry/back.
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            TextButton(
+              onClick = onPlayWithExternalPlayer,
+              modifier =
+                Modifier.minimumInteractiveComponentSize()
+                  .testTag("player_error_external"),
+            ) {
+              Text(text = stringResource(R.string.player_external_player))
+            }
+            if (qualityOptions.isNotEmpty()) {
+              TextButton(
+                onClick = { activeSheet = PlayerSheetType.QUALITY },
+                modifier =
+                  Modifier.minimumInteractiveComponentSize()
+                    .testTag("player_error_quality"),
+              ) {
+                Text(text = stringResource(R.string.player_quality_label))
+              }
+            }
+          }
           if (reportSent) {
             Text(
               text = stringResource(R.string.player_report_broken_link_done),
