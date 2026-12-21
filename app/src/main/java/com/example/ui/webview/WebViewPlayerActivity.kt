@@ -105,6 +105,24 @@ class WebViewPlayerActivity : ComponentActivity() {
   // M-P6: a WebView state saved across rotation, consumed when the view is built.
   private var savedWebViewState: Bundle? = null
   private val mainHandler = Handler(Looper.getMainLooper())
+  // fix267: the original embed URL + Referer, kept so a
+  // retry reloads WITH its headers (reload() drops them).
+  private var embedUrl: String = ""
+  private var embedReferer: String = ""
+  private var loadTimeoutRunnable: Runnable? = null
+
+  private fun reloadEmbedWithHeaders() {
+    val headers =
+      if (embedReferer.isNotBlank()) mapOf("Referer" to embedReferer)
+      else emptyMap()
+    webViewErrorState = false
+    isLoadingState = true
+    if (embedUrl.isNotBlank()) {
+      webViewRef?.loadUrl(embedUrl, headers)
+    } else {
+      webViewRef?.reload()
+    }
+  }
 
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -122,6 +140,8 @@ class WebViewPlayerActivity : ComponentActivity() {
     val pageTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
     val sourceName = intent.getStringExtra(EXTRA_SOURCE_NAME).orEmpty()
     val referer = intent.getStringExtra(EXTRA_REFERER).orEmpty()
+    embedUrl = initialUrl
+    embedReferer = referer
     // M-P6: a WebView state saved across rotation, restored when the view is built.
     savedWebViewState = savedInstanceState?.getBundle(KEY_WEBVIEW_STATE)
 
@@ -237,7 +257,7 @@ class WebViewPlayerActivity : ComponentActivity() {
                       color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                       IconButton(
-                        onClick = { webViewRef?.reload() },
+                        onClick = { reloadEmbedWithHeaders() },
                         modifier =
                           Modifier.minimumInteractiveComponentSize()
                             .testTag("webview_reload_button"),
@@ -298,10 +318,7 @@ class WebViewPlayerActivity : ComponentActivity() {
           // M-P16: load-error card with retry / back.
           if (webViewErrorState) {
             WebViewErrorCard(
-              onRetry = {
-                webViewErrorState = false
-                webViewRef?.reload()
-              },
+              onRetry = { reloadEmbedWithHeaders() },
               onBack = { finish() },
             )
           }
@@ -354,12 +371,40 @@ class WebViewPlayerActivity : ComponentActivity() {
         isLoadingState = true
         // A fresh navigation supersedes any earlier load error.
         webViewErrorState = false
+        // fix267: a main frame that never finishes is a
+        // timeout error card, not an endless spinner.
+        loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+          if (isLoadingState) {
+            isLoadingState = false
+            webViewErrorState = true
+          }
+        }
+        loadTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 30_000L)
         view?.evaluateJavascript(AD_BLOCKER_JS, null)
       }
 
       override fun onPageFinished(view: WebView?, url: String?) {
         isLoadingState = false
+        loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         view?.evaluateJavascript(AD_BLOCKER_JS, null)
+      }
+
+      // fix267: HTTP errors on the main frame (403/404/5xx)
+      // show the same retry/back card as network errors.
+      override fun onReceivedHttpError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        errorResponse: WebResourceResponse?,
+      ) {
+        if (request?.isForMainFrame == true &&
+          (errorResponse?.statusCode ?: 0) >= 400
+        ) {
+          isLoadingState = false
+          loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+          webViewErrorState = true
+        }
       }
 
       override fun onReceivedError(
@@ -370,6 +415,7 @@ class WebViewPlayerActivity : ComponentActivity() {
         // M-P16: only main-frame failures show the retry/back card.
         if (request?.isForMainFrame == true) {
           isLoadingState = false
+          loadTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
           webViewErrorState = true
         }
       }
