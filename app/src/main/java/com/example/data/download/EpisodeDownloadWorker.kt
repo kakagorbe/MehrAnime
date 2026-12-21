@@ -434,7 +434,9 @@ class EpisodeDownloadWorker(
           id = downloadId,
           status = DownloadStatus.FAILED.raw,
           localFilePath = targetFile?.absolutePath,
-          errorMessage = e.localizedMessage ?: applicationContext.getString(R.string.download_err_generic),
+          // fix267: categorized Persian message, never a raw
+          // exception string on the row.
+          errorMessage = categorizedDownloadError(e),
         )
         // 1.0.68: a failed head hands the turn to the next queued download.
         runCatching {
@@ -1286,6 +1288,31 @@ class EpisodeDownloadWorker(
    * 4xx, encrypted HLS, DASH, no segments, empty body — is
    * permanent and fails the row at once.
    */
+  /** fix267: failure kind -> honest Persian row message. */
+  private fun categorizedDownloadError(e: Exception): String {
+    val httpCode = when (e) {
+      is HttpStatusException -> e.code
+      else -> HTTP_CODE_REGEX.find(e.message.orEmpty())
+        ?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+    val ctx = applicationContext
+    return when {
+      httpCode == 403 || httpCode == 410 ->
+        ctx.getString(R.string.download_err_expired)
+      httpCode == 404 -> ctx.getString(R.string.download_err_not_found)
+      httpCode == 408 -> ctx.getString(R.string.download_err_timeout)
+      httpCode != null && httpCode in 500..599 ->
+        ctx.getString(R.string.download_err_server, httpCode)
+      e is java.net.SocketTimeoutException ->
+        ctx.getString(R.string.download_err_timeout)
+      e is IOException -> ctx.getString(R.string.download_err_network)
+      e is java.io.FileNotFoundException ->
+        ctx.getString(R.string.download_err_storage)
+      else -> e.message?.takeIf { it.isNotBlank() }
+        ?: ctx.getString(R.string.download_err_generic)
+    }
+  }
+
   private fun isTransientFailure(e: Exception): Boolean {
     val httpCode = when (e) {
       is HttpStatusException -> e.code
