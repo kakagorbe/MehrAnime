@@ -377,9 +377,20 @@ class HentaiMamaApiClient(
       Regex("\"label\"\\s*:\\s*\"([^\"]+)\"")
         .find(labelScope)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     // 720p cap: 1080p is dropped, never relabelled, never offered.
-    if ("1080" in label) return
-    val normalized = normalizeQualityLabel(label)
-    if (normalized.isBlank() || normalized == "1080p") return
+    if ("1080" in label || "1080" in file) return
+    // fix267: a mirror entry with NO label is still a real
+    // stream — infer the height from the file URL when it
+    // carries one, else keep the honest unknown label ("")
+    // instead of dropping the whole mirror.
+    val inferred =
+      Regex("(2160|1080|720|480|360|240)p?", RegexOption.IGNORE_CASE)
+        .find(file)?.groupValues?.getOrNull(1)
+    if (inferred == "2160" || inferred == "1080") return
+    val normalized =
+      normalizeQualityLabel(label).ifBlank {
+        inferred?.let { normalizeQualityLabel(it + "p") }.orEmpty()
+      }
+    if (normalized == "1080p") return
     byUrl.getOrPut(file) {
       HentaiMamaLink(url = file, qualityLabel = normalized)
     }
