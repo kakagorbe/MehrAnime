@@ -100,6 +100,10 @@ object AdultHosts {
       // Hentai — pages, APIs, CDNs.
       "hanime.tv",
       "hanime-cdn.com",
+      // fix267: Hanime HLS segment + key hosts ride the Worker
+      // route like the rest of Hanime (they were direct before).
+      "htv-tsukuyomi.com",
+      "htv-services.com",
       "highwinds-cdn.com",
       "freeanimehentai.net",
       "watchhentai.net",
@@ -270,6 +274,12 @@ object AdultHosts {
       // chain is its best remaining chance and no worse
       // than the Worker 403 it replaces.
       "hentaimama.io",
+      // fix267: PornTrex session flow (page cookies -> get_file
+      // -> signed CDN) must stay on ONE egress IP; the Worker
+      // route split it and the resolve answered 410. The whole
+      // flow, CDN included, rides the private proxy now.
+      "porntrex.com",
+      "cdntrex.com",
       "e-hentai.org",
       "ehgt.org",
       "hath.network",
@@ -288,6 +298,7 @@ object AdultHosts {
       // ride the same route (links can be IP-bound).
       StreamingSource.HENTAIMAMA,
       StreamingSource.HQPORNER,
+      StreamingSource.PORNTREX,
     )
 
   private val dynamicWorkerHosts =
@@ -699,9 +710,9 @@ class AdultWorkerInterceptor : Interceptor {
       // cross; the list error stands honestly and a resume
       // re-enters this layer with a fresh request).
       val listError = IOException("Adult worker list unavailable")
-      if (!retryableBody(request) || chain.call().isCanceled() ||
-        hasRangeHeader(request)
-      ) {
+      // fix267: no Worker at all means no byte was served, so
+      // even a Range request may cross once (see hasRangeHeader).
+      if (!retryableBody(request) || chain.call().isCanceled()) {
         throw listError
       }
       return proceedViaProxyCross(chain, request, null, listError)
@@ -849,7 +860,9 @@ class AdultWorkerInterceptor : Interceptor {
           chain.proceed(request)
         }
       } catch (e: IOException) {
-        if (!retryableBody || chain.call().isCanceled() || rangeRequest) throw e
+        // fix267: a connection failure before any byte arrived
+        // may cross even for Range; an error ANSWER may not.
+        if (!retryableBody || chain.call().isCanceled()) throw e
         val workers = AdultWorkerManager.orderedWorkersBlocking()
         // No Worker to cross to: the proxy error stands, honest
         // and unmasked.
@@ -885,7 +898,7 @@ class AdultWorkerInterceptor : Interceptor {
         proceedViaWorkers(chain, request, workers, crossFallback = false)
       } catch (e: IOException) {
         if (chain.call().isCanceled() ||
-          !isErrorCode(proxyResponse.code)
+          !(isErrorCode(proxyResponse.code) || isResolveLikeGone(proxyResponse))
         ) {
           proxyResponse.close()
           throw e
@@ -945,7 +958,9 @@ class AdultWorkerInterceptor : Interceptor {
         if (firstError != null && e !== firstError) {
           e.addSuppressed(firstError)
         }
-        if (firstResponse != null && isErrorCode(firstResponse.code)) {
+        if (firstResponse != null &&
+          (isErrorCode(firstResponse.code) || isResolveLikeGone(firstResponse))
+        ) {
           DiagLogger.log(
             "PROXY",
             "cross fallback worker->proxy failed host=${request.url.host} " +
@@ -975,7 +990,45 @@ class AdultWorkerInterceptor : Interceptor {
     code == 403 || code == 429 || code in 500..599
 
   private fun isFailureResponse(response: Response): Boolean =
-    isErrorCode(response.code) || looksLikeBlockedShell(response)
+    isErrorCode(response.code) || isResolveLikeGone(response) ||
+      looksLikeBlockedShell(response)
+
+  /** Original target path (unwrapped from the Worker URL). */
+  private fun targetPath(response: Response): String {
+    val target =
+      AdultWorkerManager.unwrapUrl(response.request.url)
+        ?: response.request.url.toString()
+    return target.toHttpUrlOrNull()?.encodedPath?.lowercase().orEmpty()
+  }
+
+  private fun targetHost(response: Response): String {
+    val target =
+      AdultWorkerManager.unwrapUrl(response.request.url)
+        ?: response.request.url.toString()
+    return target.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
+  }
+
+  /**
+   * fix267: a 404/410 on a resolve-stage page (video/detail/
+   * gallery/embed) gets ONE controlled cross leg — the other
+   * egress may serve a page this one reports gone. Media files,
+   * posters and API list calls keep their honest 404: no cross,
+   * no extra traffic for every dead thumbnail.
+   */
+  private fun isResolveLikeGone(response: Response): Boolean {
+    if (response.code != 404 && response.code != 410) return false
+    val path = targetPath(response)
+    val mediaExt =
+      listOf(".mp4", ".m3u8", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".ts")
+    if (mediaExt.any { path.endsWith(it) }) return false
+    val markers =
+      listOf(
+        "view_video", "/video/", "/videos/", "/watch/", "/embed/",
+        "/gallery/", "/g/", "/manga/", "/hdporn/", "/porn-video/",
+        "/episode", "/chapter",
+      )
+    return markers.any { it in path }
+  }
 
   private fun retryableBody(request: Request): Boolean =
     request.body?.let { !it.isOneShot() && !it.isDuplex() } ?: true
@@ -1026,7 +1079,11 @@ class AdultWorkerInterceptor : Interceptor {
     // fix266 (final): Range requests never cross to the proxy
     // chain (see hasRangeHeader); every other cross condition
     // is unchanged.
+    // fix267: an error ANSWER never crosses for Range (bytes
+    // may already be spliced), but a connection failure before
+    // any byte may cross once like any other request.
     val crossAllowed = crossFallback && !hasRangeHeader(request)
+    val crossAllowedOnError = crossFallback
     var lastError: IOException? = null
     for ((index, worker) in workers.withIndex()) {
       val last = index == workers.lastIndex
@@ -1049,7 +1106,8 @@ class AdultWorkerInterceptor : Interceptor {
         // before, a non-shell 403 was promoted and returned from
         // the first Worker. The failed worker cools down either
         // way, so following requests try a healthy worker first.
-        val errorCode = isErrorCode(response.code)
+        val errorCode =
+          isErrorCode(response.code) || isResolveLikeGone(response)
         // fix238: a 200 can still be a dead end — one Worker
         // serves Pornhub/Tube8/Thumbzilla as an empty shell
         // (200, no cards) while the other serves them whole,
@@ -1112,7 +1170,7 @@ class AdultWorkerInterceptor : Interceptor {
         // fix266: every Worker threw — one proxy cross leg on
         // the normal route (never for a Range request); final
         // and honest everywhere else.
-        if (crossAllowed) {
+        if (crossAllowedOnError) {
           return proceedViaProxyCross(chain, request, null, e)
         }
         throw e
@@ -1170,6 +1228,31 @@ class AdultWorkerInterceptor : Interceptor {
       )
     if (markers.any { it in text }) return true
     if (response.code != 200) return false
+    // fix267: usable content first — a small healthy AJAX /
+    // embed / API answer (HentaiMama player fragment) and a
+    // comic page carrying real gallery cards (imhentai) are
+    // NOT shells, however small or age-worded they look.
+    if (hasUsableContent(text)) return false
+    val host = targetHost(response)
+    val path = targetPath(response)
+    // fix267: Pornhub gate page with no mediaDefinitions is a
+    // dead end even when related-video links decorate it; one
+    // cross leg may serve the real page.
+    if ("pornhub" in host && "mediadefinitions" !in text &&
+      listOf("age", "verify", "confirm", "gate", "18+").any { it in text }
+    ) {
+      return true
+    }
+    // fix267: a search/category 200 with zero cards on these
+    // tubes is a shell answer, not an empty result — cross once.
+    val searchPath =
+      listOf("/search", "searches", "/categories/", "/category/")
+        .any { it in path }
+    if (searchPath && !hasSearchCard(host, text) &&
+      listOf("tube8", "thumbzilla", "freepornvideos").any { it in host }
+    ) {
+      return true
+    }
     // fix266: age-wall shells (Thumbzilla answered one with zero
     // cards and no retry). Age wording alone is NOT a shell —
     // healthy pages carry it in the footer — so it only counts
@@ -1193,8 +1276,51 @@ class AdultWorkerInterceptor : Interceptor {
     }
     val declared = body.contentLength()
     val tiny = declared in 0..8192 || text.length < 8192
-    return tiny && "<a " !in text && "<a>" !in text
+    return tiny && "<a " !in text && "<a>" !in text &&
+      !hasVideoCardLink(text) && !hasComicCard(text)
   }
+
+  /**
+   * fix267: strong usable-content markers — a real player
+   * fragment, media definition, embed iframe or comic gallery
+   * card. Generic related-video links do NOT count here, so an
+   * age-wall decorated with them still reads as a shell above.
+   */
+  private fun hasUsableContent(text: String): Boolean {
+    val markers =
+      listOf(
+        "mediadefinitions", "video_url", "get_file", ".m3u8",
+        "<video", "dt_embed", "sources:", "sources =",
+        "gallery_title", "gallery_cat", "comic-card",
+        "chapterimages", "data-page=",
+      )
+    if (markers.any { it in text }) return true
+    if ("<iframe" in text && ("embed" in text || "player" in text)) {
+      return true
+    }
+    return hasComicCard(text)
+  }
+
+  /** fix267: a real comic gallery card/link in the peeked HTML. */
+  private fun hasComicCard(text: String): Boolean {
+    val markers =
+      listOf(
+        "/gallery/", "gallery-thumb", "gallery_thumb",
+        "class=\"gallery", "class='gallery", "/galleries/",
+        "comic-thumb", "manga-card",
+      )
+    return markers.any { it in text }
+  }
+
+  /** fix267: one real search card for the zero-card shell check. */
+  private fun hasSearchCard(host: String, text: String): Boolean =
+    when {
+      "freepornvideos" in host ->
+        "thumb_img" in text || "/videos/" in text
+      else ->
+        "video-box" in text || "data-video-id" in text ||
+          "/porn-video/" in text || "/watch/" in text
+    }
 
   /**
    * True when the ORIGINAL target path is a `/webmasters/` API
