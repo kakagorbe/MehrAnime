@@ -14,15 +14,9 @@ package com.example.data.remote.common
  * merely contain a stem as a substring survive.
  */
 internal object AdultContentBlacklist {
-  internal val exactPhrases: Set<String> =
-    setOf(
-      "monasolara",
-    )
+  internal val exactPhrases: Set<String> = emptySet()
 
-  internal val stems: Set<String> =
-    setOf(
-      "monasolara",
-    )
+  internal val stems: Set<String> = emptySet()
 
   fun normalize(value: String): String {
     val out = StringBuilder(value.length)
