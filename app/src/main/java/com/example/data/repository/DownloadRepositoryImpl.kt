@@ -12,13 +12,17 @@ import com.example.data.local.db.dao.DownloadDao
 import com.example.data.local.db.entity.DownloadItemEntity
 import com.example.data.remote.streaming.JsoupStreamingScraper
 import com.example.data.remote.streaming.StreamAudioType
+import com.example.data.remote.common.NetworkResult
 import com.example.data.remote.streaming.StreamLink
+import com.example.data.remote.streaming.StreamingSource
+import com.example.data.remote.streaming.pickNearestQualityIndex
 import com.example.domain.model.Anime
 import com.example.domain.model.DownloadExportFailure
 import com.example.domain.model.DownloadExportResult
 import com.example.domain.model.DownloadItem
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.Episode
+import com.example.domain.repository.AnimeRepository
 import com.example.domain.repository.DownloadRepository
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +35,9 @@ import com.example.domain.model.repairStoredPosterUrl
 class DownloadRepositoryImpl(
   private val appContext: Context,
   private val downloadDao: DownloadDao,
+  // fix267: optional so other call sites keep compiling;
+  // when present, a FAILED resume re-resolves a fresh link.
+  private val animeRepository: AnimeRepository? = null,
 ) : DownloadRepository {
 
   private val workManager: WorkManager by lazy { WorkManager.getInstance(appContext) }
@@ -208,6 +215,40 @@ class DownloadRepositoryImpl(
     ) {
       return
     }
+    // fix267: a FAILED (typically expired-token) resume first
+    // re-resolves a FRESH link for the same episode/quality;
+    // the partial file is kept when the quality matches, and
+    // the old link remains the fallback when resolve fails.
+    var keepBytes = existing.downloadedBytes
+    var keepTotal = existing.totalBytes
+    var keepPercent = existing.progressPercent
+    var keepPath = existing.localFilePath
+    if (existing.status == DownloadStatus.FAILED.raw) {
+      val fresh = runCatching { freshLinkFor(existing) }.getOrNull()
+      if (fresh != null) {
+        val sameQuality =
+          fresh.qualityLabel.equals(existing.qualityLabel, ignoreCase = true)
+        downloadDao.updateFreshLink(
+          id = downloadId,
+          streamUrl = fresh.url,
+          referer = fresh.headers["Referer"].orEmpty(),
+          userAgent = fresh.headers["User-Agent"].orEmpty().ifBlank {
+            JsoupStreamingScraper.DEFAULT_BROWSER_USER_AGENT
+          },
+          subtitleUrl = fresh.subtitleUrl,
+          sourceName = fresh.source.persianName,
+          qualityLabel = fresh.qualityLabel,
+        )
+        if (!sameQuality) {
+          // Different encode: never splice — restart clean.
+          existing.localFilePath?.let { deleteFileAndMeta(File(it)) }
+          keepBytes = 0L
+          keepTotal = 0L
+          keepPercent = 0
+          keepPath = null
+        }
+      }
+    }
     // 1.0.68: resume joins the queue at the tail (never jumps the line);
     // only the pump starts the worker when its turn comes. Progress and
     // the partial file are kept, so the resume is lossless.
@@ -215,12 +256,56 @@ class DownloadRepositoryImpl(
       id = downloadId,
       status = DownloadStatus.QUEUED.raw,
       queuedAt = now,
-      localFilePath = existing.localFilePath,
-      downloadedBytes = existing.downloadedBytes,
-      totalBytes = existing.totalBytes,
-      progressPercent = existing.progressPercent,
+      localFilePath = keepPath,
+      downloadedBytes = keepBytes,
+      totalBytes = keepTotal,
+      progressPercent = keepPercent,
     )
     runCatching { DownloadQueuePump.pump(downloadDao, workManager) }
+  }
+
+  /**
+   * fix267: fresh downloadable link for a failed row — next
+   * downloadable source included, nearest quality rule.
+   */
+  private suspend fun freshLinkFor(
+    existing: DownloadItemEntity,
+  ): StreamLink? {
+    val repo = animeRepository ?: return null
+    val anime = (repo.getAnimeDetails(existing.animeId)
+      as? NetworkResult.Success)?.data ?: return null
+    val audioType = runCatching {
+      StreamAudioType.valueOf(existing.audioType)
+    }.getOrDefault(StreamAudioType.PERSIAN_SUB)
+    val excluded = mutableSetOf<StreamingSource>()
+    repeat(4) {
+      val result = repo.resolveEpisodeStreams(
+        anime = anime,
+        episodeNumber = existing.episodeNumber,
+        audioType = audioType,
+        excludedSources = excluded,
+      )
+      val data = (result as? NetworkResult.Success)?.data ?: return null
+      val downloadable = data.links.filter { link ->
+        link.isDirectHlsOrVideo &&
+          link.source != StreamingSource.HSTREAM &&
+          link.source != StreamingSource.OPPAISTREAM &&
+          !(link.downloadUrl ?: link.url)
+            .substringBefore('?').endsWith(".mpd", ignoreCase = true)
+      }
+      val chosen = downloadable.getOrNull(
+        pickNearestQualityIndex(
+          downloadable.map { it.qualityLabel },
+          existing.qualityLabel,
+        ),
+      )
+      if (chosen != null) {
+        return chosen.downloadUrl?.takeIf { it.isNotBlank() }
+          ?.let { chosen.copy(url = it) } ?: chosen
+      }
+      if (!excluded.add(data.activeSource)) return null
+    }
+    return null
   }
 
   override suspend fun deleteDownload(downloadId: String) {
