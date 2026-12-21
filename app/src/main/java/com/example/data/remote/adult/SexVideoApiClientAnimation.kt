@@ -338,8 +338,12 @@ suspend fun SexVideoApiClient.fetchAnimationTags(item: SexVideoItem): NetworkRes
         // Thumbzilla detail categories are the same Aylo
         // categories-tags bubbles as Tube8 (cartoon sample
         // 8/8 scoped Cartoon, home/channel samples 0/8).
+        // fix267: FPV detail tags moved between the category
+        // and tag routes; both btn_tag forms are the video's
+        // own scoped list (nav/related use other classes).
         SexVideoSource.FREEPORNVIDEOS ->
-          "a.btn_tag[href*=/categories/]"
+          "a.btn_tag[href*=/categories/], a.btn_tag[href*=/tags/], " +
+            ".video-tags a.btn_tag"
         SexVideoSource.THUMBZILLA -> "a.categories-tags"
         else -> null
       }
