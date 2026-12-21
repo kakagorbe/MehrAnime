@@ -29,6 +29,9 @@ sealed interface DownloadFeedbackEvent {
     val url: String,
     val episode: Episode,
     val qualityLabel: String,
+    // fix267: the link needs a Referer header ADM cannot
+    // send — the screen warns before the handoff.
+    val needsHeaders: Boolean = false,
   ) : DownloadFeedbackEvent
 }
 
