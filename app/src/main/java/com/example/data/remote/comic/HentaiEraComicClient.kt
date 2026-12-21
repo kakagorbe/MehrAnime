@@ -20,8 +20,10 @@ import okhttp3.OkHttpClient
  * from `/tags/popular/` (labels derived from the slugs, the
  * page itself shows covers only).
  *
- * Covers/pages on m<N>.hentaiera.com (jpg; thumbnail `<N>t.jpg`,
- * full `<N>.jpg`). Research saw page images time out without a
+ * Covers/pages on m<N>.hentaiera.com (jpg or webp; thumbnail
+ * `<N>t.<ext>`, full `<N>.<ext>` — fix267: the extension is
+ * read from the page, never assumed jpg). Research saw page
+ * images time out without a
  * Referer; this round's probe loaded them both ways through
  * the proxy, and Coil sends no Referer — if that regresses,
  * this source's pages are the first place to look.
@@ -88,8 +90,15 @@ class HentaiEraComicClient(
       comicFirstGroup(html, PAGES_REGEX)?.toIntOrNull()
         ?: THUMB_REGEX.findAll(html).count().takeIf { it > 0 }
         ?: 0
+    val pageBaseMatch = PAGE_BASE_REGEX.find(html)
     val pageBase =
-      comicFirstGroup(html, PAGE_BASE_REGEX)?.let { "$it/" }.orEmpty()
+      pageBaseMatch?.groupValues?.getOrNull(1)?.let { "$it/" }.orEmpty()
+    // fix267: real extension from the thumbnail URL (webp
+    // galleries 404'd on every page when jpg was assumed).
+    val pageExt =
+      pageBaseMatch?.groupValues?.getOrNull(2)?.lowercase()
+        ?.takeIf { it in setOf("jpg", "jpeg", "webp", "png") }
+        ?: "jpg"
     val (type, country) =
       typeCountryOf(info["Category"]?.firstOrNull().orEmpty())
     val summary =
@@ -127,8 +136,8 @@ class HentaiEraComicClient(
       details = details,
       pageBaseUrl = pageBase,
       pageCount = pageCount,
-      thumbExt = "jpg",
-      fullExt = "jpg",
+      thumbExt = pageExt,
+      fullExt = pageExt,
     )
   }
 
@@ -175,11 +184,17 @@ class HentaiEraComicClient(
       )
     private val H1_REGEX = Regex("<h1[^>]*>([^<]+)</h1>")
     private val COVER_REGEX =
-      Regex("(https://m\\d+\\.hentaiera\\.com/[^\"/]+/[^\"/]+/cover\\.jpg)")
+      Regex(
+        "(https://m\\d+\\.hentaiera\\.com/[^\"/]+/[^\"/]+/cover\\.(?:jpg|jpeg|webp|png))"
+      )
     private val PAGE_BASE_REGEX =
-      Regex("(https://m\\d+\\.hentaiera\\.com/[^\"/]+/[^\"/]+)/\\d+t\\.jpg")
+      Regex(
+        "(https://m\\d+\\.hentaiera\\.com/[^\"/]+/[^\"/]+)/\\d+t\\.(jpg|jpeg|webp|png)"
+      )
     private val THUMB_REGEX =
-      Regex("https://m\\d+\\.hentaiera\\.com/[^\"]+/\\d+t\\.jpg")
+      Regex(
+        "https://m\\d+\\.hentaiera\\.com/[^\"]+/\\d+t\\.(?:jpg|jpeg|webp|png)"
+      )
     private val PAGES_REGEX = Regex("(\\d+) Pages")
     private val VOCAB_REGEX = Regex("href=\"/tag/([^\"/]+)/popular/\"")
     private val INFO_BLOCK_REGEX =
