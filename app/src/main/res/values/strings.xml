@@ -853,4 +853,26 @@
     <string name="app_update_install_button">نصب</string>
     <string name="app_update_retry_button">تلاش دوباره</string>
     <string name="app_update_notes">توضیحات آپدیت</string>
+    <string name="player_error_expired">لینک پخش منقضی شده است؛ دوباره تلاش کنید تا لینک تازه گرفته شود.</string>
+    <string name="player_error_not_found">این ویدیو در منبع پیدا نشد.</string>
+    <string name="player_error_network">اتصال شبکه قطع شد؛ اینترنت را بررسی کنید و دوباره تلاش کنید.</string>
+    <string name="player_error_timeout">پاسخ منبع طول کشید؛ دوباره تلاش کنید.</string>
+    <string name="player_error_decoder">این فایل روی گوشی قابل پخش نیست؛ کیفیت دیگری را امتحان کنید.</string>
+    <string name="player_error_no_quality">هیچ کیفیتی برای پخش پیدا نشد.</string>
+    <string name="player_external_header_warning_title">پخش خارجی ممکن است کار نکند</string>
+    <string name="player_external_header_warning">این لینک برای پخش به هدر نیاز دارد و برنامه خارجی آن را نمی‌فرستد؛ ممکن است باز نشود. پخش داخل برنامه مطمئن‌تر است.</string>
+    <string name="player_external_continue">ادامه با برنامه خارجی</string>
+    <string name="player_stay_internal">پخش داخل برنامه</string>
+    <string name="adm_header_warning_title">ارسال به ADM ممکن است کار نکند</string>
+    <string name="adm_header_warning">این لینک برای دانلود به هدر نیاز دارد و ADM آن را نمی‌فرستد؛ ممکن است دانلود نشود. دانلود داخل برنامه مطمئن‌تر است.</string>
+    <string name="adm_continue">ادامه با ADM</string>
+    <string name="download_internal">دانلود داخل برنامه</string>
+    <string name="comic_reader_page_failed">این صفحه لود نشد.</string>
+    <string name="comic_reader_chapter_failed">فصل بعدی لود نشد.</string>
+    <string name="download_err_expired">لینک دانلود منقضی شده است؛ ادامه را بزنید تا لینک تازه گرفته شود.</string>
+    <string name="download_err_not_found">فایل در منبع پیدا نشد.</string>
+    <string name="download_err_network">اتصال شبکه قطع شد؛ دانلود متوقف شد.</string>
+    <string name="download_err_timeout">پاسخ منبع طول کشید؛ دانلود متوقف شد.</string>
+    <string name="download_err_server">خطای سرور منبع (کد %1$d)؛ بعداً دوباره تلاش کنید.</string>
+    <string name="download_err_storage">فضای ذخیره‌سازی یا نوشتن فایل مشکل دارد.</string>
 </resources>
