@@ -1382,10 +1382,142 @@ class SexVideoApiClient(
 
   private suspend fun pornhubVideoLinks(pageUrl: String): List<SexVideoLink> {
     val html = fetchText(pageUrl)
+    val fromDefinitions = pornhubMediaDefinitionLinks(html, pageUrl)
+    if (fromDefinitions.isNotEmpty()) return fromDefinitions
+    // fix267: a gate page carries no mediaDefinitions — one
+    // retry; the shell detector crosses routes on the gate
+    // answer, so this fetch can land on the other egress.
+    val retryHtml = runCatching { fetchText(pageUrl) }.getOrNull()
+    if (!retryHtml.isNullOrBlank() && retryHtml != html) {
+      val retried = pornhubMediaDefinitionLinks(retryHtml, pageUrl)
+      if (retried.isNotEmpty()) return retried
+    }
+    return scrapePornhubLinks(retryHtml ?: html)
+  }
+
+  /**
+   * fix267: the page's own `mediaDefinitions` — HLS masters
+   * first (the scraped direct MP4s are dead at 240p), then
+   * MP4 entries; a remote MP4 endpoint (`get_media`) is
+   * fetched once for its JSON ladder. 720p cap throughout.
+   */
+  private suspend fun pornhubMediaDefinitionLinks(
+    html: String,
+    pageUrl: String,
+  ): List<SexVideoLink> {
+    val arrayText = extractJsonArray(html, "mediaDefinitions") ?: return emptyList()
+    val entries = runCatching { JSONArray(arrayText) }.getOrNull()
+      ?: return emptyList()
+    val hls = ArrayList<SexVideoLink>()
+    val mp4 = ArrayList<SexVideoLink>()
+    for (i in 0 until entries.length()) {
+      val entry = entries.optJSONObject(i) ?: continue
+      val format = entry.optString("format").lowercase()
+      val rawUrl = entry.optString("videoUrl")
+        .replace("\\/", "/").replace("&amp;", "&").trim()
+      if (rawUrl.isBlank() || !rawUrl.startsWith("http")) continue
+      val height = pornhubQualityHeight(entry.opt("quality"))
+      when {
+        format == "hls" || ".m3u8" in rawUrl -> {
+          if (height != null && height > MAX_ADULT_HEIGHT) continue
+          if (hls.none { it.url == rawUrl }) {
+            hls.add(
+              SexVideoLink(
+                url = rawUrl,
+                qualityLabel = height?.let {
+                  normalizeQualityLabel(it.toString() + "p")
+                } ?: "Auto",
+                height = height,
+                isDirectMp4 = false,
+              ),
+            )
+          }
+        }
+        format == "mp4" && ".mp4" in rawUrl -> {
+          if (height != null && height > MAX_ADULT_HEIGHT) continue
+          if (mp4.none { it.url == rawUrl }) {
+            mp4.add(
+              SexVideoLink(
+                url = rawUrl,
+                qualityLabel = height?.let {
+                  normalizeQualityLabel(it.toString() + "p")
+                } ?: "Auto",
+                height = height,
+                isDirectMp4 = true,
+              ),
+            )
+          }
+        }
+        format == "mp4" -> {
+          // Remote ladder endpoint: JSON array of {quality, videoUrl}.
+          val body = runCatching {
+            fetchTextWithReferer(rawUrl, pageUrl)
+          }.getOrNull() ?: continue
+          val ladder = runCatching { JSONArray(body) }.getOrNull()
+            ?: continue
+          for (j in 0 until ladder.length()) {
+            val item = ladder.optJSONObject(j) ?: continue
+            val itemHeight = pornhubQualityHeight(item.opt("quality"))
+              ?: continue
+            if (itemHeight > MAX_ADULT_HEIGHT) continue
+            val itemUrl = item.optString("videoUrl")
+              .replace("\\/", "/").replace("&amp;", "&").trim()
+            if (itemUrl.isBlank() || mp4.any { it.url == itemUrl }) continue
+            mp4.add(
+              SexVideoLink(
+                url = itemUrl,
+                qualityLabel = normalizeQualityLabel(itemHeight.toString() + "p"),
+                height = itemHeight,
+                isDirectMp4 = true,
+              ),
+            )
+          }
+        }
+      }
+    }
+    return hls.sortedByDescending { it.height ?: 0 } +
+      mp4.sortedByDescending { it.height ?: 0 }
+  }
+
+  /** The JSON array text after `"key":`, bracket-matched. */
+  private fun extractJsonArray(html: String, key: String): String? {
+    val keyIndex = html.indexOf(key)
+    if (keyIndex < 0) return null
+    val start = html.indexOf('[', keyIndex)
+    if (start < 0) return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in start until html.length) {
+      val c = html[i]
+      when {
+        escaped -> escaped = false
+        c == '\\' && inString -> escaped = true
+        c == '"' -> inString = !inString
+        !inString && c == '[' -> depth += 1
+        !inString && c == ']' -> {
+          depth -= 1
+          if (depth == 0) return html.substring(start, i + 1)
+        }
+      }
+    }
+    return null
+  }
+
+  /** mediaDefinitions quality: number, "720", or [720, ...]. */
+  private fun pornhubQualityHeight(value: Any?): Int? =
+    when (value) {
+      is Number -> value.toInt().takeIf { it > 0 }
+      is String -> Regex("(\\d{3,4})").find(value)
+        ?.groupValues?.getOrNull(1)?.toIntOrNull()
+      is JSONArray ->
+        if (value.length() > 0) pornhubQualityHeight(value.opt(0)) else null
+      else -> null
+    }
+
+  /** Legacy page scrape, kept as the last resort. */
+  private fun scrapePornhubLinks(html: String): List<SexVideoLink> {
     val out = ArrayList<SexVideoLink>()
-    // Direct MP4s: ev.phncdn.com/.../240P_1000K_<id>.mp4?... (quality
-    // is in the URL itself). pix-fl URLs are image-processing URLs,
-    // not video — never collected (they contain "/plain/").
     val mp4Regex = Regex("https://ev\\.phncdn\\.com/[^\"'\\s]*?(\\d+)P_\\d+K_[^\"'\\s]*?\\.mp4[^\"'\\s]*")
     for (match in mp4Regex.findAll(html)) {
       val height = match.groupValues[1].toIntOrNull() ?: continue
@@ -1402,7 +1534,6 @@ class SexVideoApiClient(
         )
       }
     }
-    // HLS fallback: em-h.phncdn.com/.../720P_4000K_<id>.mp4/master.m3u8
     val hlsRegex = Regex("https://em-h\\.phncdn\\.com/[^\"'\\s]*?(\\d+)P_\\d+K_[^\"'\\s]*?/master\\.m3u8[^\"'\\s]*")
     for (match in hlsRegex.findAll(html)) {
       val height = match.groupValues[1].toIntOrNull() ?: continue
@@ -1419,7 +1550,18 @@ class SexVideoApiClient(
         )
       }
     }
-    return out.sortedByDescending { it.height ?: 0 }
+    // fix267: the scraped 240p MP4 is dead — never offer it
+    // when an HLS ladder exists on the same page.
+    val hasHls = out.any { !it.isDirectMp4 }
+    val kept = if (hasHls) {
+      out.filter { !(it.isDirectMp4 && (it.height ?: 0) <= 240) }
+    } else {
+      out
+    }
+    return kept.sortedWith(
+      compareBy<SexVideoLink> { it.isDirectMp4 }
+        .thenByDescending { it.height ?: 0 },
+    )
   }
 
   // ------------------------------------------------------------------
@@ -1804,13 +1946,13 @@ class SexVideoApiClient(
   }
 
   private suspend fun epornerVideoLinks(item: SexVideoItem): List<SexVideoLink> {
-    // The embed page carries the direct MP4: gvideo.eporner.com/<id>/<id>.mp4
-    // NOTE 1.0.84: that gvideo MP4 proved decorative — 403 in
-    // every mode through the proxy and direct (live 2026-12-07),
-    // so real-film Eporner playback likely hits the same 403.
-    // This real-film path is deliberately untouched in fix185;
-    // animation playback uses the proven /xhr/video path instead
-    // ([fetchAnimationVideoLinks]).
+    // fix267: real-film Eporner uses the same proven
+    // /xhr/video player path as animation; the gvideo MP4
+    // below is decorative (403 everywhere) and stays only as
+    // the last resort when the xhr exchange yields nothing.
+    val xhrLinks = runCatching { epornerAnimationVideoLinks(item) }
+      .getOrNull().orEmpty()
+    if (xhrLinks.isNotEmpty()) return xhrLinks
     val embedHtml =
       runCatching { fetchText("https://www.eporner.com/embed/${item.rawId}/") }.getOrNull()
     val mp4Regex = Regex("https://gvideo\\.eporner\\.com/[^\"'\\s]+\\.mp4")
@@ -2045,7 +2187,10 @@ class SexVideoApiClient(
     // 1.0.39: 1-based `p` — verified live 2026-12-04 (p=1 vs p=2:
     // 46 vs 46 cards, zero overlap).
     val url = "https://hqporner.com/?q=" + encode(q) + "&p=${page.coerceAtLeast(1)}"
-    return parseHQPornerCards(fetchText(url))
+    // fix267: without the base Referer the site answers 404.
+    return parseHQPornerCards(
+      fetchTextWithReferer(url, "https://hqporner.com/"),
+    )
   }
 
   internal suspend fun hqpornerTop(page: Int = 1): List<SexVideoItem> {
@@ -2054,7 +2199,9 @@ class SexVideoApiClient(
     val url =
       if (page <= 1) "https://hqporner.com/top"
       else "https://hqporner.com/top/${page.coerceAtLeast(1)}"
-    return parseHQPornerCards(fetchText(url))
+    return parseHQPornerCards(
+      fetchTextWithReferer(url, "https://hqporner.com/"),
+    )
   }
 
   internal suspend fun hqpornerNewest(page: Int = 1): List<SexVideoItem> {
@@ -2067,7 +2214,9 @@ class SexVideoApiClient(
     val url =
       if (page <= 1) "https://hqporner.com/"
       else "https://hqporner.com/?p=${page.coerceAtLeast(1)}"
-    return parseHQPornerCards(fetchText(url))
+    return parseHQPornerCards(
+      fetchTextWithReferer(url, "https://hqporner.com/"),
+    )
   }
 
   /**
@@ -2157,7 +2306,11 @@ class SexVideoApiClient(
    * when the first embed page yields nothing. 720p cap applies.
    */
   private suspend fun hqpornerVideoLinks(pageUrl: String): List<SexVideoLink> {
-    val html = runCatching { fetchText(pageUrl) }.getOrNull() ?: return emptyList()
+    // fix267: the video page itself 404s without the base
+    // Referer; bigcdn stays as-is (dead CDN, no routing fix).
+    val html = runCatching {
+      fetchTextWithReferer(pageUrl, "https://hqporner.com/")
+    }.getOrNull() ?: return emptyList()
     val cdnPath =
       Regex("url: '/blocks/altplayer\\.php\\?i=//([^']+)'").find(html)?.groupValues?.getOrNull(1)
         ?: Regex("/blocks/(?:alt|native)player\\.php\\?i=//([^'\"]+)").find(html)?.groupValues?.getOrNull(1)
@@ -2331,8 +2484,11 @@ class SexVideoApiClient(
   internal fun parseFreePornVideosCards(html: String): List<SexVideoItem> {
     val doc = Jsoup.parse(html)
     val byUrl = LinkedHashMap<String, SexVideoItem>()
-    for (block in doc.select("div.item")) {
-      val link = block.selectFirst("a.thumb_img[href]") ?: continue
+    // fix267: card markup drifted — accept the sibling card
+    // containers and any /videos/ thumb link, not one class.
+    for (block in doc.select("div.item, div.video-item, article.item, li.item")) {
+      val link = block.selectFirst("a.thumb_img[href]")
+        ?: block.selectFirst("a[href*=/videos/]") ?: continue
       // Card hrefs are absolute in the HTML; resolve a relative one
       // explicitly instead of relying on absUrl (Jsoup.parse here
       // has no base URI).
@@ -2347,6 +2503,8 @@ class SexVideoApiClient(
       val title =
         link.attr("title").trim()
           .ifBlank { block.selectFirst("strong.title")?.text()?.trim().orEmpty() }
+          .ifBlank { block.selectFirst("a.title")?.text()?.trim().orEmpty() }
+          .ifBlank { block.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
       if (title.isBlank()) continue
       val rawId =
         pageUrl.substringAfter("/videos/").substringBefore("/").trim()
