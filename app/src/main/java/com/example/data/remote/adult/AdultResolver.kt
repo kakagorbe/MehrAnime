@@ -2000,9 +2000,14 @@ class AdultResolver(
         } else {
           baseItem
         }
+      // fix267: per-source cap in the hentai chain (Hanime
+      // included) — one hung source must not eat the whole
+      // re-resolve budget while the others wait.
       val hanimeAttempt =
         if (StreamingSource.HANIME in excludedSources) null
-        else tryHanime(anime, item)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryHanime(anime, item)
+        }
       if (hanimeAttempt is NetworkResult.Success) return hanimeAttempt
       val chainResult = resolveViaFallbackChain(anime, episodeNumber, excludedSources)
       if (chainResult is NetworkResult.Success) return chainResult
@@ -2037,36 +2042,48 @@ class AdultResolver(
     return try {
       val fallback =
         if (StreamingSource.WATCHHENTAI in excludedSources) null
-        else tryWatchHentai(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryWatchHentai(anime, episodeNumber, excludedSources)
+        }
       if (fallback is NetworkResult.Success) return fallback
       // 1.0.25: HentaiMama then HStream, in that order. A null client
       // (not provided) skips its source, exactly like an exclusion.
       val mamaFallback =
         if (StreamingSource.HENTAIMAMA in excludedSources || hentaiMama == null) null
-        else tryHentaiMama(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryHentaiMama(anime, episodeNumber, excludedSources)
+        }
       if (mamaFallback is NetworkResult.Success) return mamaFallback
       val hstreamFallback =
         if (StreamingSource.HSTREAM in excludedSources || hStream == null) null
-        else tryHStream(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryHStream(anime, episodeNumber, excludedSources)
+        }
       if (hstreamFallback is NetworkResult.Success) return hstreamFallback
       // 1.0.57: Hentaigasm, before Oppai. A null client (not
       // provided) skips its source, exactly like an exclusion.
       val hentaigasmFallback =
         if (StreamingSource.HENTAIGASM in excludedSources || hentaigasm == null) null
-        else tryHentaigasm(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryHentaigasm(anime, episodeNumber, excludedSources)
+        }
       if (hentaigasmFallback is NetworkResult.Success) return hentaigasmFallback
       // 1.0.58: HentaiPlay, after Hentaigasm and before Oppai. A
       // null client (not provided) skips its source, exactly like
       // an exclusion.
       val hentaiPlayFallback =
         if (StreamingSource.HENTAIPLAY in excludedSources || hentaiPlay == null) null
-        else tryHentaiPlay(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryHentaiPlay(anime, episodeNumber, excludedSources)
+        }
       if (hentaiPlayFallback is NetworkResult.Success) return hentaiPlayFallback
       // 1.0.56: Oppai.stream, LAST in the chain. A null client (not
       // provided) skips its source, exactly like an exclusion.
       val oppaiFallback =
         if (StreamingSource.OPPAISTREAM in excludedSources || oppaiStream == null) null
-        else tryOppaiStream(anime, episodeNumber, excludedSources)
+        else withTimeoutOrNull(HENTAI_SOURCE_TIMEOUT_MS) {
+          tryOppaiStream(anime, episodeNumber, excludedSources)
+        }
       if (oppaiFallback is NetworkResult.Success) return oppaiFallback
       null
     } catch (e: CancellationException) {
@@ -3013,6 +3030,7 @@ class AdultResolver(
     // (same 20 s as the sex-video SOURCE_TIMEOUT_MS) — a slow source
     // contributes nothing instead of stalling the search.
     const val ADULT_SEARCH_SOURCE_TIMEOUT_MS = 20_000L
+    const val HENTAI_SOURCE_TIMEOUT_MS = 20_000L
     // 1.0.59: how many series per series-source get their episode
     // lists fetched during a fallback search (best by score first).
     const val MAX_FALLBACK_SERIES = 10
