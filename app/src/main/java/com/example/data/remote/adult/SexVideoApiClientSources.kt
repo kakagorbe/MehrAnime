@@ -751,12 +751,24 @@ internal suspend fun SexVideoApiClient.tube8Feed(page: Int = 1): List<SexVideoIt
 internal fun SexVideoApiClient.parseTube8Cards(html: String): List<SexVideoItem> {
   val doc = Jsoup.parse(html)
   val byUrl = LinkedHashMap<String, SexVideoItem>()
-  for (block in doc.select("article.video-box[data-video-id]")) {
-    val rawId = block.attr("data-video-id").trim().takeIf { it.isNotBlank() } ?: continue
-    val link = block.selectFirst("a[href^=\"/porn-video/\"]") ?: continue
-    val pageUrl = ("https://www.tube8.com" + link.attr("href").trim()).substringBefore("#").trim()
+  // fix267: card tag/class drift — any video-box container,
+    // id from the attribute or the href, title from aria-label,
+    // link title or poster alt.
+  for (block in doc.select("article.video-box, div.video-box, li.video-box")) {
+    val link = block.selectFirst("a[href*=\"/porn-video/\"]") ?: continue
+    val href = link.attr("href").trim()
+    val rawId = block.attr("data-video-id").trim().takeIf { it.isNotBlank() }
+      ?: Regex("/porn-video/(\\d+)").find(href)?.groupValues?.getOrNull(1)
+      ?: continue
+    val pageUrl = (
+      if (href.startsWith("http")) href else "https://www.tube8.com" + href
+      ).substringBefore("#").trim()
     if (pageUrl.isBlank()) continue
-    val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() } ?: continue
+    val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() }
+      ?: link.attr("title").trim().takeIf { it.isNotBlank() }
+      ?: block.selectFirst("img")?.attr("alt")?.trim()
+        ?.takeIf { it.isNotBlank() }
+      ?: continue
     val img = link.selectFirst("img") ?: block.selectFirst("img")
     val thumb =
       firstValidThumb(img?.attr("data-src"), img?.attr("src"))
@@ -819,12 +831,23 @@ internal suspend fun SexVideoApiClient.thumbzillaFeed(page: Int = 1): List<SexVi
 internal fun SexVideoApiClient.parseThumbzillaCards(html: String): List<SexVideoItem> {
   val doc = Jsoup.parse(html)
   val byUrl = LinkedHashMap<String, SexVideoItem>()
-  for (block in doc.select("article.video-box[data-video-id]")) {
-    val rawId = block.attr("data-video-id").trim().takeIf { it.isNotBlank() } ?: continue
-    val link = block.selectFirst("a[href^=\"/watch/\"]") ?: continue
-    val pageUrl = ("https://www.thumbzilla.com" + link.attr("href").trim()).substringBefore("#").trim()
+  // fix267: same card drift as Tube8 (shared Aylo markup).
+  for (block in doc.select("article.video-box, div.video-box, li.video-box")) {
+    val link = block.selectFirst("a[href*=\"/watch/\"]") ?: continue
+    val href = link.attr("href").trim()
+    val rawId = block.attr("data-video-id").trim().takeIf { it.isNotBlank() }
+      ?: Regex("/watch/(\\d+)").find(href)?.groupValues?.getOrNull(1)
+      ?: continue
+    val pageUrl = (
+      if (href.startsWith("http")) href
+      else "https://www.thumbzilla.com" + href
+      ).substringBefore("#").trim()
     if (pageUrl.isBlank()) continue
-    val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() } ?: continue
+    val title = block.attr("aria-label").trim().takeIf { it.isNotBlank() }
+      ?: link.attr("title").trim().takeIf { it.isNotBlank() }
+      ?: block.selectFirst("img")?.attr("alt")?.trim()
+        ?.takeIf { it.isNotBlank() }
+      ?: continue
     val img = link.selectFirst("img") ?: block.selectFirst("img")
     val thumb =
       firstValidThumb(img?.attr("data-src"), img?.attr("src"))
@@ -991,8 +1014,11 @@ internal fun SexVideoApiClient.parseTnaFlixCards(html: String): List<SexVideoIte
 internal suspend fun SexVideoApiClient.tnaFlixVideoLinks(item: SexVideoItem): List<SexVideoLink> {
   val html = fetchText(item.pageUrl)
   val out = ArrayList<SexVideoLink>()
+  // fix267: the CDN path carries two OR three numeric
+  // segments before the video's own id; own-id only, so a
+  // related video's file can never match.
   val mp4Regex =
-    Regex("https://[a-z0-9]+\\.tnaflix\\.com/\\d+/\\d+/\\d+/${item.rawId}/[^\"'\\s<>]*?-(\\d+)p\\.mp4[^\"'\\s<>]*")
+    Regex("https://[a-z0-9]+\\.tnaflix\\.com/(?:\\d+/){2,3}${item.rawId}/[^\"'\\s<>]*?-(\\d+)p\\.mp4[^\"'\\s<>]*")
   for (match in mp4Regex.findAll(html)) {
     val height = match.groupValues[1].toIntOrNull() ?: continue
     if (height > SexVideoApiClient.MAX_ADULT_HEIGHT) continue
