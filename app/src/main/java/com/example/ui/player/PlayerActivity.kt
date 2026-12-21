@@ -18,6 +18,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -78,6 +81,8 @@ import com.example.data.remote.streaming.StreamLink
 import com.example.data.remote.streaming.StreamingFallbackResolver
 import com.example.data.remote.streaming.StreamingSource
 import com.example.data.remote.streaming.TitleNormalizer
+import com.example.data.remote.streaming.pickNearestQualityIndex
+import com.example.data.remote.streaming.qualityHeightOf
 import com.example.data.repository.AnimeRepositoryImpl
 import com.example.data.repository.LibraryRepositoryImpl
 import com.example.domain.model.AppAudioLanguage
@@ -168,6 +173,10 @@ class PlayerActivity : ComponentActivity() {
   private var isPlayingState by mutableStateOf(false)
   private var isBufferingState by mutableStateOf(true)
   private var errorMessageState by mutableStateOf<String?>(null)
+  // fix267: pending external-player handoff awaiting the
+  // header warning (subtitle URL to carry, may be null).
+  private var externalWarningPending by mutableStateOf(false)
+  private var externalWarningSubtitleUrl: String? = null
   private var currentPositionMsState by mutableLongStateOf(0L)
   private var durationMsState by mutableLongStateOf(0L)
   // Effective timeline end for the seek bar: the real duration when the
@@ -210,19 +219,8 @@ class PlayerActivity : ComponentActivity() {
   private var malIdLookupDone: Boolean = false
   private var skipTimesEpisode: Int = -1
 
-  // Subtitle sync: cues decoded from the stream, kept with the player
-  // position at which they were delivered, and the cues currently on
-  // screen after applying the offset. Media3 1.5.1's Cue carries no
-  // timing fields (startTimeUs/endTimeUs only exist from 1.6.0), so the
-  // delivery position is the cue's start; each cue shows until the next
-  // cue starts, capped at maxLineDurationMs (1.0.60 overlap fix — the old
-  // behaviour showed every cue for a flat 5s, so two lines less than 5s
-  // apart piled on top of each other). PlayerView's own subtitle view stays
-  // off; our SubtitleView renders displayedCuesState (see PlayerScreen).
-  // This is what makes the offset work for in-stream subtitles
-  // (HLS-embedded / mkv-internal): Media3 has no public subtitle-delay
-  // API, so the offset is applied here, on the decoded cues, instead of
-  // in the decoder.
+  // Subtitle sync: decoded cues shifted by subtitleOffsetMsState;
+  // our SubtitleView renders displayedCuesState.
   private var subtitleOffsetMsState by mutableLongStateOf(0L)
   // 1.0.60: longest one cue stays on screen (overlap fix) — read by
   // refreshDisplayedCues alongside the offset, same pattern.
@@ -302,12 +300,6 @@ class PlayerActivity : ComponentActivity() {
     // 1.0.55: the adult clients — mirroring MainShell. WITHOUT them
     // the repository's adultResolver is null (it is built only when
     // all three adult clients are wired), so EVERY adult re-resolve
-    // failed at once with SourceUnavailable: mid-play deaths and
-    // quality switches for Hanime AND sex-video alike could never
-    // recover, even though the fallback chain itself was fine. The
-    // initial playback worked only because the details screen had
-    // resolved the links beforehand (with MainShell's fully-wired
-    // repository) and passed them in the intent.
     val hanimeApiClient = HanimeApiClient(streamingOkHttpClient, streamingCacheDir)
     val watchHentaiApiClient = WatchHentaiApiClient(streamingOkHttpClient)
     val hanimeSigner = HanimeWebSigner(appContext)
@@ -383,13 +375,6 @@ class PlayerActivity : ComponentActivity() {
     // 1.0.10: the source of the episode the intent launched with, so a
     // source-level fallback can exclude it (see sourceFromId /
     // sourceFromPersianName / sourceFromStreamUrl). The intent's
-    // sourceName is internal only and is never shown in the UI.
-    // 1.0.55: the exact source first — the persianName alone cannot
-    // identify an adult source (all twelve share "بزرگسالان"), so
-    // the old code always guessed HANIME here and the fallback
-    // excluded HANIME instead of the source that actually failed
-    // (e.g. a dead Pornhub re-resolve excluded nothing real and
-    // re-tried Pornhub first).
     currentSource =
       sourceFromId(sourceId)
         ?: sourceFromPersianName(sourceName)
@@ -412,14 +397,6 @@ class PlayerActivity : ComponentActivity() {
     // 1.0.10: the ExoPlayer media source runs on the streaming client
     // (no rate-limit interceptor) — the same client the resolve chain
     // uses. fix194: media bytes get a copy of that client with NO call
-    // timeout. The shared 60 s call cap is right for resolve calls, but
-    // a progressive MP4 is ONE call: a 123 MB file through the adult
-    // worker cannot finish inside 60 s, so OkHttp killed healthy media
-    // calls mid-load and the player spun through every quality.
-    // newBuilder keeps the same worker interceptor, so
-    // resolve and media take the identical route and IP-bound media
-    // tokens stay valid; connect/read timeouts and the buffer watchdog
-    // still bound a dead stream.
     val mediaOkHttpClient =
       streamingOkHttpClient.newBuilder().callTimeout(0, TimeUnit.SECONDS).build()
     okHttpDataSourceFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
@@ -543,27 +520,15 @@ class PlayerActivity : ComponentActivity() {
           // M-P9: never surface the raw ExoPlayer message (it may embed the
           // stream URL). First try another quality that has not failed yet;
           // only once every quality has failed try another source, and
-          // only then show the generic error card.
-          // Same fallback path as the buffer watchdog (tryFallbackToNextQuality).
-          // fix199: adult stream tokens are bound to the exit IP
-          // that resolved them (KVS v-acctoken proven live
-          // 2026-12-10: switching worker makes earlier links
-          // answer 403). On an adult 403 every quality from this
-          // resolve shares the stale binding, so cycling them
-          // only delays recovery: go straight to the fix194
-          // chain, whose first step is ONE fresh same-source
-          // re-resolve minting links for the current exit (then
-          // other sources). Non-adult or unknown sources keep
-          // quality cycling — there a 403 can be one file only.
           if (isHttpForbidden(error) &&
             currentSource?.isAdultSource == true
           ) {
             failedQualityIndices += selectedQualityIndexState
-            startSourceLevelFallback(R.string.player_error_default)
+            startSourceLevelFallback(classifyPlaybackErrorRes(error))
           } else if (trySameQualityRetry(error)) {
             // fix258: transient network failure — the same quality is
           } else if (!tryFallbackToNextQuality()) {
-            startSourceLevelFallback(R.string.player_error_default)
+            startSourceLevelFallback(classifyPlaybackErrorRes(error))
           }
         }
       }
@@ -702,7 +667,18 @@ class PlayerActivity : ComponentActivity() {
               qualityOptions.getOrNull(selectedQualityIndexState)?.subtitleUrl
                 ?.takeIf { it.isNotBlank() }
                 ?: qualityOptions.firstOrNull { !it.subtitleUrl.isNullOrBlank() }?.subtitleUrl
-            openWithExternalPlayer(externalSubtitleUrl)
+            // fix267: a header-bound link may not open in an
+            // external app (no Referer extra exists) — warn
+            // first, suggest in-app playback.
+            val option = qualityOptions.getOrNull(selectedQualityIndexState)
+            if (option != null && option.referer.isNotBlank() &&
+              option.url.startsWith("http")
+            ) {
+              externalWarningSubtitleUrl = externalSubtitleUrl
+              externalWarningPending = true
+            } else {
+              openWithExternalPlayer(externalSubtitleUrl)
+            }
           },
           onPlayNextNow = { playNextEpisode() },
           onCancelUpNext = { dismissUpNext() },
@@ -787,9 +763,62 @@ class PlayerActivity : ComponentActivity() {
             freshResolveTried = false
             sourceFallbackGeneration++
             sourceFallbackJob?.cancel()
-            loadQualityAtIndex(selectedQualityIndexState, startPositionMs = resumePos)
+            // fix267: manual retry re-resolves FRESH links
+            // (the old ones may be expired/IP-bound) instead
+            // of reloading the same dead URL; local files and
+            // source-less launches reload as before.
+            val option = qualityOptions.getOrNull(selectedQualityIndexState)
+            if (currentSource != null && option != null &&
+              option.url.startsWith("http")
+            ) {
+              startSourceLevelFallback(R.string.player_error_default)
+            } else {
+              loadQualityAtIndex(selectedQualityIndexState, startPositionMs = resumePos)
+            }
           },
         )
+        if (externalWarningPending) {
+          AlertDialog(
+            onDismissRequest = { externalWarningPending = false },
+            title = {
+              Text(
+                text = androidx.compose.ui.res.stringResource(
+                  R.string.player_external_header_warning_title,
+                ),
+              )
+            },
+            text = {
+              Text(
+                text = androidx.compose.ui.res.stringResource(
+                  R.string.player_external_header_warning,
+                ),
+              )
+            },
+            confirmButton = {
+              TextButton(
+                onClick = {
+                  externalWarningPending = false
+                  openWithExternalPlayer(externalWarningSubtitleUrl)
+                },
+              ) {
+                Text(
+                  text = androidx.compose.ui.res.stringResource(
+                    R.string.player_external_continue,
+                  ),
+                )
+              }
+            },
+            dismissButton = {
+              TextButton(onClick = { externalWarningPending = false }) {
+                Text(
+                  text = androidx.compose.ui.res.stringResource(
+                    R.string.player_stay_internal,
+                  ),
+                )
+              }
+            },
+          )
+        }
       }
     }
   }
@@ -889,19 +918,13 @@ class PlayerActivity : ComponentActivity() {
     dataSaver: Boolean,
   ): Int {
     if (options.isEmpty()) return 0
-    if (dataSaver) {
-      val exact480 = options.indexOfFirst { it.qualityLabel.contains("480", ignoreCase = true) }
-      if (exact480 >= 0) return exact480
-      val lowestIdx =
-        options.indices.minByOrNull { idx ->
-          Regex("""(\d+)""").find(options[idx].qualityLabel)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: Int.MAX_VALUE
-        }
-      return lowestIdx ?: 0
-    }
-    val preferredMatch =
-      options.indexOfFirst { it.qualityLabel.contains(preferredLabel, ignoreCase = true) }
-    return if (preferredMatch >= 0) preferredMatch else 0
+    // fix267: one rule — exact, nearest lower, nearest higher
+    // (data saver simply prefers 480p through the same rule).
+    val preferred = if (dataSaver) "480p" else preferredLabel
+    return pickNearestQualityIndex(
+      options.map { it.qualityLabel },
+      preferred,
+    ).coerceAtLeast(0)
   }
 
   private fun findNextEpisode(): Pair<Int, String>? {
@@ -1226,15 +1249,6 @@ class PlayerActivity : ComponentActivity() {
   // ---- Opening / ending skip (1.0.5, AniSkip + Jikan) -----------------
   // Fetched once per episode, in the background, while playback runs:
   // the player never waits for it and a failure just means no button.
-  // The MAL id comes from the source details first (idMal when the source
-  // carries one); only when it is null does the Jikan title search run.
-  // A failed lookup — no idMal anywhere, no Jikan match, no network —
-  // leaves currentSkipTimes empty and shows nothing.
-  // 1.0.10 (DESIGN.md Section 6): the Jikan-resolved MAL id IS the id
-  // passed to the AniSkip call (resolveMalId, below) — verified, no
-  // wiring change needed. Source Anime rows carry idMal == null, so
-  // skip windows stay unavailable unless that lookup resolved one;
-  // no MAL id is ever invented.
   private fun loadSkipTimesForEpisode() {
     val episode = episodeNumber
     skipTimesJob?.cancel()
@@ -1305,56 +1319,9 @@ class PlayerActivity : ComponentActivity() {
     }
   }
 
-  // ---- External player (1.0.5, reworked 1.0.16) -------------------------
-  // Hands the current episode to another video app through ACTION_VIEW +
-  // a system chooser, so MX Player / VLC / mpv-android (or any video
-  // app) can play it. The in-app player pauses itself via onPause when
-  // the external app comes to the foreground, so nothing keeps playing
-  // behind it; returning here resumes from the saved position as usual.
-  //
-  // 1.0.16 — the LOCAL downloaded file comes first. The subtitle (and
-  // every audio track) is already inside the file — Filmjoo and animex
-  // files are mkv with an embedded subtitle track — so MX Player only
-  // has to be handed the file itself; its own subtitle/audio menus then
-  // work (toggle, colour, delay, track switching are MX's UI). The
-  // download is a byte copy, so no audio track is ever stripped or
-  // downmixed; a file with a single audio track (every Filmjoo file)
-  // simply has nothing to switch — that is the source's file, not a
-  // missing feature. There is NO intent extra that pre-selects an audio
-  // track in MX (verified against MX's official intent doc,
-  // sites.google.com/site/mxvpen/api, 2026-12-03): the user switches
-  // audio inside MX.
-  //
-  // Extras sent (verified against the players' own intent docs):
-  // - "title" (String): "$animeTitle - $episodeTitle" — all three read it.
-  // - "position" (Int, ms): current position. MX Player and mpv-android
-  //   document it as Int; VLC's wiki sample uses a Long for the same
-  //   key, so VLC starts from the beginning instead (the user can seek
-  //   there). One key cannot carry both types, and Int honours two of
-  //   the three players.
-  // - Subtitles: for a LOCAL file the "subs" extras carry the Persian
-  //   sidecar next to the file when one exists (1.0.70; written by the
-  //   download worker, or lazily here for downloads finished before
-  //   1.0.70) — without a sidecar the embedded track stays the only
-  //   subtitle and no "subs" extras are sent. For a stream, "subs" is
-  //   only sent when the selected quality carries a separate subtitle
-  //   URL (Filmjoo, rarely; the live API returns an empty subtitle_url
-  //   for the titles checked), and then only as a LOCAL FileProvider
-  //   Uri: MX ignores a remote http Uri in "subs" (that is why the
-  //   subtitle never showed before 1.0.16). MX Player and mpv-android
-  //   take "subs" (Uri[]) + "subs.enable" (Uri[], the ones shown
-  //   immediately — a Uri array, NOT a boolean) + "subs.name"
-  //   (String[]) + "subs.filename" (String[]); VLC takes
-  //   "subtitles_location" (String, the remote URL, kept from 1.0.10).
-  // - Headers are NOT sent: no documented extra carries Referer /
-  //   User-Agent to MX Player, VLC or mpv-android. Links that only
-  //   work with the in-app headers may therefore fail outside — the
-  //   tokenised direct links used here normally do not need them.
-  // - MIME type: HLS playlists go as "application/x-mpegURL"; the
-  //   container the source really serves decides the rest — Filmjoo and
-  //   animex serve mkv bytes behind a .mp4-looking URL, so they go as
-  //   "video/x-matroska"; Bolbol serves real mp4. ("video/*" on an mkv
-  //   stream hid the embedded subtitle track from MX before 1.0.16.)
+  // ---- External player ----
+  // Hands the episode to another video app (ACTION_VIEW +
+  // chooser). A completed local download of the same quality
   private fun openWithExternalPlayer(subtitleUrl: String? = null) {
     // 1.0.16: the work runs in a coroutine — the local-file lookup is a
     // Room call and a separate subtitle file (streaming case) is fetched
@@ -1580,13 +1547,6 @@ class PlayerActivity : ComponentActivity() {
   // ---- Audio language (1.0.11) ---------------------------------------
   // No source states a stream's audio language, so the real language
   // choice happens here, on the file's own audio tracks. The Settings
-  // preference is a soft ExoPlayer preference (preferredAudioLanguage):
-  // when the file has a track in that language ExoPlayer picks it, and
-  // when it does not, the file's default track plays — never silence.
-  // A manual pick in the player overrides the preference for this
-  // episode only (an explicit TrackSelectionOverride on the group; a
-  // new episode brings new track-group objects, so the stale override
-  // simply does not apply there and the preference stands).
   private fun applyAudioLanguagePreference() {
     if (!::trackSelector.isInitialized) return
     trackSelector.parameters =
@@ -1663,12 +1623,6 @@ class PlayerActivity : ComponentActivity() {
   // ---- Buffer watchdog (1.0.4) -------------------------------------------
   // ExoPlayer can sit in STATE_BUFFERING forever without ever raising
   // onPlayerError (stalled network, dead HLS playlist); before 1.0.4 the
-  // spinner just spun. The watchdog fires after 30s of *continuous*
-  // buffering and reuses the exact onPlayerError fallback: try another
-  // quality that has not failed yet, and only when none is left show the
-  // existing error card (with its retry button) via errorMessageState.
-  // No new blocking dialog; the subtitle cue buffer, gestures, quality /
-  // speed / lock controls are untouched by this section.
   private fun noteBufferingStarted() {
     if (bufferingStartedAtMs == null) {
       val nowMs = SystemClock.elapsedRealtime()
@@ -1863,8 +1817,34 @@ class PlayerActivity : ComponentActivity() {
    */
   private fun tryFallbackToNextQuality(): Boolean {
     failedQualityIndices += selectedQualityIndexState
-    val nextIndex = qualityOptions.indices.firstOrNull { it !in failedQualityIndices }
-      ?: return false
+    // fix267: nearest LOWER untried quality first, then the
+    // nearest higher — not plain list order.
+    val currentHeight = qualityHeightOf(
+      qualityOptions.getOrNull(selectedQualityIndexState)?.qualityLabel,
+    )
+    val untried = qualityOptions.indices
+      .filter { it !in failedQualityIndices }
+    val nextIndex = if (currentHeight == null) {
+      untried.firstOrNull()
+    } else {
+      untried
+        .filter {
+          (qualityHeightOf(qualityOptions[it].qualityLabel) ?: Int.MAX_VALUE) <
+            currentHeight
+        }
+        .maxByOrNull {
+          qualityHeightOf(qualityOptions[it].qualityLabel) ?: 0
+        }
+        ?: untried
+          .filter {
+            (qualityHeightOf(qualityOptions[it].qualityLabel) ?: 0) >
+              currentHeight
+          }
+          .minByOrNull {
+            qualityHeightOf(qualityOptions[it].qualityLabel) ?: Int.MAX_VALUE
+          }
+        ?: untried.firstOrNull()
+    } ?: return false
     val resumePos =
       if (::exoPlayer.isInitialized) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
     selectedQualityIndexState = nextIndex
@@ -2060,6 +2040,37 @@ class PlayerActivity : ComponentActivity() {
     return TitleNormalizer.isDuplicate(expectedTitle, served)
   }
 
+  /** fix267: honest error category for the terminal card. */
+  private fun classifyPlaybackErrorRes(error: PlaybackException): Int {
+    var cause: Throwable? = error
+    while (cause != null) {
+      if (cause is HttpDataSource.InvalidResponseCodeException) {
+        return when (cause.responseCode) {
+          403, 410 -> R.string.player_error_expired
+          404 -> R.string.player_error_not_found
+          408 -> R.string.player_error_timeout
+          in 500..599 -> R.string.player_error_network
+          else -> R.string.player_error_default
+        }
+      }
+      cause = cause.cause
+    }
+    return when (error.errorCode) {
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+      PlaybackException.ERROR_CODE_TIMEOUT ->
+        R.string.player_error_timeout
+      PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+      PlaybackException.ERROR_CODE_IO_UNSPECIFIED ->
+        R.string.player_error_network
+      PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+      PlaybackException.ERROR_CODE_DECODING_FAILED,
+      PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+      PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+        R.string.player_error_decoder
+      else -> R.string.player_error_default
+    }
+  }
+
   private fun startSourceLevelFallback(
     @StringRes fallbackErrorRes: Int,
     allowFreshResolve: Boolean = true,
@@ -2091,25 +2102,22 @@ class PlayerActivity : ComponentActivity() {
         // fix194: FIRST one fresh resolve of the SAME source, once per
         // episode attempt. Adult media tokens are IP-bound (Eporner
         // animation proven live): if resolve and media left through
-        // different exits (VPN bypass flipping, a dead worker failing
-        // over to a public backup), every link of the first resolve is
-        // rejected or stalls, and excluding the source can never help —
-        // for animation it returns SourceUnavailable at once. A fresh
-        // resolve mints links bound to the route media will take now.
-        // Identity mismatches pass allowFreshResolve = false: the wrong
-        // title is excluded immediately, never re-resolved.
         if (allowFreshResolve && !freshResolveTried) {
           freshResolveTried = true
           val freshOk =
-            withTimeoutOrNull(SOURCE_FALLBACK_TIMEOUT_MS) {
+            withTimeoutOrNull(FRESH_RESOLVE_TIMEOUT_MS) {
               reResolveExcludingFailedSource(generation)
             } == true
           if (freshOk) return@launch
           if (generation != sourceFallbackGeneration) return@launch
         }
         excludedSources += failedSource
+        val elapsedMs =
+          SystemClock.elapsedRealtime() - sourceFallbackStartedAtMs
+        val remainingMs =
+          (SOURCE_FALLBACK_TIMEOUT_MS - elapsedMs).coerceAtLeast(5_000L)
         val ok =
-          withTimeoutOrNull(SOURCE_FALLBACK_TIMEOUT_MS) {
+          withTimeoutOrNull(remainingMs) {
             reResolveExcludingFailedSource(generation)
           } == true
         if (!ok && generation == sourceFallbackGeneration) {
@@ -2208,7 +2216,14 @@ class PlayerActivity : ComponentActivity() {
     startPositionMs: Long,
     autoPlay: Boolean = true,
   ) {
-    val option = qualityOptions.getOrNull(index) ?: return
+    val option = qualityOptions.getOrNull(index)
+    if (option == null) {
+      // fix267: no quality at all is an honest error card,
+      // never a silent black player.
+      isBufferingState = false
+      errorMessageState = getString(R.string.player_error_no_quality)
+      return
+    }
     errorMessageState = null
     isBufferingState = true
     // 1.0.41: adult playback bytes can come from hosts the static worker
@@ -2582,6 +2597,7 @@ class PlayerActivity : ComponentActivity() {
     // same-source resolve, then other sources). Past it the error card
     // shows instead of an endless loading spinner.
     private const val SOURCE_FALLBACK_TIMEOUT_MS = 60_000L
+    private const val FRESH_RESOLVE_TIMEOUT_MS = 25_000L
 
     private const val EXTRA_ANIME_ID = "extra_anime_id"
     private const val EXTRA_ANIME_TITLE = "extra_anime_title"
