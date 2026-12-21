@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
+import com.example.data.remote.common.NetworkFailure
 import com.example.domain.model.ComicChapterContent
 import com.example.domain.model.ComicDownloadItem
 import com.example.domain.model.ComicPageImage
@@ -259,6 +260,42 @@ fun ComicReaderScreen(
           },
           onBackClick = onBackClick,
         )
+      }
+    }
+
+    // fix267: chapter-switch failure banner over the current
+    // chapter, message by failure kind, with retry.
+    if (content != null && uiState.chapterError != null) {
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier.align(Alignment.BottomCenter)
+          .padding(horizontal = 16.dp, vertical = 72.dp)
+          .testTag("comic_chapter_error"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Text(
+            text = stringResource(
+              when (uiState.chapterError) {
+                is NetworkFailure.NotFound -> R.string.err_not_found
+                is NetworkFailure.Timeout -> R.string.err_timeout
+                is NetworkFailure.NoInternet -> R.string.err_no_internet
+                is NetworkFailure.RateLimited -> R.string.err_rate_limited
+                else -> R.string.comic_reader_chapter_failed
+              },
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.weight(1f),
+          )
+          Button(onClick = viewModel::retry) {
+            Text(text = stringResource(R.string.action_retry))
+          }
+        }
       }
     }
 
@@ -516,12 +553,29 @@ private fun ReaderPageImage(
   // no longer leaves a placeholder hole in the chapter.
   val pageCandidates =
     remember(page.imageUrl, page.thumbnailUrl) {
-      listOfNotNull(
-        page.imageUrl.takeIf { it.isNotBlank() },
-        page.thumbnailUrl?.takeIf { it.isNotBlank() },
-      ).distinct()
+      // fix267: alternate-extension fallbacks (hentaiera webp
+      // vs jpg) after the real URLs, before giving up.
+      fun extVariants(url: String?): List<String> {
+        val clean = url?.takeIf { it.isNotBlank() } ?: return emptyList()
+        if ("hentaiera" !in clean) return listOf(clean)
+        val base = clean.substringBefore("?")
+        val query = clean.substringAfter("?", "")
+        val stem = base.substringBeforeLast(".")
+        return listOf(clean) + listOf("webp", "jpg", "png")
+          .map { ext ->
+            stem + "." + ext + if (query.isBlank()) "" else "?$query"
+          }
+      }
+      (extVariants(page.imageUrl) + extVariants(page.thumbnailUrl))
+        .distinct()
     }
   var candidateIndex by remember(page.imageUrl, page.thumbnailUrl) {
+    mutableStateOf(0)
+  }
+  var pageFailed by remember(page.imageUrl, page.thumbnailUrl) {
+    mutableStateOf(false)
+  }
+  var retryNonce by remember(page.imageUrl, page.thumbnailUrl) {
     mutableStateOf(0)
   }
   val currentPageUrl =
@@ -530,10 +584,14 @@ private fun ReaderPageImage(
     {
       if (candidateIndex < pageCandidates.lastIndex) {
         candidateIndex += 1
+      } else {
+        // fix267: a broken page is visible, with retry —
+        // never a silent placeholder hole.
+        pageFailed = true
       }
     }
   val request =
-    remember(currentPageUrl) {
+    remember(currentPageUrl, retryNonce) {
       ImageRequest.Builder(context)
         .data(currentPageUrl)
         .size(1440, 8192)
@@ -625,6 +683,29 @@ private fun ReaderPageImage(
               clip = true,
             ),
       )
+    }
+    if (pageFailed) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.align(Alignment.Center)
+          .testTag("comic_page_error_${page.index}"),
+      ) {
+        Text(
+          text = stringResource(R.string.comic_reader_page_failed),
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.error,
+        )
+        Button(
+          onClick = {
+            pageFailed = false
+            candidateIndex = 0
+            retryNonce += 1
+          },
+        ) {
+          Text(text = stringResource(R.string.action_retry))
+        }
+      }
     }
   }
 }
