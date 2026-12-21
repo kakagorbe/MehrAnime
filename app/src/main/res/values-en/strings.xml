@@ -851,4 +851,26 @@
     <string name="app_update_install_button">Install</string>
     <string name="app_update_retry_button">Try again</string>
     <string name="app_update_notes">Update notes</string>
+    <string name="player_error_expired">The playback link has expired; retry to get a fresh link.</string>
+    <string name="player_error_not_found">This video was not found at the source.</string>
+    <string name="player_error_network">The network connection dropped; check your internet and retry.</string>
+    <string name="player_error_timeout">The source took too long to respond; please retry.</string>
+    <string name="player_error_decoder">This file cannot be played on this device; try another quality.</string>
+    <string name="player_error_no_quality">No playable quality was found.</string>
+    <string name="player_external_header_warning_title">External playback may not work</string>
+    <string name="player_external_header_warning">This link needs a header to play and the external app will not send it, so it may not open. In-app playback is safer.</string>
+    <string name="player_external_continue">Continue externally</string>
+    <string name="player_stay_internal">Play in app</string>
+    <string name="adm_header_warning_title">Sending to ADM may not work</string>
+    <string name="adm_header_warning">This link needs a header to download and ADM will not send it, so it may fail. In-app download is safer.</string>
+    <string name="adm_continue">Continue with ADM</string>
+    <string name="download_internal">Download in app</string>
+    <string name="comic_reader_page_failed">This page failed to load.</string>
+    <string name="comic_reader_chapter_failed">The next chapter failed to load.</string>
+    <string name="download_err_expired">The download link has expired; resume to get a fresh link.</string>
+    <string name="download_err_not_found">The file was not found at the source.</string>
+    <string name="download_err_network">The network connection dropped; the download stopped.</string>
+    <string name="download_err_timeout">The source took too long to respond; the download stopped.</string>
+    <string name="download_err_server">Source server error (code %1$d); try again later.</string>
+    <string name="download_err_storage">Storage space or file writing failed.</string>
 </resources>
