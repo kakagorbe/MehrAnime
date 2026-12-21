@@ -129,6 +129,10 @@ fun DetailsScreen(
   // 1.0.5: library-status dialog (same AlertDialog + radio-row pattern
   // as the download quality picker below).
   var statusDialogOpen by remember { mutableStateOf(false) }
+  // fix267: pending ADM handoff awaiting the header warning.
+  var pendingAdmEvent by remember {
+    mutableStateOf<DownloadFeedbackEvent.SendToAdm?>(null)
+  }
   val toastState = rememberMehrToastState()
 
   val notificationPermissionLauncher =
@@ -166,6 +170,11 @@ fun DetailsScreen(
       // is missing or rejects the intent, toast and fall back to the
       // in-app download with the same episode + quality.
       if (event is DownloadFeedbackEvent.SendToAdm) {
+        // fix267: header-bound link — warn before ADM.
+        if (event.needsHeaders) {
+          pendingAdmEvent = event
+          return@collect
+        }
         if (AdmSender.sendToAdm(context, event.url)) {
           toastState.show(
             context.getString(R.string.downloads_sent_to_adm_msg),
@@ -201,6 +210,45 @@ fun DetailsScreen(
   // success with the added count, «no update needed» when
   // everything was already current, error only when the
   // check failed outright.
+  pendingAdmEvent?.let { event ->
+    AlertDialog(
+      onDismissRequest = { pendingAdmEvent = null },
+      title = { Text(text = stringResource(R.string.adm_header_warning_title)) },
+      text = { Text(text = stringResource(R.string.adm_header_warning)) },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            pendingAdmEvent = null
+            if (AdmSender.sendToAdm(context, event.url)) {
+              toastState.show(
+                context.getString(R.string.downloads_sent_to_adm_msg),
+                isError = false,
+              )
+            } else {
+              toastState.show(
+                context.getString(R.string.downloads_adm_not_installed_msg),
+                isError = true,
+              )
+              viewModel.resolveAndDownload(event.episode, event.qualityLabel)
+            }
+          },
+        ) {
+          Text(text = stringResource(R.string.adm_continue))
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            pendingAdmEvent = null
+            viewModel.resolveAndDownload(event.episode, event.qualityLabel)
+          },
+        ) {
+          Text(text = stringResource(R.string.download_internal))
+        }
+      },
+    )
+  }
+
   LaunchedEffect(Unit) {
     viewModel.refreshResult.collect { result ->
       when {
