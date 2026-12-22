@@ -156,6 +156,10 @@ internal fun SexVideoApiClient.upgradeXVideosThumb(url: String): String =
   if (url.endsWith("_t.jpg")) url.removeSuffix("_t.jpg") + "_p.jpg" else url
 
 internal suspend fun SexVideoApiClient.xVideosVideoLinks(pageUrl: String): List<SexVideoLink> {
+  // fix268: MP4s first (downloadable), then the page HLS
+  // manifest as Auto — it carries up to 720p inside the cap
+  // while the MP4 pair tops out lower; the healthy HLS path
+  // was parsed nowhere. Shared by XVideos and XNXX.
   val html = fetchText(pageUrl)
   val out = ArrayList<SexVideoLink>()
   val high = Regex("setVideoUrlHigh\\('([^']+\\.mp4[^']*)'\\)").find(html)?.groupValues?.getOrNull(1)
@@ -165,6 +169,10 @@ internal suspend fun SexVideoApiClient.xVideosVideoLinks(pageUrl: String): List<
   }
   if (!low.isNullOrBlank() && low != high) {
     out.add(SexVideoLink(url = low, qualityLabel = normalizeQualityLabel("240p"), height = 240, isDirectMp4 = true))
+  }
+  val hls = Regex("setVideoHLS\\('([^']+\\.m3u8[^']*)'\\)").find(html)?.groupValues?.getOrNull(1)
+  if (!hls.isNullOrBlank() && out.none { it.url == hls }) {
+    out.add(SexVideoLink(url = hls, qualityLabel = "Auto", height = null, isDirectMp4 = false))
   }
   return out
 }
@@ -309,13 +317,17 @@ internal fun SexVideoApiClient.xHamsterThumbUrl(
 }
 
 internal suspend fun SexVideoApiClient.xHamsterVideoLinks(pageUrl: String): List<SexVideoLink> {
-  val html = fetchText(pageUrl)
+  // fix268: the page MP4 scrape usually finds only one low
+  // rendition (144p) and the early return shadowed the HLS
+  // manifest with the full ladder. MP4s stay first
+  // (downloadable), HLS Auto always appended after.
+  val html = fetchText(pageUrl).replace("\\/", "/")
   val out = ArrayList<SexVideoLink>()
-  val mp4Regex = Regex("https://video\\d*\\.xhcdn\\.com/[^\"'\\s]*?/(\\d+)p\\.h264\\.mp4")
+  val mp4Regex = Regex("https://video\\d*\\.xhcdn\\.com/[^\"'\\s]*?/(\\d+)p\\.h264\\.mp4(?:\\?[^\"'\\s<>]*)?")
   for (match in mp4Regex.findAll(html)) {
     val height = match.groupValues[1].toIntOrNull() ?: continue
     if (height > SexVideoApiClient.MAX_ADULT_HEIGHT) continue
-    val url = match.value
+    val url = match.value.replace("&amp;", "&")
     if (out.none { it.url == url }) {
       out.add(
         SexVideoLink(
@@ -327,12 +339,11 @@ internal suspend fun SexVideoApiClient.xHamsterVideoLinks(pageUrl: String): List
       )
     }
   }
-  if (out.isNotEmpty()) return out.sortedByDescending { it.height ?: 0 }
-  // HLS fallback: the manifest carries every rendition (144p-2160p);
-  // ExoPlayer picks the rendition, so one "Auto" link is enough.
-  val hls = Regex("https://video-nss\\.xhcdn\\.com/[^\"'\\s]*?\\.m3u8").find(html)?.value
-  if (!hls.isNullOrBlank()) {
-    return listOf(
+  out.sortByDescending { it.height ?: 0 }
+  val hls = Regex("https://video-nss\\.xhcdn\\.com/[^\"'\\s]*?\\.m3u8(?:\\?[^\"'\\s<>]*)?")
+    .find(html)?.value?.replace("&amp;", "&")
+  if (!hls.isNullOrBlank() && out.none { it.url == hls }) {
+    out.add(
       SexVideoLink(
         url = hls,
         qualityLabel = "Auto",
@@ -341,7 +352,7 @@ internal suspend fun SexVideoApiClient.xHamsterVideoLinks(pageUrl: String): List
       ),
     )
   }
-  return emptyList()
+  return out
 }
 
 // ------------------------------------------------------------------
@@ -792,8 +803,12 @@ internal fun SexVideoApiClient.parseTube8Cards(html: String): List<SexVideoItem>
 }
 
 internal suspend fun SexVideoApiClient.tube8VideoLinks(item: SexVideoItem): List<SexVideoLink> {
+  // fix268: MP4 first (downloadable), HLS fallback when the
+  // mp4 token/endpoint yields nothing — same shape as RedTube.
   val html = fetchText(item.pageUrl)
-  return ayloMediaLinks(html, item, kind = "mp4", isDirectMp4 = true, siteBase = "https://www.tube8.com")
+  val mp4 = ayloMediaLinks(html, item, kind = "mp4", isDirectMp4 = true, siteBase = "https://www.tube8.com")
+  if (mp4.isNotEmpty()) return mp4
+  return ayloMediaLinks(html, item, kind = "hls", isDirectMp4 = false, siteBase = "https://www.tube8.com")
 }
 
 internal suspend fun SexVideoApiClient.thumbzillaSearch(
@@ -871,7 +886,13 @@ internal fun SexVideoApiClient.parseThumbzillaCards(html: String): List<SexVideo
 }
 
 internal suspend fun SexVideoApiClient.thumbzillaVideoLinks(item: SexVideoItem): List<SexVideoLink> {
+  // fix268: direct MP4s are live again (verified 2026-12-22,
+  // 720/480/240 all 206 video/mp4 on 3 samples); the old
+  // "MP4s 410" note is stale. MP4 first so download works,
+  // HLS fallback — same shape as RedTube.
   val html = fetchText(item.pageUrl)
+  val mp4 = ayloMediaLinks(html, item, kind = "mp4", isDirectMp4 = true, siteBase = "https://www.thumbzilla.com")
+  if (mp4.isNotEmpty()) return mp4
   return ayloMediaLinks(html, item, kind = "hls", isDirectMp4 = false, siteBase = "https://www.thumbzilla.com")
 }
 
@@ -885,7 +906,7 @@ internal suspend fun SexVideoApiClient.thumbzillaVideoLinks(item: SexVideoItem):
  * embeds on the same page — is skipped); the endpoint returns a
  * JSON array of {format, quality, videoUrl}. Only the first token
  * that yields links is used. Tube8 asks for `mp4` (direct MP4s),
- * Thumbzilla for `hls` (its direct MP4s 410 in all qualities).
+ * Both ask `mp4` first and fall back to `hls` (fix268).
  */
 internal suspend fun SexVideoApiClient.ayloMediaLinks(
   html: String,
@@ -920,7 +941,7 @@ internal suspend fun SexVideoApiClient.ayloMediaLinks(
         ),
       )
     }
-    if (out.isNotEmpty()) return out
+    if (out.isNotEmpty()) return out.sortedByDescending { it.height ?: 0 }
   }
   return out
 }
